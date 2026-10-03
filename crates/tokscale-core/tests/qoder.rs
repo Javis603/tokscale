@@ -76,25 +76,25 @@ async fn test_qoder_and_qoder_cn_scanning_and_fork_dedup() {
         false,
         &ScannerSettings::default(),
     );
-    assert_eq!(scan.get(ClientId::Qoder).len(), 3);
+    assert_eq!(scan.get(ClientId::Qoder).len(), 2);
 
     let parsed = parse_local_clients(qoder_options(home)).unwrap();
     // 2 unique messages from ~/.qoder (msg_intl_1 deduplicated across fork + msg_intl_2)
-    // + 1 message from ~/.qoder-cn (msg_cn_1) = 3 total messages
-    assert_eq!(parsed.counts.get(ClientId::Qoder), 3);
-    assert_eq!(parsed.messages.len(), 3);
+    // CN is independently selected and must not enter the international partition.
+    assert_eq!(parsed.counts.get(ClientId::Qoder), 2);
+    assert_eq!(parsed.messages.len(), 2);
 
     let uncached = parse_local_unified_messages_with_pricing_uncached(qoder_options(home), None)
         .await
         .unwrap();
-    assert_eq!(uncached.len(), 3);
+    assert_eq!(uncached.len(), 2);
 }
 
 #[tokio::test]
 async fn test_qoder_gist_representative_schema_periods() {
     let dir = TempDir::new().unwrap();
     let home = dir.path();
-    let qoder_cn_proj = home.join(".qoder-cn/projects/sample-periods");
+    let qoder_cn_proj = home.join(".qoder/projects/sample-periods");
     std::fs::create_dir_all(&qoder_cn_proj).unwrap();
 
     // 1. Period 01 (v1.1.5): assistant message has NO usage field at all.
@@ -200,34 +200,13 @@ async fn test_qoder_gist_representative_schema_periods() {
     assert_eq!(scan.get(ClientId::Qoder).len(), 6);
 
     let parsed = parse_local_clients(qoder_options(home)).unwrap();
-    // 1 (p1) + 1 (p2) + 1 (p5) + 2 (p7 turns 1 & 2) + 1 (fallback) + 2 (dynamic) = 8 messages
-    assert_eq!(parsed.counts.get(ClientId::Qoder), 8);
-    assert_eq!(parsed.messages.len(), 8);
-
-    // Check Period 01: absent usage -> estimated tokens
-    let m01 = parsed
+    // Missing/zero counters remain absent: text estimates are not measured usage.
+    assert_eq!(parsed.counts.get(ClientId::Qoder), 6);
+    assert_eq!(parsed.messages.len(), 6);
+    assert!(!parsed
         .messages
         .iter()
-        .find(|m| m.session_id.as_ref() == "sess-01")
-        .expect("sess-01");
-    assert_eq!(m01.model_id.as_ref(), "qmodel_preview");
-    assert_eq!(m01.provider_id.as_ref(), "qwen");
-    assert_eq!(m01.pricing_model_id.as_deref(), None);
-    assert_eq!(m01.input, 100);
-    assert_eq!(m01.output, 150);
-    assert_eq!(m01.reasoning, 50);
-
-    // Check Period 02: zeroed usage -> estimated tokens
-    let m02 = parsed
-        .messages
-        .iter()
-        .find(|m| m.session_id.as_ref() == "sess-02")
-        .expect("sess-02");
-    assert_eq!(m02.model_id.as_ref(), "qmodel_38max");
-    assert_eq!(m02.provider_id.as_ref(), "qwen");
-    assert_eq!(m02.pricing_model_id.as_deref(), None);
-    assert_eq!(m02.input, 200);
-    assert_eq!(m02.output, 100);
+        .any(|m| matches!(m.session_id.as_ref(), "sess-01" | "sess-02")));
 
     // Check Period 05: authoritative non-zero usage
     let m05 = parsed
@@ -306,7 +285,75 @@ async fn test_qoder_gist_representative_schema_periods() {
     let uncached = parse_local_unified_messages_with_pricing_uncached(qoder_options(home), None)
         .await
         .unwrap();
-    assert_eq!(uncached.len(), 8);
+    assert_eq!(uncached.len(), 6);
+}
+
+#[tokio::test]
+async fn test_qoder_divergent_request_copies_keep_complete_usage() {
+    for complete_first in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().join(".qoder/projects/app");
+        std::fs::create_dir_all(&project).unwrap();
+        let row = |output| serde_json::json!({"type":"assistant","sessionId":"shared-session","timestamp":"2026-11-11T10:00:00Z","message":{"id":"shared-request","model":"gpt-5","usage":{"input_tokens":100,"cache_read_input_tokens":40,"output_tokens":output}}});
+        let (main, copy) = if complete_first {
+            ("a.jsonl", "z.jsonl")
+        } else {
+            ("z.jsonl", "a.jsonl")
+        };
+        std::fs::write(project.join(copy), format!("{}\n", row(2))).unwrap();
+        for output in [30, 50] {
+            std::fs::write(project.join(main), format!("{}\n", row(output))).unwrap();
+            let parsed = parse_local_clients(qoder_options(dir.path())).unwrap();
+            assert_eq!(parsed.messages.len(), 1);
+            assert_eq!(parsed.messages[0].output, output);
+            let unified =
+                parse_local_unified_messages_with_pricing_uncached(qoder_options(dir.path()), None)
+                    .await
+                    .unwrap();
+            assert_eq!(unified.len(), 1);
+            assert_eq!(unified[0].tokens.output, output);
+            assert_eq!(unified[0].tokens.total(), 140 + output);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_qoder_gemini_copies_merge_inclusive_prompt_before_cache_split() {
+    for complete_first in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().join(".qoder/projects/app");
+        std::fs::create_dir_all(&project).unwrap();
+        let row = |usage| serde_json::json!({"type":"assistant","sessionId":"gemini-session","timestamp":"2026-11-11T10:00:00Z","message":{"id":"gemini-request","model":"gemini-2.5-pro","usage":usage}});
+        let stale = row(
+            serde_json::json!({"promptTokenCount":100,"candidatesTokenCount":2,"totalTokenCount":102}),
+        );
+        let complete = row(
+            serde_json::json!({"promptTokenCount":100,"cachedContentTokenCount":40,"candidatesTokenCount":20,"totalTokenCount":120}),
+        );
+        let (main, copy) = if complete_first {
+            ("a.jsonl", "z.jsonl")
+        } else {
+            ("z.jsonl", "a.jsonl")
+        };
+        std::fs::write(project.join(main), format!("{complete}\n")).unwrap();
+        std::fs::write(project.join(copy), format!("{stale}\n")).unwrap();
+        let parsed = parse_local_clients(qoder_options(dir.path())).unwrap();
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(
+            (
+                parsed.messages[0].input,
+                parsed.messages[0].cache_read,
+                parsed.messages[0].output
+            ),
+            (60, 40, 20)
+        );
+        let unified =
+            parse_local_unified_messages_with_pricing_uncached(qoder_options(dir.path()), None)
+                .await
+                .unwrap();
+        assert_eq!(unified.len(), 1);
+        assert_eq!(unified[0].tokens.total(), 120);
+    }
 }
 
 fn create_migration_ledger(db_path: &Path) -> rusqlite::Connection {
@@ -328,6 +375,41 @@ fn create_migration_ledger(db_path: &Path) -> rusqlite::Connection {
     )
     .unwrap();
     conn
+}
+
+#[tokio::test]
+async fn test_qoder_ignores_cn_migration_ledger_for_matching_session_id() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    let transcript = home.join(".qoder/projects/app-intl/shared-id.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"assistant","sessionId":"shared-id","timestamp":"2026-11-20T10:00:00Z","message":{"id":"earlier","role":"assistant","model":"gpt-5"}}"#,
+            "\n",
+            r#"{"type":"assistant","sessionId":"shared-id","timestamp":"2026-11-25T10:00:00Z","message":{"id":"native","role":"assistant","model":"auto","usage":{"input_tokens":7,"output_tokens":2}}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let cn_ledger =
+        home.join("Library/Application Support/com.QoderCN.stable/sessionMigration.sqlite");
+    let cn_transcript = home.join(".qoder-cn/projects/app-cn/shared-id.jsonl");
+    let conn = create_migration_ledger(&cn_ledger);
+    conn.execute(
+        "INSERT INTO migration_ledger VALUES ('codex', 'external', 'shared-id', ?1, 1795478400000, 'imported', 1)",
+        [cn_transcript.to_string_lossy().as_ref()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let parsed = parse_local_clients(qoder_options(home)).unwrap();
+    assert_eq!(parsed.messages.len(), 1);
+    assert_eq!(parsed.messages[0].model_id.as_ref(), "gpt-5");
+    assert_eq!(parsed.messages[0].input, 7);
+    assert_eq!(parsed.messages[0].output, 2);
 }
 
 #[tokio::test]
@@ -416,14 +498,14 @@ async fn test_qoder_imported_codex_history_not_double_counted_and_keeps_native_t
     )
     .unwrap();
 
-    // 4. Qoder IDE Quest migration (same product family, not an external client): keep estimating.
+    // 4. Qoder IDE Quest migration (same product family): keep measured usage.
     let quest_path = qoder_proj.join("qoder-quest-migrated.jsonl");
     std::fs::write(
         &quest_path,
         format!(
             concat!(
                 r#"{{"type":"user","uuid":"q-u1","sessionId":"qoder-quest-migrated","timestamp":"2026-11-20T09:00:00.000Z","message":{{"role":"user","content":"{native_prompt}"}}}}"#, "\n",
-                r#"{{"type":"assistant","uuid":"q-a1","sessionId":"qoder-quest-migrated","timestamp":"2026-11-20T09:00:02.000Z","message":{{"id":"msg_quest_1","role":"assistant","model":"auto","content":[{{"type":"text","text":"{native_reply}"}}]}}}}"#, "\n"
+                r#"{{"type":"assistant","uuid":"q-a1","sessionId":"qoder-quest-migrated","timestamp":"2026-11-20T09:00:02.000Z","message":{{"id":"msg_quest_1","role":"assistant","model":"auto","usage":{{"input_tokens":70,"output_tokens":10}},"content":[{{"type":"text","text":"{native_reply}"}}]}}}}"#, "\n"
             ),
             native_prompt = native_prompt,
             native_reply = native_reply,
@@ -431,7 +513,7 @@ async fn test_qoder_imported_codex_history_not_double_counted_and_keeps_native_t
     )
     .unwrap();
 
-    // 5. Ordinary native Qoder session with missing usage (no ledger entry): keep estimating.
+    // 5. Ordinary native Qoder session with missing usage (no ledger entry): no measured usage.
     let ordinary_path = qoder_proj.join("qoder-ordinary-no-usage.jsonl");
     std::fs::write(
         &ordinary_path,
@@ -491,7 +573,7 @@ async fn test_qoder_imported_codex_history_not_double_counted_and_keeps_native_t
     drop(conn);
 
     // Combined Codex + Qoder report: Codex counted once, Qoder excludes imported Codex prefixes
-    // while keeping native tail turns, subagents, quest migration, and ordinary estimated sessions.
+    // while keeping measured native tail turns, subagents and Quest usage.
     let combined_opts = LocalParseOptions {
         home_dir: Some(home.to_str().unwrap().to_string()),
         use_env_roots: false,
@@ -503,7 +585,7 @@ async fn test_qoder_imported_codex_history_not_double_counted_and_keeps_native_t
     };
     let parsed_combined = parse_local_clients(combined_opts.clone()).unwrap();
     assert_eq!(parsed_combined.counts.get(ClientId::Codex), 1);
-    assert_eq!(parsed_combined.counts.get(ClientId::Qoder), 5);
+    assert_eq!(parsed_combined.counts.get(ClientId::Qoder), 3);
 
     let uncached_combined = parse_local_unified_messages_with_pricing_uncached(combined_opts, None)
         .await
@@ -520,7 +602,7 @@ async fn test_qoder_imported_codex_history_not_double_counted_and_keeps_native_t
         .iter()
         .filter(|m| m.client.as_ref() == "qoder")
         .collect();
-    assert_eq!(qoder_msgs.len(), 5);
+    assert_eq!(qoder_msgs.len(), 3);
     assert!(
         qoder_msgs
             .iter()
@@ -532,12 +614,10 @@ async fn test_qoder_imported_codex_history_not_double_counted_and_keeps_native_t
         .filter(|m| m.session_id.as_ref() == "qoder-imported-continued")
         .collect();
     continued_main.sort_by_key(|m| m.timestamp);
-    assert_eq!(continued_main.len(), 2);
+    assert_eq!(continued_main.len(), 1);
     assert_eq!(continued_main[0].tokens.input, 320);
     assert_eq!(continued_main[0].tokens.output, 45);
     assert_eq!(continued_main[0].duration_ms, Some(5000));
-    assert_eq!(continued_main[1].model_id.as_ref(), "qmodel_preview");
-    assert_eq!(continued_main[1].tokens.output, 50);
     assert!(
         qoder_msgs
             .iter()
@@ -553,13 +633,13 @@ async fn test_qoder_imported_codex_history_not_double_counted_and_keeps_native_t
     assert!(
         qoder_msgs
             .iter()
-            .any(|m| m.session_id.as_ref() == "qoder-ordinary-no-usage"),
-        "ordinary Qoder session with missing usage should still be estimated"
+            .all(|m| m.session_id.as_ref() != "qoder-ordinary-no-usage"),
+        "ordinary Qoder sessions without measured tokens stay excluded"
     );
 
     // Qoder-only report must also exclude imported Codex history.
     let qoder_only = parse_local_clients(qoder_options(home)).unwrap();
-    assert_eq!(qoder_only.counts.get(ClientId::Qoder), 5);
+    assert_eq!(qoder_only.counts.get(ClientId::Qoder), 3);
 }
 
 #[tokio::test]

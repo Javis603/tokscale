@@ -13,6 +13,7 @@ mod hindsight;
 mod paths;
 mod process_liveness;
 mod submission_warnings;
+mod token_monitor;
 mod trae;
 mod tui;
 mod ui_glyphs;
@@ -21,9 +22,7 @@ mod warp;
 use crate::tui::client_ui;
 use crate::ui_glyphs::Glyphs;
 use anyhow::Result;
-use clap::{
-    parser::ValueSource, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
-};
+use clap::{parser::ValueSource, Args, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -890,7 +889,7 @@ impl Cli {
 fn main() -> Result<()> {
     use std::io::IsTerminal;
 
-    let cli = Cli::parse_with_filter_placement(Cli::command().get_matches())?;
+    let cli = token_monitor::parse_cli(std::env::args_os())?;
     if cli.debug {
         tokscale_core::enable_codex_usage_debug();
     }
@@ -1816,7 +1815,11 @@ pub struct DateRangeFlags {
 /// so the caller can scan all clients.
 fn build_client_filter(flags: ClientFlags, home_dir: &Option<String>) -> Option<Vec<String>> {
     let defaults = tui::settings::load_default_clients_for_home(home_dir);
-    build_client_filter_with_defaults(flags, &defaults)
+    let canonical_was_empty = flags.clients.is_empty();
+    token_monitor::merge_client_filter(
+        build_client_filter_with_defaults(flags, &defaults),
+        canonical_was_empty,
+    )
 }
 
 /// Pure variant of [`build_client_filter`] for unit-testable resolution.
@@ -9268,7 +9271,7 @@ fn prepare_headless_args(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
     use reqwest::StatusCode;
     use tokscale_core::{
         calculate_summary_v2, calculate_years_v2, ClientContributionV2, DailyContributionV2,
