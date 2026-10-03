@@ -171,8 +171,8 @@ pub struct ScanResult {
     /// BB (`get-bb/bb`) SQLite databases (`bb.db`) discovered under `~/.bb`,
     /// `~/.bb-dev/*/`, or configured extra scan roots.
     pub bb_dbs: Vec<PathBuf>,
-    /// Qoder Desktop session migration ledgers (`sessionMigration.sqlite`)
-    /// discovered under Electron userData directories (`com.qoder.*` / `com.qodercn.*`).
+    /// International Qoder Desktop session migration ledgers (`sessionMigration.sqlite`)
+    /// discovered under Electron userData directories (`com.qoder.*`).
     pub qoder_migration_dbs: Vec<PathBuf>,
 }
 
@@ -1345,19 +1345,7 @@ pub fn built_in_extra_scan_paths_for(
         ));
     }
 
-    if enabled.contains(&ClientId::Qoder) {
-        // Qoder CN (`@qodercn-ai/qoderclicn` and Qoder CN Desktop) uses
-        // `~/.qoder-cn` by default and honors `QODERCN_CONFIG_DIR`.
-        let qoder_cn_root = PathRoot::EnvVar {
-            var: "QODERCN_CONFIG_DIR",
-            fallback_relative: ".qoder-cn",
-        }
-        .resolve_with_env_strategy(home_dir, use_env_roots);
-        paths.push((
-            ClientId::Qoder,
-            PathBuf::from(join_native(&qoder_cn_root, "projects")),
-        ));
-    }
+    // CN roots are owned by the independently filtered qodercn lane.
 
     paths
 }
@@ -2293,12 +2281,11 @@ pub fn devin_cli_additional_roots(home_dir: &str, use_env_roots: bool) -> Vec<Pa
 }
 
 fn is_qoder_desktop_user_data_dir_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("com.qoder.") || lower.starts_with("com.qodercn.")
+    name.to_ascii_lowercase().starts_with("com.qoder.")
 }
 
-/// Discover Qoder Desktop's `sessionMigration.sqlite` ledgers across macOS,
-/// Windows, and Linux Electron `userData` roots (`com.qoder.*` / `com.qodercn.*`).
+/// Discover international Qoder Desktop's `sessionMigration.sqlite` ledgers
+/// across macOS, Windows, and Linux Electron `userData` roots (`com.qoder.*`).
 ///
 /// Mirrors how other Desktop clients resolve OS app-data roots so `--home`
 /// tests stay isolated from host environment variables (`use_env_roots = false`).
