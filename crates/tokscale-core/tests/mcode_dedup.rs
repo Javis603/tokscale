@@ -131,10 +131,14 @@ async fn mcode_explicit_history_reconciles_wrapped_calls_with_per_call_models_an
         &dir.join("messages.jsonl"),
         &[a.clone(), b.clone(), c.clone()],
     );
-    assert!(parse_local_clients(options(home.path()))
-        .unwrap()
-        .messages
-        .is_empty());
+    // Token Monitor also discovers the default runtime store without opt-in.
+    assert_eq!(
+        parse_local_clients(options(home.path()))
+            .unwrap()
+            .messages
+            .len(),
+        3
+    );
     let capture_dir = home.path().join(".config/tokscale/headless/mcode");
     fs::create_dir_all(&capture_dir).unwrap();
     let file = capture_dir.join("capture.jsonl");
