@@ -1421,6 +1421,7 @@ impl From<LegacyCodexStateV14> for CodexParseState {
             settled_usage_records: Default::default(),
             usage_event_ordinal: 0,
             request_timing: Default::default(),
+            session_parent_thread_id: None,
         }
     }
 }
@@ -1567,6 +1568,7 @@ impl From<LegacyCodexStateV15> for CodexParseState {
             usage_event_ordinal: state.usage_event_ordinal,
             turn_coverage: state.turn_coverage,
             request_timing: Default::default(),
+            session_parent_thread_id: None,
             pending_usage_record: None,
             settled_usage_records: Default::default(),
         }
@@ -1723,6 +1725,7 @@ impl From<LegacyCodexStateV19> for CodexParseState {
             has_entered_review_mode: false,
             has_own_turn_context: true,
             request_timing: Default::default(),
+            session_parent_thread_id: None,
         }
     }
 }
@@ -2390,7 +2393,7 @@ fn parser_version(client: ClientId) -> u32 {
         // so a warm v19 entry would keep reporting it without the parser running.
         // v20->v21: preserve exact token_count response evidence across scans.
         // v21->v22: apply recorded model/provider hints in headless captures.
-        // v22->v23 (downstream): request completion timing state joins the
+        // v22->v23 (downstream): request completion timing and parent-link state join the
         // upstream review-mode state; every older layout reparses.
         // v23->v24 (downstream): explicit empty completions retain usage but no
         // longer contribute generation performance; request timing tracks content
