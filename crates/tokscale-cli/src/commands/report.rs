@@ -1837,6 +1837,7 @@ mod tests {
             cache_write_1h: 0,
             reasoning: 0,
             duration_ms: None,
+            performance_timing: None,
             message_count: 1,
             gemini_stats_aggregate: false,
             agent: None,
