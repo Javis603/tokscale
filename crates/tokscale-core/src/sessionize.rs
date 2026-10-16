@@ -533,6 +533,7 @@ mod tests {
             cache_hit_rate_incomplete: false,
             machine_label: None,
             duration_ms: None,
+            performance_timing: None,
         }
     }
 
