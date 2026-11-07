@@ -9845,8 +9845,8 @@ mod tests {
 
     #[test]
     fn test_tencent_buddy_parser_version_invalidates_signed_prompt_entries() {
-        assert_eq!(parser_version(ClientId::CodeBuddy), 4);
-        assert_eq!(parser_version(ClientId::WorkBuddy), 6);
+        assert_eq!(parser_version(ClientId::CodeBuddy), 5);
+        assert_eq!(parser_version(ClientId::WorkBuddy), 7);
     }
 
     #[test]
