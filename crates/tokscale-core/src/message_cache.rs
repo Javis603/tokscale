@@ -4198,6 +4198,7 @@ fn load_shard_file(
     path: PathBuf,
     identity: CacheIdentity,
     known_existing: Option<&KnownExistingPaths<'_>>,
+    scan_home: Option<&Path>,
 ) -> (CacheShardKey, LoadedShardOutcome) {
     debug_assert_eq!(
         path.file_name().and_then(parse_shard_filename),
@@ -4221,7 +4222,7 @@ fn load_shard_file(
         // Only retained Claude history can outlive a missing source;
         // an ordinary deleted session must stop contributing usage.
         let source_exists = known_existing.is_some_and(|known| known.contains(&key.path))
-            || key.path.to_path_buf().exists();
+            || !source_missing_during_cache_load(&key.path.to_path_buf(), scan_home);
         if !source_exists && !entry.holds_retained_history() {
             missing_keys.push(key);
             continue;
@@ -4308,6 +4309,8 @@ pub(crate) struct SourceMessageCache {
     /// `false` for [`SourceCachePolicy::InMemory`] callers, who must never
     /// touch the on-disk shards.
     persistent: bool,
+    /// Only an explicit home scan may prune cached WSL sources below that home.
+    scan_home: Option<PathBuf>,
 }
 
 impl Default for SourceMessageCache {
@@ -4360,6 +4363,46 @@ where
         .collect()
 }
 
+#[cfg(windows)]
+fn wsl_unc_parts(path: &Path) -> Option<(&std::ffi::OsStr, &Path)> {
+    let mut components = path.components();
+    if let Some(std::path::Component::Prefix(prefix)) = components.next() {
+        if let std::path::Prefix::UNC(server, distro)
+        | std::path::Prefix::VerbatimUNC(server, distro) = prefix.kind()
+        {
+            let server = server.to_string_lossy();
+            if server.eq_ignore_ascii_case("wsl$") || server.eq_ignore_ascii_case("wsl.localhost") {
+                return Some((distro, components.as_path()));
+            }
+        }
+    }
+    None
+}
+
+fn source_missing_during_cache_load(path: &Path, scan_home: Option<&Path>) -> bool {
+    // Merely checking a WSL UNC path can start its distro. Only an explicit
+    // home scan may prune its own WSL sources; shared shards can also contain
+    // other distros and users, whose cached paths must remain unprobed.
+    #[cfg(windows)]
+    if let Some((distro, relative)) = wsl_unc_parts(path) {
+        let in_scan_home =
+            scan_home
+                .and_then(wsl_unc_parts)
+                .is_some_and(|(home_distro, home_relative)| {
+                    distro
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&home_distro.to_string_lossy())
+                        && relative.starts_with(home_relative)
+                });
+        if !in_scan_home {
+            return false;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = scan_home;
+    !path.exists()
+}
+
 impl SourceMessageCache {
     fn new(persistent: bool) -> Self {
         let buckets = (0..CACHE_BUCKET_COUNT)
@@ -4371,6 +4414,7 @@ impl SourceMessageCache {
             buckets,
             loaded_slots: std::array::from_fn(|_| AtomicBool::new(false)),
             persistent,
+            scan_home: None,
         }
     }
 
@@ -4380,6 +4424,13 @@ impl SourceMessageCache {
     /// looks at one client never deserializes another client's history.
     pub(crate) fn load() -> Self {
         Self::new(true)
+    }
+
+    pub(crate) fn load_for_scan(home: Option<&Path>) -> Self {
+        Self {
+            scan_home: home.map(Path::to_path_buf),
+            ..Self::load()
+        }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, CacheState> {
@@ -4513,7 +4564,15 @@ impl SourceMessageCache {
         let known = KnownExistingPaths::from_iter(known_iter);
         let loaded_shards: Vec<_> = shard_files
             .into_par_iter()
-            .map(|(shard_key, path)| load_shard_file(shard_key, path, identity, Some(&known)))
+            .map(|(shard_key, path)| {
+                load_shard_file(
+                    shard_key,
+                    path,
+                    identity,
+                    Some(&known),
+                    self.scan_home.as_deref(),
+                )
+            })
             .collect();
         drop(lock_file);
 
@@ -4542,7 +4601,8 @@ impl SourceMessageCache {
         };
         if let Some((_lock_file, shard_files)) = open_namespace_shards(namespace) {
             for (shard_key, path) in shard_files {
-                let (shard_key, outcome) = load_shard_file(shard_key, path, identity, None);
+                let (shard_key, outcome) =
+                    load_shard_file(shard_key, path, identity, None, self.scan_home.as_deref());
                 Self::apply_loaded_shard(state, shard_key, outcome, |key, slot| {
                     let mut bucket = self.bucket(&key);
                     Self::insert_if_vacant(&mut bucket, key, slot)
@@ -4580,6 +4640,14 @@ impl SourceMessageCache {
     /// Claude cache entries can be the only surviving copy of compacted
     /// history, including after the original transcript disappears.
     pub(crate) fn missing_claude_history(&self, roots: &[PathBuf]) -> Vec<CachedSourceEntry> {
+        self.missing_claude_history_with_probe(roots, Path::exists)
+    }
+
+    fn missing_claude_history_with_probe(
+        &self,
+        roots: &[PathBuf],
+        exists: impl Fn(&Path) -> bool,
+    ) -> Vec<CachedSourceEntry> {
         let mut state = self.state();
         self.ensure_namespace_loaded(&mut state, ClientId::Claude.as_str());
         let mut entries = Vec::new();
@@ -4591,10 +4659,10 @@ impl SourceMessageCache {
                     .map(|slot| &slot.entry)
                     .filter(|entry| {
                         entry.holds_retained_history()
-                            && !entry.path.to_path_buf().exists()
                             && roots
                                 .iter()
                                 .any(|root| entry.path.to_path_buf().starts_with(root))
+                            && !exists(&entry.path.to_path_buf())
                     })
                     .cloned(),
             );
@@ -16374,6 +16442,136 @@ mod tests {
         cache.save_if_dirty();
 
         assert!(SourceMessageCache::load().get(identity, &path).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[serial_test::serial]
+    fn loading_a_namespace_preserves_unvisited_wsl_sources() {
+        let temp_home = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(temp_home.path());
+        let identity = CacheIdentity::for_client(ClientId::Codex);
+        let source = write_temp_file(b"codex\n");
+        let paths = [
+            r"\\wsl$\tokscale-cache-test-distro\home\user\.codex\session.jsonl",
+            r"\\WSL.LOCALHOST\tokscale-cache-test-distro\home\user\.codex\session.jsonl",
+            r"\\?\UNC\wsl$\tokscale-cache-test-distro\home\user\.codex\session.jsonl",
+            r"//wsl.localhost/tokscale-cache-test-distro/home/user/.codex/session.jsonl",
+        ];
+        let mut seed = SourceMessageCache::default();
+        for path in paths {
+            let mut entry = test_entry(identity, source.path(), "wsl-session");
+            entry.path = CachedPath::from_path(Path::new(path));
+            seed.insert(entry);
+        }
+        seed.save_if_dirty();
+
+        for home in [None, Some(temp_home.path())] {
+            let mut cache = SourceMessageCache::load_for_scan(home);
+            for path in paths {
+                assert!(cache.get(identity, Path::new(path)).is_some(), "{path}");
+            }
+            cache.insert(test_entry(identity, source.path(), "native-session"));
+            cache.save_if_dirty();
+        }
+        let reloaded = SourceMessageCache::load();
+        for path in paths {
+            assert!(reloaded.get(identity, Path::new(path)).is_some(), "{path}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[serial_test::serial]
+    fn explicit_wsl_home_prunes_only_its_missing_sources() {
+        let temp_home = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(temp_home.path());
+        let identity = CacheIdentity::for_client(ClientId::Codex);
+        let source = write_temp_file(b"codex\n");
+        let missing = [
+            r"\\wsl$\tokscale-cache-test-distro\home\user\.codex\gone.jsonl",
+            r"\\WSL.LOCALHOST\TOKSCALE-CACHE-TEST-DISTRO\home\user\.codex\gone-alias.jsonl",
+            r"\\?\UNC\wsl$\tokscale-cache-test-distro\home\user\.codex\gone-extended.jsonl",
+            r"//wsl.localhost/tokscale-cache-test-distro/home/user/.codex/gone-forward.jsonl",
+        ];
+        let unrelated = [
+            r"\\wsl$\tokscale-cache-other-distro\home\user\.codex\keep.jsonl",
+            r"\\wsl$\tokscale-cache-test-distro\home\user-other\.codex\keep.jsonl",
+            r"\\wsl$\tokscale-cache-test-distro\home\User\.codex\keep.jsonl",
+        ];
+        let mut seed = SourceMessageCache::default();
+        for path in missing.into_iter().chain(unrelated) {
+            let mut entry = test_entry(identity, source.path(), "wsl-session");
+            entry.path = CachedPath::from_path(Path::new(path));
+            seed.insert(entry);
+        }
+        let claude = CacheIdentity::for_client(ClientId::Claude);
+        let retained_path = Path::new(
+            r"\\wsl$\tokscale-cache-test-distro\home\user\.claude\projects\retained.jsonl",
+        );
+        let mut retained = test_entry(claude, source.path(), "legacy-retained-session");
+        retained.path = CachedPath::from_path(retained_path);
+        assert!(retained.holds_retained_history());
+        seed.insert(retained);
+        seed.save_if_dirty();
+
+        let home = Path::new(r"\\wsl.localhost\tokscale-cache-test-distro\home\user");
+        let mut cache = SourceMessageCache::load_for_scan(Some(home));
+        for path in missing {
+            assert!(cache.get(identity, Path::new(path)).is_none(), "{path}");
+        }
+        for path in unrelated {
+            assert!(cache.get(identity, Path::new(path)).is_some(), "{path}");
+        }
+        assert!(cache.get(claude, retained_path).is_some());
+        cache.save_if_dirty();
+
+        let reloaded = SourceMessageCache::load();
+        for path in missing {
+            assert!(reloaded.get(identity, Path::new(path)).is_none(), "{path}");
+        }
+        for path in unrelated {
+            assert!(reloaded.get(identity, Path::new(path)).is_some(), "{path}");
+        }
+        assert!(reloaded.get(claude, retained_path).is_some());
+    }
+
+    #[test]
+    fn missing_claude_history_probes_only_requested_roots() {
+        let home = TempDir::new().unwrap();
+        let root = home.path().join("selected");
+        fs::create_dir(&root).unwrap();
+        let missing = root.join("missing.jsonl");
+        let live = root.join("live.jsonl");
+        let outside = home.path().join("selected-other.jsonl");
+        let identity = CacheIdentity::for_client(ClientId::Claude);
+        let mut cache = SourceMessageCache::default();
+        for path in [&missing, &live, &outside] {
+            fs::write(path, b"claude\n").unwrap();
+            cache.insert(CachedSourceEntry::new_with_retained_message_keys(
+                identity,
+                path,
+                SourceFingerprint::from_path(path).unwrap(),
+                vec![keyed_message(
+                    identity.namespace,
+                    "retained-session",
+                    "old:req_old",
+                )],
+                &HashSet::from(["old:req_old".to_string()]),
+            ));
+        }
+        let probes = std::cell::RefCell::new(Vec::new());
+        let entries = cache.missing_claude_history_with_probe(&[root], |path| {
+            probes.borrow_mut().push(path.to_path_buf());
+            path == live
+        });
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path.to_path_buf(), missing);
+        let mut probes = probes.into_inner();
+        probes.sort();
+        let mut expected = vec![missing, live];
+        expected.sort();
+        assert_eq!(probes, expected);
     }
 
     /// The shard on disk is older than what this scan produced, so loading the
