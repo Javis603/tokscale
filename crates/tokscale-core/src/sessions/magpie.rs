@@ -33,7 +33,7 @@ struct LedgerRow {
     tier_served: Option<String>,
 }
 
-fn codex_response_id(message: &UnifiedMessage) -> Option<&str> {
+pub(crate) fn codex_response_id(message: &UnifiedMessage) -> Option<&str> {
     if message.client != "codex"
         || message.message_count != 1
         || message.model_attribution_conflicted
@@ -73,6 +73,10 @@ fn ledger_path(home: &str, use_env_roots: bool) -> PathBuf {
         }
     }
     PathBuf::from(home).join(".config/magpie/usage.jsonl")
+}
+
+pub(crate) fn has_ledger(home: &str, use_env_roots: bool) -> bool {
+    ledger_path(home, use_env_roots).is_file()
 }
 
 fn attribute_client_responses<F>(
