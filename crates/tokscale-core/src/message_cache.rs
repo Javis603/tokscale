@@ -6225,8 +6225,15 @@ fn write_shard_with_limit(
         crate::fs_atomic::replace_file(&tmp_path, final_path)?;
         #[cfg(test)]
         abort_source_cache_save_at("after-rename");
-        let final_file = OpenOptions::new().read(true).write(true).open(final_path)?;
-        final_file.sync_all()?;
+        // On macOS these shards can be rebuilt from the original conversation
+        // DB if a crash loses the rename. The temp file is already synced.
+        let rebuildable_antigravity = cfg!(target_os = "macos")
+            && (identity.namespace == ClientId::AntigravityCli.as_str()
+                || identity.namespace == ClientId::AntigravityExtension.as_str());
+        if !rebuildable_antigravity {
+            let final_file = OpenOptions::new().read(true).write(true).open(final_path)?;
+            final_file.sync_all()?;
+        }
         Ok(())
     })();
 
@@ -10949,6 +10956,49 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn antigravity_old_snapshot_shards_are_rejected() {
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(home.path());
+        for client in [ClientId::AntigravityCli, ClientId::AntigravityExtension] {
+            let source = home.path().join(format!("{}.db", client.as_str()));
+            fs::write(&source, b"unchanged source bytes").unwrap();
+            let identity = CacheIdentity::for_client(client);
+            assert_eq!(
+                identity.parser_version,
+                if client == ClientId::AntigravityCli {
+                    7
+                } else {
+                    6
+                }
+            );
+            for parser_version in 2..identity.parser_version {
+                let old_identity = CacheIdentity {
+                    parser_version,
+                    ..identity
+                };
+                let fingerprint = SourceFingerprint::from_sqlite_path(&source).unwrap();
+                let stale = CachedSourceEntry::new(
+                    old_identity,
+                    &source,
+                    fingerprint,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                );
+                let shard = cache_shard_path(identity, &source);
+                ensure_cache_dir(shard.parent().unwrap()).unwrap();
+                write_shard_with_limit(&shard, old_identity, &[stale], MAX_CACHE_SHARD_BYTES)
+                    .unwrap();
+                assert!(
+                    SourceMessageCache::load().get(identity, &source).is_none(),
+                    "v{parser_version} must not survive the cache generation bump"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn openclaw_v8_sqlite_shards_are_reparsed_with_archived_rows() {
         use crate::sessions::openclaw::{scan_openclaw_sqlite, test_fixtures::*};
         let temp_home = TempDir::new().unwrap();
@@ -14324,15 +14374,15 @@ mod tests {
     #[test]
     fn test_antigravity_family_bump_moves_the_parser_generation() {
         assert_eq!(parser_version(ClientId::Antigravity), 3);
-        assert_eq!(parser_version(ClientId::AntigravityCli), 5);
-        assert_eq!(parser_version(ClientId::AntigravityExtension), 4);
+        assert_eq!(parser_version(ClientId::AntigravityCli), 7);
+        assert_eq!(parser_version(ClientId::AntigravityExtension), 6);
 
-        for stale_version in [1, 2, 3, 4] {
+        for stale_version in [1, 2, 3, 4, 5, 6] {
             let stale_generation = parser_generation_for_versions(
                 ClientId::ALL.iter().copied().map(|c| {
                     if (c == ClientId::Antigravity && stale_version < 3)
-                        || (c == ClientId::AntigravityCli && stale_version < 5)
-                        || (c == ClientId::AntigravityExtension && stale_version < 4)
+                        || (c == ClientId::AntigravityCli && stale_version < 7)
+                        || (c == ClientId::AntigravityExtension && stale_version < 6)
                     {
                         stale_version
                     } else {
@@ -14345,7 +14395,7 @@ mod tests {
             assert_ne!(
                 parser_generation(),
                 stale_generation,
-                "bumping Antigravity DB family to base v4 must invalidate v{stale_version} parser_generation(), \
+                "bumping Antigravity DB family to base v6 must invalidate v{stale_version} parser_generation(), \
                  preventing stale warm caches from reusing pre-transcript totals"
             );
         }
@@ -14435,8 +14485,14 @@ mod tests {
             ),
         ] {
             let current_identity = CacheIdentity::for_client(client);
-            let version = parser_version(client);
-            assert_eq!(current_identity.parser_version, version);
+            assert_eq!(
+                current_identity.parser_version,
+                match client {
+                    ClientId::Antigravity => 3,
+                    ClientId::AntigravityCli => 7,
+                    _ => 6,
+                }
+            );
             let stale_identity = CacheIdentity {
                 namespace: current_identity.namespace,
                 parser_version: current_identity.parser_version - 1,
@@ -14478,7 +14534,7 @@ mod tests {
                 SourceMessageCache::load()
                     .get(current_identity, path)
                     .is_none(),
-                "previous entry for {client:?} must not match v{version} lookup identity"
+                "stale v2 entry for {client:?} must not match the current lookup identity"
             );
         }
 
