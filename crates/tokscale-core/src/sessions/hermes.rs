@@ -10,13 +10,23 @@
 //! calendar days would otherwise land its whole lifetime on its start day
 //! (junhoyeo/tokscale#993). The rotated agent logs beside the database DO carry
 //! one line per API call with a timestamp and the call's token figures, so the
-//! parser splits each row's buckets across the days its logged calls fall in,
+//! parser emits each logged call as its own message on the day it falls in,
 //! grouped in the scan's bucket timezone. The database stays authoritative for
 //! totals: the logs only say WHEN, never HOW MUCH. Only the portion the logs
 //! actually account for is distributed — whatever they cannot account for
 //! (rotated-away calls, or turns that never reach the log) stays on the
-//! session's start day — and a row whose logs over-report its buckets keeps
-//! its whole total on the start day.
+//! session's start day as one residual message — and a row whose logs
+//! over-report its buckets keeps its whole total on the start day.
+//!
+//! The same log lines carry each call's request `latency`, which times that
+//! call's message. The residual is never timed.
+//!
+//! Estimated cost follows the same split. Full-request tiers (OpenAI 272K,
+//! xAI 200K, Haiku 5.5 100K) are selected per request, so a logged call prices
+//! from its own prompt. The residual and an unsplit row sum an unknown number
+//! of calls, so they price at the base rates like any other multi-call
+//! aggregate (see `UnifiedMessage::pricing_context`). A row Hermes recorded a
+//! non-zero cost for keeps that cost, split by tokens, and is never repriced.
 //!
 //! Native delegated-parent links and the latest `messages.timestamp` are read
 //! on the same connection. Last activity is session metadata only: it does not
@@ -26,7 +36,7 @@ use super::utils::{
     lossy_lines, open_readonly_sqlite, resolved_provider, sqlite_for_each_row_on,
     timestamp_secs_to_ms,
 };
-use super::{CostSource, UnifiedMessage};
+use super::{CostSource, PerformanceTiming, UnifiedMessage};
 use crate::bucket_tz::BucketTimezone;
 use crate::TokenBreakdown;
 use chrono::{Local, TimeZone};
@@ -254,7 +264,8 @@ fn query_usage_rows(db_path: &Path, conn: &Connection, query: &str) -> Option<Ve
 /// One `API call #N` line from a Hermes agent log: the timestamped evidence a
 /// cross-day session's buckets are split over. `input` is the fresh prompt
 /// share (`in` minus cache reads and writes), matching what Hermes stores in
-/// `session_model_usage.input_tokens`.
+/// `session_model_usage.input_tokens`. `duration_ms` is the logged request
+/// latency (request start to response end), `None` when the line has none.
 struct LoggedCall {
     call_number: i64,
     timestamp_ms: i64,
@@ -262,6 +273,14 @@ struct LoggedCall {
     output: i64,
     cache_read: i64,
     cache_write: i64,
+    duration_ms: Option<i64>,
+}
+
+/// Hermes logs `latency=%.1fs`. Zero is a measured sub-rounding call, not a
+/// missing value; anything unparseable leaves the call untimed.
+fn parse_latency_ms(value: &str) -> Option<i64> {
+    let seconds: f64 = value.strip_suffix('s')?.parse().ok()?;
+    (seconds.is_finite() && seconds >= 0.0).then(|| (seconds * 1000.0).round() as i64)
 }
 
 type LoggedCallFingerprint = (String, String, String, i64, i64, i64, i64, i64, i64);
@@ -282,6 +301,7 @@ fn parse_logged_call(line: &str) -> Option<(String, String, String, LoggedCall)>
     let mut output = 0_i64;
     let mut cache_read = 0_i64;
     let mut cache_write = 0_i64;
+    let mut duration_ms = None;
     for token in fields.split_whitespace() {
         let Some((key, value)) = token.split_once('=') else {
             continue;
@@ -295,7 +315,10 @@ fn parse_logged_call(line: &str) -> Option<(String, String, String, LoggedCall)>
             // cache reads and writes have separate stored buckets.
             "cache" => cache_read = value.split('/').next()?.parse().ok()?,
             "write" => cache_write = value.parse().ok()?,
-            // total, latency, id, upstream: not needed for the split.
+            // Timing only: a malformed latency must not discard the call's
+            // token evidence for the day split.
+            "latency" => duration_ms = parse_latency_ms(value),
+            // total, id, upstream: not needed.
             _ => {}
         }
     }
@@ -333,6 +356,7 @@ fn parse_logged_call(line: &str) -> Option<(String, String, String, LoggedCall)>
             output,
             cache_read,
             cache_write,
+            duration_ms,
         },
     ))
 }
@@ -407,7 +431,8 @@ fn load_logged_calls(
     index
 }
 
-/// One day's share of a usage row's buckets.
+/// One share of a usage row's buckets: a single logged call on its day, or the
+/// residual the logs cannot account for on the session's start day.
 struct DayShare {
     day_key: String,
     timestamp_ms: i64,
@@ -417,6 +442,9 @@ struct DayShare {
     cache_read: i64,
     cache_write: i64,
     reasoning: i64,
+    /// The call's logged latency. `None` for the residual and for a call that
+    /// logged no latency.
+    duration_ms: Option<i64>,
 }
 
 impl DayShare {
@@ -470,20 +498,19 @@ fn split_proportionally(total: i64, weights: &[i64], total_weight: i64) -> Vec<i
     parts
 }
 
-/// Allocate one usage row's buckets across the days its logged calls fall in,
-/// grouped in `bucket_timezone`.
+/// Allocate one usage row's buckets to its logged calls, each on its day in
+/// `bucket_timezone`.
 ///
 /// Only the portion the logs actually account for is distributed: each logged
-/// call's exact buckets stay on its day, and the remainder — rotated-away
-/// calls, or turns that never reach the log — stays on the
-/// session's start day, so partial evidence can never pull a lifetime total
-/// onto one recent day.
+/// call keeps its exact buckets, and the remainder — rotated-away calls, or
+/// turns that never reach the log — stays on the session's start day, so
+/// partial evidence can never pull a lifetime total onto one recent day.
 ///
 /// `None` — the caller then keeps the whole row on the session's start day —
 /// when the logs cannot speak for the row at all: no matching calls, a bucket
 /// the logs over-report relative to the authoritative database row (rotated
 /// or foreign lines), or no token weight to distribute by.
-fn allocate_row_by_days(
+fn allocate_row_by_calls(
     row: &HermesUsageRow,
     calls: &[LoggedCall],
     bucket_timezone: &BucketTimezone,
@@ -503,42 +530,38 @@ fn allocate_row_by_days(
         return None;
     }
 
-    // Keep each logged bucket on the day that produced it. The database is
+    // Keep each logged call's exact buckets as its own share. The database is
     // still authoritative for the row totals, but an accepted log line carries
     // exact per-call bucket counts, not merely an undifferentiated weight. Using
     // one combined token ratio for every bucket would move cache-read tokens to
-    // output-heavy days (and output tokens to cache-heavy days).
-    let mut shares: BTreeMap<String, DayShare> = BTreeMap::new();
+    // output-heavy days (and output tokens to cache-heavy days), and summing
+    // calls would let pricing select a full-request tier from the sum.
+    let mut shares: Vec<DayShare> = Vec::with_capacity(calls.len() + 1);
     for call in calls {
         let day_key = bucket_timezone.day_key(call.timestamp_ms);
         if day_key.is_empty() {
             return None;
         }
-        let day = shares.entry(day_key.clone()).or_insert(DayShare {
-            day_key,
-            timestamp_ms: call.timestamp_ms,
-            has_logged_evidence: true,
-            input: 0,
-            output: 0,
-            cache_read: 0,
-            cache_write: 0,
-            reasoning: 0,
-        });
-        day.timestamp_ms = day.timestamp_ms.min(call.timestamp_ms);
-        day.input += call.input;
-        day.output += call.output;
-        day.cache_read += call.cache_read;
-        day.cache_write += call.cache_write;
+        if call.input > 0 || call.output > 0 || call.cache_read > 0 || call.cache_write > 0 {
+            shares.push(DayShare {
+                day_key,
+                timestamp_ms: call.timestamp_ms,
+                has_logged_evidence: true,
+                input: call.input,
+                output: call.output,
+                cache_read: call.cache_read,
+                cache_write: call.cache_write,
+                reasoning: 0,
+                duration_ms: call.duration_ms,
+            });
+        }
     }
-    shares.retain(|_, share| {
-        share.input > 0 || share.output > 0 || share.cache_read > 0 || share.cache_write > 0
-    });
     if shares.is_empty() {
         return None;
     }
 
-    // Whatever the logs could not account for stays on the start day, merged
-    // into that day's share when the start day is itself a logged day. A row
+    // Whatever the logs could not account for stays on the start day as its
+    // own untimed share, even when the start day is itself a logged day. A row
     // the logs account for exactly gets no start-day share at all: inventing a
     // zero-token one would emit a phantom day.
     let start_ms = timestamp_secs_to_ms(row.started_at);
@@ -555,28 +578,27 @@ fn allocate_row_by_days(
         || residual_cache_read != 0
         || residual_cache_write != 0
     {
-        let start_day = shares
-            .entry(start_day_key.clone())
-            .or_insert_with(|| DayShare {
-                day_key: start_day_key.clone(),
-                timestamp_ms: start_ms,
-                has_logged_evidence: false,
-                input: 0,
-                output: 0,
-                cache_read: 0,
-                cache_write: 0,
-                reasoning: 0,
-            });
-        start_day.input += residual_input;
-        start_day.output += residual_output;
-        start_day.cache_read += residual_cache_read;
-        start_day.cache_write += residual_cache_write;
+        shares.push(DayShare {
+            day_key: start_day_key.clone(),
+            timestamp_ms: start_ms,
+            has_logged_evidence: false,
+            input: residual_input,
+            output: residual_output,
+            cache_read: residual_cache_read,
+            cache_write: residual_cache_write,
+            reasoning: 0,
+            duration_ms: None,
+        });
     }
+    // Rotated logs are read newest file first; emit in time order. The sort is
+    // stable, so same-instant shares keep log order with the residual last.
+    shares.sort_by_key(|share| share.timestamp_ms);
 
     // `reasoning_tokens` is a subset of `output_tokens`, so it follows the
-    // emitted output shares; `DayShare::tokens` keeps the per-day relationship
-    // intact even where largest-remainder rounding leaves a remainder.
-    let output_weights: Vec<i64> = shares.values().map(|share| share.output.max(0)).collect();
+    // emitted output shares; `DayShare::tokens` keeps the per-share
+    // relationship intact even where largest-remainder rounding leaves a
+    // remainder.
+    let output_weights: Vec<i64> = shares.iter().map(|share| share.output.max(0)).collect();
     let total_output: i64 = output_weights.iter().sum();
     let reasoning = row.reasoning.clamp(0, total_output);
     let reasoning_parts = if total_output > 0 {
@@ -584,11 +606,11 @@ fn allocate_row_by_days(
     } else {
         vec![0; shares.len()]
     };
-    for (share, reasoning) in shares.values_mut().zip(reasoning_parts) {
+    for (share, reasoning) in shares.iter_mut().zip(reasoning_parts) {
         share.reasoning = reasoning;
     }
 
-    Some(shares.into_values().collect())
+    Some(shares)
 }
 
 fn message_split_day_for_marker<'a>(message: &'a UnifiedMessage, marker: &str) -> Option<&'a str> {
@@ -611,6 +633,17 @@ pub fn message_logged_day(message: &UnifiedMessage) -> Option<&str> {
 pub fn message_is_day_split(message: &UnifiedMessage) -> bool {
     message_logged_day(message).is_some()
         || message_split_day_for_marker(message, RESIDUAL_DAY_KEY_MARKER).is_some()
+}
+
+/// Whether this message is exactly one logged call, so its token counts can
+/// select a full-request price tier. Mixed-cost-source groups keep a logged day
+/// but sum fragments of every call on it.
+pub(crate) fn message_is_logged_call(message: &UnifiedMessage) -> bool {
+    message_logged_day(message).is_some()
+        && !message
+            .dedup_key
+            .as_deref()
+            .is_some_and(|key| key.contains(COST_SOURCE_KEY_MARKER))
 }
 
 pub(crate) fn message_cost_day_is_ambiguous(message: &UnifiedMessage) -> bool {
@@ -675,9 +708,12 @@ fn escape_hermes_dedup_base_key(key: &str) -> String {
         )
 }
 
+/// One emitted share of a group: a single call, or a whole day when the group
+/// mixes cost sources.
 struct UsageDay {
     key_suffix: String,
     timestamp_ms: i64,
+    duration_ms: Option<i64>,
     remaining: TokenBreakdown,
     ambiguous_cost: bool,
 }
@@ -753,9 +789,38 @@ fn take_day_tokens(days: &mut [UsageDay], tokens: &TokenBreakdown) -> Vec<TokenB
     parts
 }
 
+/// Fold a mixed-cost-source group's shares into one per day, in time order.
+///
+/// The logs do not say which cost source a call belongs to, so its buckets are
+/// divided between sources. A fragment of a call is neither a request that can
+/// select a full-request price tier nor a match for the call's latency.
+fn merge_shares_by_day(shares: Vec<DayShare>) -> Vec<DayShare> {
+    let mut days: BTreeMap<String, DayShare> = BTreeMap::new();
+    for mut share in shares {
+        share.duration_ms = None;
+        let Some(day) = days.get_mut(&share.day_key) else {
+            days.insert(share.day_key.clone(), share);
+            continue;
+        };
+        // Shares arrive in time order, and a same-day residual only knows the
+        // session's start, so the first logged call sets the day's time.
+        if share.has_logged_evidence && !day.has_logged_evidence {
+            day.timestamp_ms = share.timestamp_ms;
+            day.has_logged_evidence = true;
+        }
+        day.input += share.input;
+        day.output += share.output;
+        day.cache_read += share.cache_read;
+        day.cache_write += share.cache_write;
+        day.reasoning += share.reasoning;
+    }
+    days.into_values().collect()
+}
+
 /// Explain when the group was used from the logs once; the logs do not
-/// identify the cost source of each call. Distribute each source's usage
-/// across those day shares without giving any bucket more tokens than it had.
+/// identify the cost source of each call. A single-source group keeps one
+/// share per logged call. A mixed group distributes each source's usage across
+/// day shares without giving any bucket more tokens than it had.
 fn push_group_messages(
     rows: &[HermesUsageRow],
     base_key: &str,
@@ -774,19 +839,31 @@ fn push_group_messages(
     }
     let base_key = escape_hermes_dedup_base_key(base_key);
     let mut days: Vec<UsageDay> = if let Some(shares) =
-        calls.and_then(|calls| allocate_row_by_days(&total, calls, bucket_timezone))
+        calls.and_then(|calls| allocate_row_by_calls(&total, calls, bucket_timezone))
     {
+        let per_call = rows.len() == 1;
+        let shares = if per_call {
+            shares
+        } else {
+            merge_shares_by_day(shares)
+        };
         shares
             .into_iter()
-            .map(|share| {
-                let marker = if share.has_logged_evidence {
-                    LOGGED_DAY_KEY_MARKER
-                } else {
-                    RESIDUAL_DAY_KEY_MARKER
+            .enumerate()
+            .map(|(index, share)| {
+                // Shares of one group must not share a dedup key, or the
+                // caller's dedup pass drops every share but the first. A day
+                // holds many calls, so a call's key also carries its position
+                // in the row; the day stays last for `message_logged_day`.
+                let key_suffix = match (share.has_logged_evidence, per_call) {
+                    (true, true) => format!(":{index}{LOGGED_DAY_KEY_MARKER}{}", share.day_key),
+                    (true, false) => format!("{LOGGED_DAY_KEY_MARKER}{}", share.day_key),
+                    (false, _) => format!("{RESIDUAL_DAY_KEY_MARKER}{}", share.day_key),
                 };
                 UsageDay {
-                    key_suffix: format!("{marker}{}", share.day_key),
+                    key_suffix,
                     timestamp_ms: share.timestamp_ms,
+                    duration_ms: share.duration_ms,
                     remaining: share.tokens(),
                     ambiguous_cost: false,
                 }
@@ -796,6 +873,7 @@ fn push_group_messages(
         vec![UsageDay {
             key_suffix: String::new(),
             timestamp_ms: timestamp_secs_to_ms(total.started_at),
+            duration_ms: None,
             remaining: total.tokens(),
             ambiguous_cost: false,
         }]
@@ -858,6 +936,7 @@ fn push_group_messages(
             };
             let dedup_key = format!("{key}{marker}{}", day.key_suffix);
             let mut msg = message_from_parts(row, dedup_key, day.timestamp_ms, tokens, cost);
+            msg.performance_timing = day.duration_ms.map(PerformanceTiming::Duration);
             msg.message_count = 0;
             out.push(msg);
         }

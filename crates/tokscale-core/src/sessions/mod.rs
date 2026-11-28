@@ -653,16 +653,16 @@ impl UnifiedMessage {
             billing_provider: self.billing_identity.id(),
             upstream_hint: Some(&self.provider_id),
             service_tier: self.service_tier.as_deref(),
-            // A Grok turn row aggregates every call of the turn, so
-            // per-request full-request tier boundaries cannot be inferred
-            // from its token sums (#1410). Every Capy row sums a whole
-            // hour or day bucket of a thread's requests, so the same holds.
-            // Devin Cloud rows are likewise UTC-day/session/model aggregates.
+            // Full-request tiers require one request. Grok turns, Capy
+            // buckets, cloud analytics and unsplit Gemini or Hermes rows
+            // can cover several calls. A Hermes round trip drops its log key
+            // and also prices as an aggregate.
             multi_call_aggregate: self.gemini_stats_aggregate
                 || (self.client == "grok" && self.message_count > 1)
                 || self.client == "capy"
                 || self.client == "devin-cloud"
-                || self.client == "factory-cloud",
+                || self.client == "factory-cloud"
+                || (self.client == "hermes" && !hermes::message_is_logged_call(self)),
         }
     }
 
