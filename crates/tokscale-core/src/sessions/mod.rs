@@ -226,6 +226,10 @@ pub struct UnifiedMessage {
     /// Stored separately in source caches for the parsers that set it.
     #[serde(skip)]
     pub cache_hit_rate_incomplete: bool,
+    /// Latest native Hermes message time, independent of accounting timestamps.
+    /// Hermes SQLite is parsed directly; other clients keep their cache layout.
+    #[serde(skip)]
+    pub hermes_last_active_ms: Option<i64>,
     /// Machine whose session file this message was read from: the
     /// `scanner.machineLabels` label of the folder holding the file, else
     /// `scanner.localMachineLabel` when set. `None` is the default local
@@ -603,6 +607,7 @@ impl UnifiedMessage {
             is_turn_start: false,
             model_attribution_conflicted: false,
             copilot_context: None,
+            hermes_last_active_ms: None,
             machine_label: None,
             claude_entry_uuid: ClaudeEntryUuid::Unknown,
             codex_response_id: None,

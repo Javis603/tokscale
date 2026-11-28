@@ -2103,6 +2103,7 @@ mod tests {
             pricing_model_id: None,
             estimate_status: tokscale_core::sessions::EstimateStatus::Unpriced,
             copilot_context: None,
+            hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
             grok_snapshot_updated_at: None,
