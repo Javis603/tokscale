@@ -62,6 +62,7 @@ impl From<TimingMessage> for UnifiedMessage {
             copilot_context: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
+            hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
         }
     }
@@ -160,6 +161,7 @@ impl From<BillingMessage> for UnifiedMessage {
             copilot_context: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
+            hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
         }
     }
