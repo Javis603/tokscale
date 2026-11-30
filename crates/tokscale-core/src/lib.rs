@@ -5351,18 +5351,27 @@ fn parse_all_messages_streaming<S: MessageSink>(
         sessions::muse::parse_muse_file,
     );
 
-    // Mistral Vibe `meta.json` session records carry cumulative usage stats,
-    // and pricing is resolved through Tokscale's pricing engine.
-    parse_cached_lane_deduped(
+    let mut legacy_vibe = Vec::new();
+    parse_cached_lane_deduped_with_fingerprint(
         &scan_result,
         &mut source_cache,
         pricing,
         price_window,
-        &mut all_messages,
+        &mut legacy_vibe,
         &machine_labeler,
         ClientId::Vibe,
+        |path| !path.is_dir(),
+        message_cache::SourceFingerprint::check_path_samples_only,
         sessions::vibe::parse_vibe_file,
     );
+    all_messages.extend(sessions::vibe::merge_sessions(
+        scan_result.get(ClientId::Vibe),
+        legacy_vibe,
+        |path, messages| {
+            machine_labeler.label_messages(path, messages);
+            refresh_and_price_sieved(messages, pricing, price_window);
+        },
+    ));
 
     // ZCode (Z.ai GLM-5.2 ADE) JSONL sessions. Token usage may be embedded
     // from the API response; otherwise estimated from content.
@@ -9647,17 +9656,22 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     counts.set(ClientId::Muse, muse_count);
     messages.extend(muse_msgs);
 
-    let vibe_msgs_raw: Vec<UnifiedMessage> = scan_result
-        .get(ClientId::Vibe)
+    let vibe_paths = scan_result.get(ClientId::Vibe);
+    let vibe_msgs_raw: Vec<UnifiedMessage> = vibe_paths
         .par_iter()
+        .filter(|path| !path.is_dir())
         .flat_map(|path| sessions::vibe::parse_vibe_file(path))
         .collect();
     let mut vibe_seen: HashSet<String> = HashSet::new();
-    let vibe_msgs: Vec<ParsedMessage> = vibe_msgs_raw
+    let legacy_vibe = vibe_msgs_raw
         .into_iter()
         .filter(|message| should_keep_deduped_message(&mut vibe_seen, message))
-        .map(|message| unified_to_parsed(&message))
         .collect();
+    let vibe_msgs: Vec<ParsedMessage> =
+        sessions::vibe::merge_sessions(vibe_paths, legacy_vibe, |_, _| {})
+            .iter()
+            .map(unified_to_parsed)
+            .collect();
     let vibe_count = summed_parsed_message_count(&vibe_msgs);
     counts.set(ClientId::Vibe, vibe_count);
     messages.extend(vibe_msgs);
