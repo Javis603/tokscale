@@ -358,9 +358,9 @@ fn journal_usage(path: &Path) -> impl Iterator<Item = (u64, Option<i64>, TokenBr
     })
 }
 
-fn parse_unified_session(session: &Path) -> Vec<UnifiedMessage> {
+fn parse_unified_session(session: &Path) -> (Vec<UnifiedMessage>, i64) {
     let Some(id) = session.file_name().and_then(|id| id.to_str()) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     read_unified_session(session, id)
         .or_else(|| read_unified_session(session, id))
@@ -368,7 +368,7 @@ fn parse_unified_session(session: &Path) -> Vec<UnifiedMessage> {
 }
 
 // None signals that Vibe rotated the store while it was being read.
-fn read_unified_session(session: &Path, id: &str) -> Option<Vec<UnifiedMessage>> {
+fn read_unified_session(session: &Path, id: &str) -> Option<(Vec<UnifiedMessage>, i64)> {
     let current = current_generation(session, id);
     let generation = current
         .as_ref()
@@ -432,6 +432,7 @@ fn read_unified_session(session: &Path, id: &str) -> Option<Vec<UnifiedMessage>>
     segments.sort_unstable();
 
     let mut messages = Vec::new();
+    let mut dated_tokens = 0_i64;
     let mut dated_covered = TokenBreakdown::default();
     let mut last_sequence = 0;
     let mut prior = segments.first().and_then(|(start, _)| {
@@ -482,6 +483,9 @@ fn read_unified_session(session: &Path, id: &str) -> Option<Vec<UnifiedMessage>>
                 }
                 dated_covered = covered;
             }
+            if time.is_some() {
+                dated_tokens = dated_tokens.saturating_add(delta.total());
+            }
             let mut message = vibe_message(&meta, id, time.unwrap_or_else(fallback), delta);
             message.dedup_key = Some(format!("vibe:{id}:projection:{sequence}"));
             messages.push(message);
@@ -500,9 +504,9 @@ fn read_unified_session(session: &Path, id: &str) -> Option<Vec<UnifiedMessage>>
     }
     if messages.is_empty() {
         // Keep accepting a legacy-style stats file in this location.
-        return Some(parse_vibe_file(&meta_path));
+        return Some((parse_vibe_file(&meta_path), 0));
     }
-    Some(messages)
+    Some((messages, dated_tokens))
 }
 
 pub(crate) fn merge_sessions(
@@ -516,9 +520,9 @@ pub(crate) fn merge_sessions(
         .par_iter()
         .filter(|path| path.is_dir())
         .map(|path| {
-            let mut messages = parse_unified_session(path);
+            let (mut messages, dated_tokens) = parse_unified_session(path);
             prepare(path, &mut messages);
-            messages
+            (messages, dated_tokens)
         })
         .collect();
     let legacy_sessions: HashMap<_, _> = legacy
@@ -530,40 +534,41 @@ pub(crate) fn merge_sessions(
             )
         })
         .collect();
+    let mut known_counts: HashMap<_, _> = legacy_sessions
+        .iter()
+        .map(|(id, (_, count))| (id.clone(), *count))
+        .collect();
     let mut selected = BTreeMap::new();
-    for mut messages in unified {
+    for (messages, dated_tokens) in unified {
         let Some(first) = messages.first() else {
             continue;
         };
         let id = first.session_id.clone();
-        let snapshot_key = format!("vibe:{id}");
-        let mut total = 0_i64;
-        let mut dated = 0_i64;
-        let mut count = 0_i32;
-        for message in &messages {
-            let tokens = message.tokens.total();
-            total = total.saturating_add(tokens);
-            if message.dedup_key.as_deref() != Some(snapshot_key.as_str()) {
-                dated = dated.saturating_add(tokens);
-            }
-            count = count.saturating_add(message.message_count);
-        }
-        let (legacy_total, legacy_count) = legacy_sessions.get(&id).copied().unwrap_or_default();
+        let total = messages.iter().fold(0_i64, |sum, message| {
+            sum.saturating_add(message.tokens.total())
+        });
+        let count = messages.iter().fold(0_i32, |sum, message| {
+            sum.saturating_add(message.message_count)
+        });
+        let known = known_counts.entry(id.clone()).or_default();
+        *known = (*known).max(count);
+        let legacy_total = legacy_sessions.get(&id).map_or(0, |(total, _)| *total);
         // Prefer the copy with more usage, then the one that can date more of it.
-        let coverage = (total, dated);
+        let coverage = (total, dated_tokens);
         if total >= legacy_total
             && selected
                 .get(&id)
-                .is_none_or(|(current, _)| coverage > *current)
+                .is_none_or(|(current, _, _)| coverage > *current)
         {
-            // Preserve any known count not represented by the selected rows.
-            messages[0].message_count += legacy_count.saturating_sub(count).max(0);
-            selected.insert(id, (coverage, messages));
+            selected.insert(id, (coverage, count, messages));
         }
     }
     let mut messages = legacy;
     messages.retain(|message| !selected.contains_key(&message.session_id));
-    messages.extend(selected.into_values().flat_map(|(_, messages)| messages));
+    messages.extend(selected.into_iter().flat_map(|(id, (_, count, mut rows))| {
+        rows[0].message_count += known_counts[&id] - count;
+        rows
+    }));
     messages
 }
 
@@ -611,6 +616,22 @@ mod tests {
         }
         fs::write(journal.join("0000000000000001.jsonl"), records).unwrap();
 
+        let fallback = dir.path().join("fallback/session");
+        fs::create_dir_all(&fallback).unwrap();
+        fs::write(
+            fallback.join("meta.json"),
+            r#"{"session_id":"session","stats":{"steps":5,"session_prompt_tokens":2400,"session_completion_tokens":400,"session_cached_tokens":2000}}"#,
+        ).unwrap();
+        let undated_journal = snapshot_only.join("journal");
+        fs::create_dir_all(&undated_journal).unwrap();
+        let undated_records = fs::read_to_string(journal.join("0000000000000001.jsonl")).unwrap();
+        let mut undated = String::new();
+        for line in undated_records.lines() {
+            let mut record: Value = serde_json::from_str(line).unwrap();
+            record["payload"]["delta"][0]["state"]["session"]["updatedAt"] = Value::Null;
+            undated.push_str(&format!("{record}\n"));
+        }
+
         let mut legacy = vibe_message(
             &Value::Null,
             "session",
@@ -630,7 +651,8 @@ mod tests {
         );
         assert_eq!(snapshot_rows[0].message_count, 5);
 
-        let rows = merge_sessions(&[snapshot_only, with_journal], vec![legacy], |_, _| {});
+        fs::write(undated_journal.join("0000000000000001.jsonl"), undated).unwrap();
+        let rows = merge_sessions(&[snapshot_only, fallback, with_journal], vec![], |_, _| {});
         assert_eq!(rows.len(), 2);
         assert_eq!(rows.iter().map(|row| row.message_count).sum::<i32>(), 5);
         assert_eq!(
