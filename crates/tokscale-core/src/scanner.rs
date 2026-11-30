@@ -635,10 +635,16 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
     // `exthost` is descended into, which keeps an unfamiliar layout correct
     // and merely unpruned.
     let prune_extension_siblings = pattern == "codebuddy-extension-log";
+    let vibe_unified = Path::new(root).join("unified");
 
     let mut entries: Vec<DiscoveredFile> = WalkDir::new(root)
         .into_iter()
         .filter_entry(|e| {
+            // A unified store is parsed once per session. Skip its transcript
+            // chunks, unreferenced generations, and journal in the general walk.
+            if pattern == "vibe-session" && e.depth() > 2 && e.path().starts_with(&vibe_unified) {
+                return false;
+            }
             if !prune_extension_siblings || !e.file_type().is_dir() {
                 return true;
             }
@@ -654,6 +660,9 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
         .filter_map(|e| e.ok())
         .filter(|e| {
             let path = e.path();
+            if pattern == "vibe-session" && path.starts_with(&vibe_unified) {
+                return e.depth() == 2 && e.file_type().is_dir();
+            }
             // WalkDir already knows the entry type from the directory read, so
             // trust it for the common regular-file case and avoid a redundant
             // stat() per file (warm scans over huge trees were stat-bound).

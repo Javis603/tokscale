@@ -2730,11 +2730,11 @@ fn parser_version(client: ClientId) -> u32 {
         // v3->v4: the current generation's folded `tokenUsage` snapshot seeds
         // the journal envelope, so sessions whose retained segments carry no
         // `set_envelope` keep the usage folded before them.
-        // v4->v5: unified session rows are dated by `start_time` instead of
+        // v5->v6: unified session rows are dated by `start_time` instead of
         // `end_time`, so a resume can no longer relocate the session's
-        // cumulative usage onto the resume day. Warm v4 entries keep the
+        // cumulative usage onto the resume day. Warm v5 entries keep the
         // moving `end_time` stamp until their sources change.
-        ClientId::Vibe => 5,
+        ClientId::Vibe => 6,
         // v1->v2: cumulative total differencing and fork deduplication.
         // v2->v3: dedup keys name the provider session and turn, so a row
         // mirrored from a Claude transcript or Codex rollout can yield to it.
@@ -11813,7 +11813,7 @@ mod tests {
 
     #[test]
     fn test_vibe_parser_version() {
-        assert_eq!(parser_version(ClientId::Vibe), 5);
+        assert_eq!(parser_version(ClientId::Vibe), 6);
     }
 
     #[test]
