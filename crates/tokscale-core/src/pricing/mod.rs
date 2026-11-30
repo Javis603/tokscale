@@ -3849,8 +3849,7 @@ fn warn_incomplete_pricing_once(raw_model: &str, fired: &std::sync::Once) {
 /// while `tokscale pricing explain --json` remains the authoritative per-row
 /// list.
 pub fn warn_incomplete_pricing(raw_model: &str) {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    warn_incomplete_pricing_once(raw_model, &WARNED);
+    warn_incomplete_pricing_once(raw_model, &INCOMPLETE_PRICING_WARNING);
 }
 
 #[cfg(test)]
@@ -3980,4 +3979,10 @@ mod incomplete_pricing_warning_tests {
         assert_eq!(display_model_id("private/models/local-model"), None);
         assert_eq!(display_model_id("C:relative-path"), None);
     }
+
+static INCOMPLETE_PRICING_WARNING: std::sync::Once = std::sync::Once::new();
+
+pub(crate) fn incomplete_pricing_warned() -> bool {
+    INCOMPLETE_PRICING_WARNING.is_completed()
+}
 }
