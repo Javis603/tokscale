@@ -186,21 +186,27 @@ pub fn parse_vibe_file(path: &Path) -> Vec<UnifiedMessage> {
 
     let mut message = vibe_message(meta, &session_id, timestamp, tokens);
 
-    if let Some(steps) = stats
-        .get("steps")
-        .and_then(Value::as_i64)
-        .filter(|&s| s > 0)
-    {
-        message.message_count = steps.min(i32::MAX as i64) as i32;
-    } else if let Some(total_msgs) = meta
-        .get("total_messages")
-        .and_then(Value::as_i64)
-        .filter(|&m| m > 0)
-    {
-        message.message_count = total_msgs.min(i32::MAX as i64) as i32;
+    if let Some(count) = metadata_message_count(meta) {
+        message.message_count = count;
     }
 
     vec![message]
+}
+
+fn metadata_message_count(meta: &Value) -> Option<i32> {
+    [meta.pointer("/stats/steps"), meta.get("total_messages")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_i64)
+        .find(|&count| count > 0)
+        .map(|count| count.min(i32::MAX as i64) as i32)
+}
+
+fn preserve_message_count(rows: &mut [UnifiedMessage], known: i32) {
+    let count = rows
+        .iter()
+        .fold(0_i32, |sum, row| sum.saturating_add(row.message_count));
+    rows[0].message_count += (known - count).max(0);
 }
 
 fn vibe_message(
@@ -506,6 +512,9 @@ fn read_unified_session(session: &Path, id: &str) -> Option<(Vec<UnifiedMessage>
         // Keep accepting a legacy-style stats file in this location.
         return Some((parse_vibe_file(&meta_path), 0));
     }
+    if let Some(count) = metadata_message_count(&meta) {
+        preserve_message_count(&mut messages, count);
+    }
     Some((messages, dated_tokens))
 }
 
@@ -525,6 +534,23 @@ pub(crate) fn merge_sessions(
             (messages, dated_tokens)
         })
         .collect();
+    let mut titles = HashMap::new();
+    let mut workspaces = HashMap::new();
+    for row in legacy
+        .iter()
+        .chain(unified.iter().flat_map(|(rows, _)| rows))
+    {
+        if let Some(title) = &row.session_title {
+            titles
+                .entry(row.session_id.clone())
+                .or_insert_with(|| title.clone());
+        }
+        if let Some(key) = &row.workspace_key {
+            workspaces
+                .entry(row.session_id.clone())
+                .or_insert_with(|| (key.clone(), row.workspace_label.clone()));
+        }
+    }
     let legacy_sessions: HashMap<_, _> = legacy
         .iter()
         .map(|message| {
@@ -569,6 +595,16 @@ pub(crate) fn merge_sessions(
         rows[0].message_count += known_counts[&id] - count;
         rows
     }));
+    for row in &mut messages {
+        if row.session_title.is_none() {
+            row.session_title = titles.get(&row.session_id).cloned();
+        }
+        if row.workspace_key.is_none() {
+            if let Some((key, label)) = workspaces.get(&row.session_id) {
+                row.set_workspace(Some(key.clone()), label.clone());
+            }
+        }
+    }
     messages
 }
 
@@ -632,8 +668,13 @@ mod tests {
             undated.push_str(&format!("{record}\n"));
         }
 
+        fs::write(
+            snapshot_only.join("meta.json"),
+            r#"{"session_id":"session","stats":{"steps":7}}"#,
+        )
+        .unwrap();
         let mut legacy = vibe_message(
-            &Value::Null,
+            &serde_json::json!({"title":"Known title","origin_directory":"/projects/vibe"}),
             "session",
             created,
             TokenBreakdown {
@@ -649,12 +690,19 @@ mod tests {
             vec![legacy.clone()],
             |_, _| {},
         );
-        assert_eq!(snapshot_rows[0].message_count, 5);
+        assert_eq!(
+            (
+                snapshot_rows[0].message_count,
+                snapshot_rows[0].session_title.as_deref(),
+                snapshot_rows[0].workspace_key.as_deref()
+            ),
+            (7, Some("Known title"), Some("/projects/vibe")),
+        );
 
         fs::write(undated_journal.join("0000000000000001.jsonl"), undated).unwrap();
         let rows = merge_sessions(&[snapshot_only, fallback, with_journal], vec![], |_, _| {});
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows.iter().map(|row| row.message_count).sum::<i32>(), 5);
+        assert_eq!(rows.iter().map(|row| row.message_count).sum::<i32>(), 7);
         assert_eq!(
             rows.iter()
                 .find(|row| row.timestamp == next_day)
