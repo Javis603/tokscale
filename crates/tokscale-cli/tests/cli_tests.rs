@@ -1196,6 +1196,71 @@ fn recent_usage_uses_capture_dates_for_bounded_and_today_reports() {
 }
 
 #[test]
+fn recent_usage_preserves_codex_fallback_time_across_cache_paths() {
+    use std::io::Write;
+
+    let home = create_codex_fixture_dir();
+    let path = home.path().join(".codex/sessions/session-1.jsonl");
+    let capture = 1_767_225_660_000_u64; // 2026-01-01 00:01 UTC
+    let minute = (capture / 60_000 - 1).to_string();
+    let append_untimed = |input_tokens| {
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": { "last_token_usage": { "input_tokens": input_tokens } }
+                }
+            }),
+        )
+        .unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_millis(capture - 30_000))
+            .unwrap();
+    };
+    let check = |pass: &str, input_tokens| {
+        let output = offline_cmd_with_home(home.path())
+            .env("TOKSCALE_REPORT_RECENT_AT_MS", capture.to_string())
+            .args([
+                "--offline",
+                "--json",
+                "--no-spinner",
+                "--bucket-timezone",
+                "UTC",
+                "--client",
+                "codex",
+                "--today",
+            ])
+            .assert()
+            .success();
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(report["totalInput"], input_tokens, "{pass}");
+        assert_eq!(
+            report["recentUsage"],
+            serde_json::json!({
+                "byClient": { "codex": { (minute.clone()): [150, 0] } },
+                "unallocatedClients": ["codex"]
+            }),
+            "{pass}",
+        );
+    };
+
+    append_untimed(200);
+    check("cold", 300);
+    let cache = sandbox_config_dir(home.path()).join("cache/source-message-cache-v2/codex");
+    assert!(
+        cache.read_dir().unwrap().next().is_some(),
+        "the cold scan must write a Codex cache shard"
+    );
+    check("warm", 300);
+    append_untimed(40);
+    check("after append", 340);
+}
+
+#[test]
 fn recent_usage_preserves_kimi_and_junie_timestamp_provenance_on_warm_scans() {
     let home = TempDir::new().unwrap();
     let timestamp = 1_767_225_600_000_u64; // 2026-01-01 00:00 UTC

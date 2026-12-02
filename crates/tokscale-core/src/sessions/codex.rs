@@ -2016,6 +2016,10 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
         &mut unresolved_model_events,
     );
 
+    for &index in &fallback_timestamp_indices {
+        messages[index].timestamp_is_fallback = true;
+    }
+
     ParsedCodexFile {
         messages,
         fallback_timestamp_indices,

@@ -2372,7 +2372,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             pricing,
             is_headless,
             &parsed.fallback_timestamp_indices,
-            fallback_timestamp,
+            Some(fallback_timestamp),
             None,
         );
         if !parsed.parse_succeeded || parsed.unresolved_model_events {
@@ -2415,12 +2415,15 @@ fn parse_all_messages_streaming<S: MessageSink>(
         pricing: Option<&pricing::PricingService>,
         is_headless: bool,
         fallback_timestamp_indices: &[usize],
-        fallback_timestamp: i64,
+        fallback_timestamp: Option<i64>,
         price_window: Option<&PricingWindow<'_>>,
     ) -> Vec<UnifiedMessage> {
         for index in fallback_timestamp_indices {
             if let Some(message) = messages.get_mut(*index) {
-                message.set_timestamp(fallback_timestamp);
+                if let Some(timestamp) = fallback_timestamp {
+                    message.set_timestamp(timestamp);
+                }
+                message.timestamp_is_fallback = true;
             }
         }
         refresh_and_price_sieved(&mut messages, pricing, price_window);
@@ -3677,8 +3680,8 @@ fn parse_all_messages_streaming<S: MessageSink>(
                         entry.messages,
                         pricing,
                         is_headless,
-                        &[],
-                        0,
+                        &entry.fallback_timestamp_indices,
+                        None,
                         price_window,
                     ),
                     retained_message_keys: HashSet::new(),
@@ -3762,7 +3765,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                         pricing,
                         is_headless,
                         &cached.fallback_timestamp_indices,
-                        fallback_timestamp,
+                        Some(fallback_timestamp),
                         price_window,
                     );
                     return (
@@ -3821,7 +3824,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                                     pricing,
                                     is_headless,
                                     &fallback_timestamp_indices,
-                                    fallback_timestamp,
+                                    Some(fallback_timestamp),
                                     None,
                                 );
 
