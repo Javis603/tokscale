@@ -1832,7 +1832,8 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // v6->v7: billing evidence inherited from the CLI session manifest
             // is labelled session-level instead of record-level (the shared
             // base's overlap fix moved v5 to v6 in the same release).
-            (ClientId::Cline, 4),
+            // Cline v8 preserves file-time fallback provenance.
+            (ClientId::Cline, 5),
         ],
     },
     SharedParserFamily {
@@ -1962,7 +1963,8 @@ fn parser_version(client: ClientId) -> u32 {
         // transcript events now carry billing identity only from time-bound
         // message/model-change evidence.
         // v8->v9: include identity/zstd SQL transcript archives.
-        ClientId::OpenClaw => 9,
+        // v9->v10: distinguish event timestamps from file and archive times.
+        ClientId::OpenClaw => 10,
         // These clients accumulated parser-only invalidations under the old
         // global schema. Their independent counters start from those histories
         // so future changes have an obvious local version to increment.
@@ -2451,7 +2453,7 @@ pub(crate) struct CachedSourceEntry {
     pub messages: Vec<UnifiedMessage>,
     /// Namespace-specific indices that have to survive with the message vector.
     ///
-    /// For Amp, Codex, Gemini and Kimi these identify fallback-timestamp messages. For Claude they
+    /// For live sources these identify fallback-timestamp messages. For Claude they
     /// identify messages retained after the live transcript stopped containing
     /// them, plus a trailing [`CLAUDE_RETENTION_PROVENANCE_MARKER`]. Claude
     /// never used this vector before retention provenance, so the second
@@ -3236,6 +3238,31 @@ impl From<LegacyCachedSourceEntryV6> for CachedSourceEntry {
 }
 
 impl CachedSourceEntry {
+    /// Snapshot the parsed rows and their event-time provenance in the same traversal.
+    pub(crate) fn from_live_messages(
+        identity: CacheIdentity,
+        path: &Path,
+        fingerprint: SourceFingerprint,
+        rows: &[UnifiedMessage],
+    ) -> Self {
+        let mut messages = Vec::with_capacity(rows.len());
+        let mut fallback_indices = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            if row.timestamp_is_fallback {
+                fallback_indices.push(index);
+            }
+            messages.push(row.clone());
+        }
+        Self::new(
+            identity,
+            path,
+            fingerprint,
+            messages,
+            fallback_indices,
+            None,
+        )
+    }
+
     pub(crate) fn new(
         identity: CacheIdentity,
         path: &Path,
@@ -4512,6 +4539,13 @@ fn validate_shard_entries(
         if entry.needs_retention_provenance_migration() {
             for message in &mut entry.messages {
                 message.timestamp_is_fallback = true;
+            }
+        }
+        if !entry.is_claude_namespace() && identity.namespace != ClientId::Codex.as_str() {
+            for &index in &entry.fallback_timestamp_indices {
+                if let Some(row) = entry.messages.get_mut(index) {
+                    row.timestamp_is_fallback = true;
+                }
             }
         }
         let key = CacheKey::from_entry(entry);
@@ -7253,12 +7287,12 @@ mod tests {
     /// v7 retires SQLite scans that omitted compressed transcript rows.
     #[test]
     fn test_openclaw_parser_version_invalidates_v6_entries() {
-        assert_eq!(parser_version(ClientId::OpenClaw), 9);
+        assert_eq!(parser_version(ClientId::OpenClaw), 10);
     }
 
     #[test]
     fn test_lossy_jsonl_parser_versions_invalidate_v3_entries() {
-        assert_eq!(parser_version(ClientId::PrimeAgent), 9);
+        assert_eq!(parser_version(ClientId::PrimeAgent), 10);
         assert_eq!(parser_version(ClientId::Reasonix), 4);
     }
 
@@ -7280,9 +7314,9 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 6,
-                ClientId::Omp => 4,
-                _ => 3,
+                ClientId::Pi => 7,
+                ClientId::Omp => 5,
+                _ => 4,
             };
             assert_eq!(
                 current.parser_version,
@@ -7330,9 +7364,9 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 4,
-                ClientId::Omp => 2,
-                _ => 1,
+                ClientId::Pi => 5,
+                ClientId::Omp => 3,
+                _ => 2,
             };
             assert_eq!(
                 current.parser_version,
@@ -7380,9 +7414,9 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 5,
-                ClientId::Omp => 3,
-                _ => 2,
+                ClientId::Pi => 6,
+                ClientId::Omp => 4,
+                _ => 3,
             };
             assert_eq!(
                 current.parser_version,
@@ -7426,7 +7460,7 @@ mod tests {
         );
         let fingerprint = SourceFingerprint::from_path(source.path()).unwrap();
         let current = CacheIdentity::for_client(ClientId::Omp);
-        assert_eq!(current.parser_version, 8);
+        assert_eq!(current.parser_version, 9);
         let previous = CacheIdentity {
             namespace: current.namespace,
             parser_version: 7,
@@ -7458,7 +7492,7 @@ mod tests {
                 b"{\"type\":\"session\",\"version\":3,\"id\":\"root\",\"cwd\":\"/tmp/project\"}\n{\"type\":\"message\",\"id\":\"valid\",\"message\":{\"role\":\"assistant\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5\",\"usage\":{\"input\":20,\"output\":8}}}\n".as_slice(),
                 "stale-prime-v3",
                 "anthropic",
-                9,
+                10,
             ),
             (
                 ClientId::Reasonix,
@@ -7523,13 +7557,11 @@ mod tests {
             assert_eq!(rebuilt.len(), 1);
             assert_eq!(rebuilt[0].provider_id, expected_provider);
             assert_ne!(rebuilt[0].tokens.input, 999);
-            cache.insert(CachedSourceEntry::new(
+            cache.insert(CachedSourceEntry::from_live_messages(
                 current_identity,
                 source.path(),
                 fingerprint,
-                rebuilt.clone(),
-                Vec::new(),
-                None,
+                &rebuilt,
             ));
             cache.save_if_dirty();
 
@@ -8523,7 +8555,7 @@ mod tests {
         cache.save_if_dirty();
         let warm = SourceMessageCache::load();
         let cached = warm.get(identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 9);
+        assert_eq!(cached.parser_version, identity.parser_version);
         assert_eq!(cached.messages, parsed);
     }
 
@@ -10110,7 +10142,7 @@ mod tests {
                 &[
                     (ClientId::RooCode, 0),
                     (ClientId::KiloCode, 0),
-                    (ClientId::Cline, 4),
+                    (ClientId::Cline, 5),
                 ],
             ),
             (
@@ -11012,7 +11044,7 @@ mod tests {
     fn test_roo_kilo_family_parser_versions_after_cache_overlap_fix() {
         assert_eq!(parser_version(ClientId::RooCode), 3);
         assert_eq!(parser_version(ClientId::KiloCode), 3);
-        assert_eq!(parser_version(ClientId::Cline), 7);
+        assert_eq!(parser_version(ClientId::Cline), 8);
         assert_eq!(parser_version(ClientId::Kilo), 2);
     }
 

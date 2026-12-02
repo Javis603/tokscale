@@ -1276,7 +1276,41 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
     let gemini_headless = home
         .path()
         .join(".gemini/tmp/project/chats/session-headless.jsonl");
+    let openclaw = home
+        .path()
+        .join(".openclaw/agents/main/sessions/test.jsonl");
+    let pi = home.path().join(".pi/agent/sessions/test.jsonl");
+    let cline = home
+        .path()
+        .join(".cline/data/sessions/test/test.messages.json");
     for (path, content) in [
+        (
+            &openclaw,
+            concat!(
+                r#"{"type":"message","id":"fallback","message":{"role":"assistant","model":"gpt-5","usage":{"input":120}}}"#,
+                "\n",
+                r#"{"type":"message","id":"timed","timestamp":"2026-01-01T00:00:03Z","message":{"role":"assistant","model":"gpt-5","usage":{"input":30}}}"#,
+                "\n",
+            ),
+        ),
+        (
+            &pi,
+            concat!(
+                r#"{"type":"session","id":"test"}"#,
+                "\n",
+                r#"{"type":"message","id":"fallback","message":{"role":"assistant","model":"gpt-5","usage":{"input":120}}}"#,
+                "\n",
+                r#"{"type":"message","id":"timed","message":{"role":"assistant","model":"gpt-5","timestamp":1767225603000,"usage":{"input":30}}}"#,
+                "\n",
+            ),
+        ),
+        (
+            &cline,
+            r#"{"sessionId":"test","messages":[
+                {"id":"fallback","role":"assistant","modelInfo":{"id":"gpt-5"},"metrics":{"inputTokens":120}},
+                {"id":"timed","role":"assistant","ts":1767225603000,"modelInfo":{"id":"gpt-5"},"metrics":{"inputTokens":30}}
+            ]}"#,
+        ),
         (
             &claude,
             concat!(
@@ -1354,20 +1388,24 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
                 "--bucket-timezone",
                 "UTC",
                 "--client",
-                "amp,claude,gemini,kimi,junie",
+                "amp,claude,cline,gemini,junie,kimi,openclaw,pi",
                 "--today",
             ])
             .assert()
             .success();
         let report: serde_json::Value =
             serde_json::from_slice(&output.get_output().stdout).unwrap();
-        assert_eq!(report["totalInput"], 808);
+        assert_eq!(report["totalInput"], 1258);
         let usage = &report["recentUsage"];
         assert_eq!(
             usage["unallocatedClients"],
-            serde_json::json!(["amp", "claude", "gemini", "junie", "kimi"])
+            serde_json::json!([
+                "amp", "claude", "cline", "gemini", "junie", "kimi", "openclaw", "pi"
+            ])
         );
-        for client in ["amp", "claude", "gemini", "junie", "kimi"] {
+        for client in [
+            "amp", "claude", "cline", "gemini", "junie", "kimi", "openclaw", "pi",
+        ] {
             assert_eq!(
                 usage["byClient"][client][&minute],
                 serde_json::json!([30, 0])
@@ -1375,7 +1413,7 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
         }
         if pass == "cold" {
             let cache = sandbox_config_dir(home.path()).join("cache/source-message-cache-v2");
-            for client in ["amp", "claude", "gemini", "kimi"] {
+            for client in ["amp", "claude", "cline", "gemini", "kimi", "openclaw", "pi"] {
                 assert!(
                     cache.join(client).read_dir().unwrap().next().is_some(),
                     "the cold scan must write a {client} cache shard for the warm scan"

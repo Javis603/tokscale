@@ -2614,19 +2614,6 @@ fn parse_all_messages_streaming<S: MessageSink>(
         ) -> Option<message_cache::FingerprintStatus>,
     {
         let mut cached = source_cache.take(identity, path);
-        let records_fallback_indices = identity
-            == message_cache::CacheIdentity::for_client(ClientId::Amp)
-            || identity == message_cache::CacheIdentity::for_client(ClientId::Kimi)
-            || identity == message_cache::CacheIdentity::for_client(ClientId::Gemini);
-        if records_fallback_indices {
-            if let Some(entry) = cached.as_mut() {
-                for &index in &entry.fallback_timestamp_indices {
-                    if let Some(message) = entry.messages.get_mut(index) {
-                        message.timestamp_is_fallback = true;
-                    }
-                }
-            }
-        }
         // An entry written before retention provenance existed cannot say
         // which of its rows the live transcript already dropped, so serving it
         // warm presents a retained copy of a response as a live one — and the
@@ -2783,24 +2770,14 @@ fn parse_all_messages_streaming<S: MessageSink>(
             None
         } else {
             Some(match history {
-                HistoryRetention::LiveFileOnly => message_cache::CachedSourceEntry::new(
-                    identity,
-                    path,
-                    fingerprint,
-                    messages.clone(),
-                    if records_fallback_indices {
-                        messages
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(index, message)| {
-                                message.timestamp_is_fallback.then_some(index)
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    },
-                    None,
-                ),
+                HistoryRetention::LiveFileOnly => {
+                    message_cache::CachedSourceEntry::from_live_messages(
+                        identity,
+                        path,
+                        fingerprint,
+                        &messages,
+                    )
+                }
                 HistoryRetention::RetainObserved { .. } => {
                     message_cache::CachedSourceEntry::new_with_retained_message_keys(
                         identity,
@@ -3161,13 +3138,11 @@ fn parse_all_messages_streaming<S: MessageSink>(
             if fingerprint_after == fingerprint_before {
                 let (mut messages, accounting) = parsed;
                 let cache_entry = (!messages.is_empty()).then(|| {
-                    message_cache::CachedSourceEntry::new(
+                    message_cache::CachedSourceEntry::from_live_messages(
                         identity,
                         path,
                         fingerprint_after,
-                        messages.clone(),
-                        Vec::new(),
-                        None,
+                        &messages,
                     )
                     .with_prime_accounting(accounting.clone())
                 });
