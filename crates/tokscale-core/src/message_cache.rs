@@ -7738,8 +7738,8 @@ mod tests {
         // Extension logs and JSONL transcripts are append-only and keep their
         // fingerprints forever, so only the family version retires the v2 rows
         // that were cached before either duration source was read.
-        assert_eq!(parser_version(ClientId::CodeBuddy), 3);
-        assert_eq!(parser_version(ClientId::WorkBuddy), 3);
+        assert_eq!(parser_version(ClientId::CodeBuddy), 4);
+        assert_eq!(parser_version(ClientId::WorkBuddy), 4);
     }
 
     #[test]

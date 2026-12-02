@@ -28,9 +28,9 @@ const DEFAULT_PROVIDER: &str = "tencent";
 /// line over the usage rows of that turn as independent performance timing,
 /// so JSONL transcripts report throughput without extending activity spans.
 ///
-/// Logs are append-only, so cached rows from an older version have to be
-/// re-parsed to gain either field.
-pub(crate) const TENCENT_BUDDY_PARSER_BASE_VERSION: u32 = 3;
+/// Version 4 distinguishes event timestamps from file modification times
+/// in cached transcripts and extension settlements.
+pub(crate) const TENCENT_BUDDY_PARSER_BASE_VERSION: u32 = 4;
 
 #[derive(Debug, Deserialize)]
 struct BuddyLine {
@@ -307,6 +307,8 @@ pub(crate) fn parse_jsonl_file(
             0.0,
         );
 
+        message.timestamp_is_fallback = item.timestamp.is_none();
+
         if let Some(workspace_key) = item.cwd.as_deref().and_then(normalize_workspace_key) {
             let workspace_label = workspace_label_from_key(&workspace_key);
             message.set_workspace(Some(workspace_key), workspace_label);
@@ -505,6 +507,7 @@ pub(crate) fn parse_extension_log_file(
             tokens,
             0.0,
         );
+        message.timestamp_is_fallback = parsed_settled_at.is_none();
         message.performance_timing = performance_timing;
         // Key on the SECOND, not the millisecond. The same [AgentReporter] line
         // is written to multiple sinks (the extension's own log AND the host's
@@ -840,6 +843,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(message.timestamp, settled_at);
+        assert!(!message.timestamp_is_fallback);
         let span = crate::sessionize::SessionSpan::from_message(
             message,
             &mut crate::sessionize::SpanInterner::default(),
@@ -1119,6 +1123,7 @@ mod tests {
         assert_eq!(messages.len(), 1);
         // The settlement line has no parsable clock. Falling back to the file
         // mtime would have invented a duration spanning the whole file's life.
+        assert!(messages[0].timestamp_is_fallback);
         assert_eq!(messages[0].duration_ms, None);
     }
 }

@@ -1287,7 +1287,16 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
         .path()
         .join(".grok/sessions/project/test/updates.jsonl");
     let signals = grok.with_file_name("signals.json");
+    let codebuddy = home.path().join(".codebuddy/projects/project/test.jsonl");
+    let workbuddy = home.path().join(".workbuddy/projects/project/test.jsonl");
+    let buddy_rows = concat!(
+        r#"{"id":"fallback","type":"function_call","providerData":{"rawUsage":{"prompt_tokens":120}}}"#,
+        "\n",
+        r#"{"id":"timed","timestamp":1767225603000,"type":"function_call","providerData":{"rawUsage":{"prompt_tokens":30}}}"#,
+    );
     for (path, content) in [
+        (&codebuddy, buddy_rows),
+        (&workbuddy, buddy_rows),
         (
             &grok,
             r#"{"method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_message_chunk"},"_meta":{"totalTokens":30,"agentTimestampMs":1767225603000}}}"#,
@@ -1387,6 +1396,19 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
             .unwrap();
     }
 
+    let clients = [
+        "amp",
+        "claude",
+        "cline",
+        "codebuddy",
+        "gemini",
+        "grok",
+        "junie",
+        "kimi",
+        "openclaw",
+        "pi",
+        "workbuddy",
+    ];
     for pass in ["cold", "warm"] {
         let output = offline_cmd_with_home(home.path())
             .env("TOKSCALE_REPORT_RECENT_AT_MS", capture.to_string())
@@ -1397,24 +1419,17 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
                 "--bucket-timezone",
                 "UTC",
                 "--client",
-                "amp,claude,cline,gemini,grok,junie,kimi,openclaw,pi",
+                &clients.join(","),
                 "--today",
             ])
             .assert()
             .success();
         let report: serde_json::Value =
             serde_json::from_slice(&output.get_output().stdout).unwrap();
-        assert_eq!(report["totalInput"], 1408);
+        assert_eq!(report["totalInput"], 1708);
         let usage = &report["recentUsage"];
-        assert_eq!(
-            usage["unallocatedClients"],
-            serde_json::json!([
-                "amp", "claude", "cline", "gemini", "grok", "junie", "kimi", "openclaw", "pi"
-            ])
-        );
-        for client in [
-            "amp", "claude", "cline", "gemini", "grok", "junie", "kimi", "openclaw", "pi",
-        ] {
+        assert_eq!(usage["unallocatedClients"], serde_json::json!(clients));
+        for client in clients {
             assert_eq!(
                 usage["byClient"][client][&minute],
                 serde_json::json!([30, 0])
@@ -1422,9 +1437,8 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
         }
         if pass == "cold" {
             let cache = sandbox_config_dir(home.path()).join("cache/source-message-cache-v2");
-            for client in [
-                "amp", "claude", "cline", "gemini", "grok", "kimi", "openclaw", "pi",
-            ] {
+            // Junie reads its source directly on both passes.
+            for client in clients.into_iter().filter(|client| *client != "junie") {
                 assert!(
                     cache.join(client).read_dir().unwrap().next().is_some(),
                     "the cold scan must write a {client} cache shard for the warm scan"
