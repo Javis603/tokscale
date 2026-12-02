@@ -1145,6 +1145,44 @@ fn offline_cmd_with_home(tmp: &Path) -> Command {
     cmd
 }
 
+#[test]
+fn recent_usage_uses_capture_dates_for_bounded_and_today_reports() {
+    let home = create_codex_fixture_dir();
+    let capture = 1_767_225_660_000_i64; // 2026-01-01 00:01 UTC
+    let minute = (capture / 60_000 - 1).to_string();
+    let run = |date_args: &[&str]| {
+        let output = offline_cmd_with_home(home.path())
+            .env("TOKSCALE_REPORT_RECENT_AT_MS", capture.to_string())
+            .args([
+                "--offline",
+                "--json",
+                "--no-spinner",
+                "--bucket-timezone",
+                "UTC",
+                "--client",
+                "codex",
+            ])
+            .args(date_args)
+            .assert()
+            .success();
+        serde_json::from_slice::<serde_json::Value>(&output.get_output().stdout).unwrap()
+    };
+
+    // The report itself is empty, but its independently dated sidecar has data.
+    let bounded = run(&["--window", "previous:2025-12-20:2025-12-20"]);
+    let bounded = &bounded["windows"]["previous"];
+    assert_eq!(bounded["entries"], serde_json::json!([]));
+    let usage = &bounded["recentUsage"];
+    assert_eq!(
+        usage["byClient"]["codex"][&minute],
+        serde_json::json!([150, 0])
+    );
+
+    // A delayed invocation still uses the local date of its capture instant.
+    let today = run(&["--today"]);
+    assert_eq!(today["recentUsage"], *usage);
+}
+
 fn write_pricing_cache(base: &Path, timestamp: u64) {
     let litellm = format!(
         r#"{{"timestamp":{},"data":{{"gpt-4o":{{"input_cost_per_token":0.0000025,"output_cost_per_token":0.00001}},"claude-sonnet-4-20250514":{{"input_cost_per_token":0.000003,"output_cost_per_token":0.000015}}}}}}"#,

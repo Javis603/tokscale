@@ -2604,6 +2604,8 @@ struct ModelReportJson {
     warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     diagnostics: Vec<client_diagnostics::ClientDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recent_usage: Option<tokscale_core::RecentUsage>,
 }
 
 /// The JSON shape of one model report. `--window` emits one per window, so
@@ -2705,7 +2707,26 @@ fn model_report_json(
         claude_desktop_cache,
         warnings,
         diagnostics,
+        recent_usage: None,
     }
+}
+
+// A legacy binary ignores this opt-in, so callers do not have to run a
+// capability probe or retry the scan.
+fn recent_usage_capture() -> Option<i64> {
+    let value = std::env::var("TOKSCALE_REPORT_RECENT_AT_MS").ok()?;
+    let at = value.parse::<i64>().ok()?;
+    (at > 172_800_000 && at <= chrono::Utc::now().timestamp_millis()).then_some(at)
+}
+
+fn print_model_report(report: &impl serde::Serialize, compact: bool) -> Result<()> {
+    let json = if compact {
+        serde_json::to_string(report)?
+    } else {
+        serde_json::to_string_pretty(report)?
+    };
+    println!("{json}");
+    Ok(())
 }
 
 /// Display-only `--hide-zero` filter: totals were computed in core over the
@@ -2847,9 +2868,10 @@ fn run_windowed_models_report(
     );
     let rt = Runtime::new()?;
     let reports = rt
-        .block_on(tokscale_core::get_model_reports_v2(
+        .block_on(tokscale_core::get_model_reports_with_recent_usage(
             context.report_options_with_rollup(group_by.clone(), worktree_rollup),
             &windows,
+            recent_usage_capture(),
         ))
         .map_err(|e| anyhow::anyhow!(e))?;
     context.stop_spinner();
@@ -2865,29 +2887,31 @@ fn run_windowed_models_report(
             mut report,
             undated_tokens,
             claude_desktop_cache,
+            recent_usage,
         } = report;
         if hide_zero {
             retain_nonzero_entries(&mut report.entries);
         }
         let diagnostics = model_report_diagnostics(&context, &report.entries);
-        output.push((
-            window.name,
-            model_report_json(
-                report,
-                undated_tokens,
-                claude_desktop_cache,
-                &group_by,
-                context.cursor_setup_warnings.clone(),
-                diagnostics,
-            ),
-        ));
+        let mut json = model_report_json(
+            report,
+            undated_tokens,
+            claude_desktop_cache,
+            &group_by,
+            context.cursor_setup_warnings.clone(),
+            diagnostics,
+        );
+        json.recent_usage = recent_usage;
+        output.push((window.name, json));
     }
+    let compact = output
+        .iter()
+        .any(|(_, report)| report.recent_usage.is_some());
     let output = WindowedModelReportJson {
         schema_version: 1,
         windows: WindowedModelReports(output),
     };
-    println!("{}", serde_json::to_string_pretty(&output)?);
-    Ok(())
+    print_model_report(&output, compact)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2906,7 +2930,7 @@ fn run_models_report(
     hide_zero: bool,
 ) -> Result<()> {
     use tokio::runtime::Runtime;
-    use tokscale_core::{get_model_report_v2, GroupBy};
+    use tokscale_core::{get_model_report_with_recent_usage, GroupBy};
 
     let mut context = LocalReportContext::new_in_timezone(
         home_dir,
@@ -2916,18 +2940,22 @@ fn run_models_report(
         bucket_timezone,
     );
     let rt = Runtime::new()?;
+    let recent_at = (json && date.today).then(recent_usage_capture).flatten();
+    let mut options = context.report_options_with_rollup(group_by.clone(), worktree_rollup);
+    if let Some(at) = recent_at {
+        let day = tokscale_core::BucketTimezone::from_scanner_settings(&options.scanner_settings)
+            .day_key(at);
+        options.since = Some(day.clone());
+        options.until = Some(day);
+    }
     let report = rt
-        .block_on(async {
-            get_model_report_v2(
-                context.report_options_with_rollup(group_by.clone(), worktree_rollup),
-            )
-            .await
-        })
+        .block_on(get_model_report_with_recent_usage(options, recent_at))
         .map_err(|e| anyhow::anyhow!(e))?;
     let tokscale_core::ModelReportV2 {
         mut report,
         undated_tokens,
         claude_desktop_cache,
+        recent_usage,
     } = report;
     if hide_zero {
         retain_nonzero_entries(&mut report.entries);
@@ -2946,7 +2974,7 @@ fn run_models_report(
     let desktop_cache = claude_desktop_cache;
 
     if json {
-        let output = model_report_json(
+        let mut output = model_report_json(
             report,
             undated_tokens,
             desktop_cache,
@@ -2954,7 +2982,8 @@ fn run_models_report(
             context.cursor_setup_warnings,
             diagnostics,
         );
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        output.recent_usage = recent_usage;
+        print_model_report(&output, output.recent_usage.is_some())?;
     } else {
         use comfy_table::{Attribute, Cell, CellAlignment, Color, ContentArrangement, Table};
         emit_client_diagnostics(&diagnostics);

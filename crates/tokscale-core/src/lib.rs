@@ -1072,6 +1072,84 @@ pub struct ModelReportV2 {
     /// Included in the all-time total, excluded from every dated report.
     pub undated_tokens: TokenBreakdown,
     pub claude_desktop_cache: Option<claude_desktop::Coverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recent_usage: Option<RecentUsage>,
+}
+
+/// Sparse Unix-minute counts for a bounded recent interval. The two counters
+/// are ordinary tokens and separately reported reasoning, respectively.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentUsage {
+    by_client: BTreeMap<String, BTreeMap<i64, [i64; 2]>>,
+    unallocated_clients: BTreeSet<String>,
+    #[serde(skip)]
+    range: std::ops::Range<i64>,
+    #[serde(skip)]
+    captured_at_ms: i64,
+    #[serde(skip)]
+    first_day: String,
+    #[serde(skip)]
+    last_day: String,
+}
+
+impl RecentUsage {
+    fn new(captured_at_ms: i64, settings: &ScannerSettings) -> Self {
+        let end = (captured_at_ms - 1).div_euclid(60_000) + 1;
+        let range = end - 2_880..end;
+        let zone = BucketTimezone::from_scanner_settings(settings);
+        Self {
+            first_day: zone.day_key(range.start * 60_000),
+            last_day: zone.day_key(captured_at_ms - 1),
+            range,
+            captured_at_ms,
+            by_client: BTreeMap::new(),
+            unallocated_clients: BTreeSet::new(),
+        }
+    }
+
+    fn add(&mut self, message: &UnifiedMessage) {
+        let minute = message.timestamp.div_euclid(60_000);
+        let tokens = &message.tokens;
+        // Hermes can assign a session balance to its start day even when
+        // there is no per-call evidence for those tokens.
+        if message.timestamp <= 0
+            || recovery::is_daily(message)
+            || (message.client.as_str() == "hermes"
+                && sessions::hermes::message_logged_day(message).is_none())
+        {
+            if message.date.as_str() >= self.first_day.as_str()
+                && message.date.as_str() <= self.last_day.as_str()
+                && tokens.total() > 0
+            {
+                self.unallocated_clients.insert(message.client.to_string());
+            }
+            return;
+        }
+        if !self.range.contains(&minute)
+            || message.timestamp >= self.captured_at_ms
+            || tokens.total() <= 0
+        {
+            return;
+        }
+        let client = message.client.as_str();
+        if !self.by_client.contains_key(client) {
+            self.by_client.insert(client.to_owned(), BTreeMap::new());
+        }
+        let counts = self
+            .by_client
+            .get_mut(client)
+            .unwrap()
+            .entry(minute)
+            .or_default();
+        let ordinary = tokens
+            .input
+            .saturating_add(tokens.output)
+            .saturating_add(tokens.cache_read)
+            .saturating_add(tokens.cache_write);
+        counts[0] = counts[0].saturating_add(ordinary);
+        counts[1] = counts[1].saturating_add(tokens.reasoning);
+    }
 }
 
 const UNKNOWN_WORKSPACE_LABEL: &str = "Unknown workspace";
@@ -6974,20 +7052,23 @@ struct ModelReportSink<'a> {
     options: &'a ReportOptions,
     fold: ModelUsageFold,
     undated_tokens: TokenBreakdown,
+    recent_usage: Option<RecentUsage>,
 }
 
 impl<'a> ModelReportSink<'a> {
-    fn new(options: &'a ReportOptions) -> Self {
+    fn new(options: &'a ReportOptions, recent_captured_at_ms: Option<i64>) -> Self {
         Self {
             options,
             fold: ModelUsageFold::new(&options.group_by, options.worktree_rollup),
             undated_tokens: TokenBreakdown::default(),
+            recent_usage: recent_captured_at_ms
+                .map(|at| RecentUsage::new(at, &options.scanner_settings)),
         }
     }
 
     /// The report rows, and the Claude Desktop usage that has no known date.
-    fn finish(self) -> (Vec<ModelUsage>, TokenBreakdown) {
-        (self.fold.finish(), self.undated_tokens)
+    fn finish(self) -> (Vec<ModelUsage>, TokenBreakdown, Option<RecentUsage>) {
+        (self.fold.finish(), self.undated_tokens, self.recent_usage)
     }
 }
 
@@ -7003,6 +7084,9 @@ impl MessageSink for ModelReportSink<'_> {
         if claude_desktop::is_undated_balance(&message) {
             self.undated_tokens.add_assign_saturating(&message.tokens);
         }
+        if let Some(recent) = self.recent_usage.as_mut() {
+            recent.add(&message);
+        }
         self.fold.add(&message);
     }
 }
@@ -7013,6 +7097,13 @@ pub async fn get_model_report(options: ReportOptions) -> Result<ModelReport, Str
 
 /// Generate model totals together with undated usage and Desktop coverage.
 pub async fn get_model_report_v2(options: ReportOptions) -> Result<ModelReportV2, String> {
+    get_model_report_with_recent_usage(options, None).await
+}
+
+pub async fn get_model_report_with_recent_usage(
+    options: ReportOptions,
+    recent_captured_at_ms: Option<i64>,
+) -> Result<ModelReportV2, String> {
     let start = Instant::now();
 
     let home_dir = get_home_dir_string(&options.home_dir)?;
@@ -7031,7 +7122,7 @@ pub async fn get_model_report_v2(options: ReportOptions) -> Result<ModelReportV2
         options.group_by,
         GroupBy::Session | GroupBy::ClientSession | GroupBy::ClientWorkspaceSession
     );
-    let mut sink = ModelReportSink::new(&options);
+    let mut sink = ModelReportSink::new(&options, recent_captured_at_ms);
     let mut sessions = Vec::new();
     let recovery_active = recovery::applicable(&home_dir);
     let price_window = PricingWindow::for_model_report(&options, recovery_active);
@@ -7071,7 +7162,7 @@ pub async fn get_model_report_v2(options: ReportOptions) -> Result<ModelReportV2
         )
         .coverage
     };
-    let (entries, undated_tokens) = sink.finish();
+    let (entries, undated_tokens, recent_usage) = sink.finish();
     let workspaces = workspace_metadata_for_entries(&entries, &mut WorkspaceLabeler::default());
 
     let (total_input, total_output, total_cache_read, total_cache_write) =
@@ -7085,6 +7176,7 @@ pub async fn get_model_report_v2(options: ReportOptions) -> Result<ModelReportV2
     Ok(ModelReportV2 {
         undated_tokens,
         claude_desktop_cache,
+        recent_usage,
         report: ModelReport {
             entries,
             sessions,
@@ -7144,6 +7236,14 @@ pub async fn get_model_reports_v2(
     options: ReportOptions,
     windows: &[ReportWindow],
 ) -> Result<Vec<ModelReportV2>, String> {
+    get_model_reports_with_recent_usage(options, windows, None).await
+}
+
+pub async fn get_model_reports_with_recent_usage(
+    options: ReportOptions,
+    windows: &[ReportWindow],
+    recent_captured_at_ms: Option<i64>,
+) -> Result<Vec<ModelReportV2>, String> {
     let start = Instant::now();
     if windows.is_empty() {
         return Ok(Vec::new());
@@ -7167,7 +7267,23 @@ pub async fn get_model_reports_v2(
     );
     // Estimated prices only matter inside some window. Pricing the union keeps
     // that per-call saving without leaving any window's messages unpriced.
-    let (union_since, union_until) = report_window_union(windows);
+    let (mut union_since, mut union_until) = report_window_union(windows);
+    let mut recent_usage =
+        recent_captured_at_ms.map(|at| RecentUsage::new(at, &options.scanner_settings));
+    // A bounded union also prunes Codex input before individual reports filter
+    // it. Include the sidecar's dates in that scan bound, leaving open sides open.
+    if let Some(recent) = &recent_usage {
+        if let Some(since) = &mut union_since {
+            if recent.first_day < *since {
+                since.clone_from(&recent.first_day);
+            }
+        }
+        if let Some(until) = &mut union_until {
+            if recent.last_day > *until {
+                until.clone_from(&recent.last_day);
+            }
+        }
+    }
     let union = ReportOptions {
         since: union_since,
         until: union_until,
@@ -7200,12 +7316,22 @@ pub async fn get_model_reports_v2(
             year: None,
             ..options.clone()
         };
+        // Collect once during the first window's existing walk, independently
+        // of that window's date filter so it can include prior calendar days.
+        let mut in_window = |message: &UnifiedMessage| {
+            if let Some(recent) = recent_usage.as_mut() {
+                recent.add(message);
+            }
+            message_passes_report_filter(message, &window_options)
+        };
         let mut filtered = if index + 1 == windows.len() {
-            filter_messages_for_report(std::mem::take(&mut messages), &window_options)
+            let mut filtered = std::mem::take(&mut messages);
+            filtered.retain(in_window);
+            filtered
         } else {
             messages
                 .iter()
-                .filter(|message| message_passes_report_filter(message, &window_options))
+                .filter(|message| in_window(message))
                 .cloned()
                 .collect()
         };
@@ -7238,6 +7364,7 @@ pub async fn get_model_reports_v2(
         reports.push(ModelReportV2 {
             undated_tokens,
             claude_desktop_cache: claude_desktop_cache.clone(),
+            recent_usage: recent_usage.take(),
             report: ModelReport {
                 entries,
                 sessions,
@@ -29771,6 +29898,32 @@ mod tests {
     }
 
     #[test]
+    fn recent_usage_only_buckets_hermes_calls_with_log_evidence() {
+        let timestamp = 1_775_100_000_000;
+        let mut message = UnifiedMessage::new(
+            "hermes",
+            "model",
+            "anthropic",
+            "session",
+            timestamp,
+            TokenBreakdown {
+                input: 10,
+                ..Default::default()
+            },
+            0.0,
+        );
+        let mut usage = super::RecentUsage::new(timestamp + 60_000, &Default::default());
+        usage.add(&message);
+        assert!(usage.by_client.is_empty());
+        assert!(usage.unallocated_clients.contains("hermes"));
+
+        message.dedup_key =
+            Some("hermes:session:model:anthropic:__hermes_logged_day_v1__:2026-04-02".into());
+        usage.add(&message);
+        assert_eq!(usage.by_client["hermes"][&(timestamp / 60_000)], [10, 0]);
+    }
+
+    #[test]
     fn test_hermes_cross_database_selection_credits_session_count_once() {
         let message = |model: &str, message_count: i32, split: bool| {
             let mut message = UnifiedMessage::new(
@@ -34136,6 +34289,7 @@ mod tests {
             ModelReportV2 {
                 undated_tokens,
                 claude_desktop_cache,
+                recent_usage: None,
                 report: crate::ModelReport {
                     sessions,
                     workspaces,
@@ -35003,11 +35157,11 @@ mod tests {
                         group_by: group_by.clone(),
                         ..Default::default()
                     };
-                    let mut sink = ModelReportSink::new(&options);
+                    let mut sink = ModelReportSink::new(&options, None);
                     for message in messages.clone() {
                         sink.accept(message);
                     }
-                    let (entries, undated_tokens) = sink.finish();
+                    let (entries, undated_tokens, _) = sink.finish();
 
                     let filtered = filter_messages_for_report(messages.clone(), &options);
                     let mut expected_undated = TokenBreakdown::default();
