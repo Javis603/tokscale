@@ -16,6 +16,7 @@ use std::path::Path;
 
 #[derive(Debug)]
 struct PendingUsage {
+    timestamp_is_fallback: bool,
     timestamp: i64,
     tokens: TokenBreakdown,
 }
@@ -68,19 +69,19 @@ pub fn parse_mcode_file(path: &Path) -> Vec<UnifiedMessage> {
                 if tokens.total() == 0 {
                     continue;
                 }
-                let timestamp = normalize_timestamp(
-                    message
-                        .get("timestamp")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(fallback_timestamp),
-                );
+                let event_time = message.get("timestamp").and_then(Value::as_i64);
+                let timestamp = normalize_timestamp(event_time.unwrap_or(fallback_timestamp));
                 if timestamp <= 0 {
                     continue;
                 }
                 pending_by_turn
                     .entry(turn_id.to_string())
                     .or_default()
-                    .push(PendingUsage { timestamp, tokens });
+                    .push(PendingUsage {
+                        timestamp,
+                        timestamp_is_fallback: event_time.is_none(),
+                        tokens,
+                    });
             }
             Some(event_type) if matches!(event_type, "exec.result" | "exec.completed") => {
                 let Some(turn_id) = value
@@ -134,16 +135,16 @@ pub fn parse_mcode_file(path: &Path) -> Vec<UnifiedMessage> {
                     if tokens.total() == 0 {
                         continue;
                     }
-                    let timestamp = normalize_timestamp(
-                        value
-                            .get("timestampMs")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(fallback_timestamp),
-                    );
+                    let event_time = value.get("timestampMs").and_then(Value::as_i64);
+                    let timestamp = normalize_timestamp(event_time.unwrap_or(fallback_timestamp));
                     if timestamp <= 0 {
                         continue;
                     }
-                    vec![PendingUsage { timestamp, tokens }]
+                    vec![PendingUsage {
+                        timestamp,
+                        timestamp_is_fallback: event_time.is_none(),
+                        tokens,
+                    }]
                 } else {
                     let Some(pending) = pending_by_turn.remove(turn_id) else {
                         continue;
@@ -173,6 +174,7 @@ pub fn parse_mcode_file(path: &Path) -> Vec<UnifiedMessage> {
                         Some(provider_id),
                         super::BillingIdentityOrigin::ExplicitRecord,
                     );
+                    message.timestamp_is_fallback = usage.timestamp_is_fallback;
                     message.agent = Some("headless".into());
                     message.is_turn_start = index == 0;
                     messages.push(message);

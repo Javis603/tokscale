@@ -363,6 +363,7 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
             copilot_context: None,
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
+            timestamp_is_fallback: false,
             machine_label: None,
         });
     }
@@ -418,6 +419,7 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
                 copilot_context: None,
                 hermes_last_active_ms: None,
                 claude_entry_uuid: Default::default(),
+                timestamp_is_fallback: false,
                 machine_label: None,
             });
         }

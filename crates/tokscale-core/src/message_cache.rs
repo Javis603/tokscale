@@ -71,7 +71,9 @@ const LEGACY_MICODE_CACHE_FORMAT_VERSION_V11: u32 = 11;
 // still loads as current (not migrated): its rows may be the only record of
 // turns Claude Code rewrote out of their transcripts, so they must never be
 // rebuilt for this; they load with `ClaudeEntryUuid::Unknown`.
-const CLAUDE_CACHE_FORMAT_VERSION: u32 = 17;
+// v18 stores the fallback-time flag with each transcript entry uuid.
+const CLAUDE_CACHE_FORMAT_VERSION: u32 = 18;
+const LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V17: u32 = 17;
 const LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V16: u32 = 16;
 const LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V12: u32 = 12;
 // Billing fields change CachedSourceEntry's positional layout. Copilot's
@@ -1830,7 +1832,8 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // v6->v7: billing evidence inherited from the CLI session manifest
             // is labelled session-level instead of record-level (the shared
             // base's overlap fix moved v5 to v6 in the same release).
-            (ClientId::Cline, 4),
+            // Cline v8 preserves file-time fallback provenance.
+            (ClientId::Cline, 5),
         ],
     },
     SharedParserFamily {
@@ -1867,7 +1870,7 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // while retaining the original call's surface attribution.
             (ClientId::MiMoCode, 5),
             (ClientId::MiMoDesktop, 5),
-            // +1 for Kilo's independent history. v1->v2: assistant rows the
+            // v1->v2: assistant rows the
             // Kilo CLI migrated from the VS Code extension (`providerID` and
             // `modelID` both `"legacy"`, zero usage, `ses_migrated_*` session)
             // are no longer emitted. Kilo's SQLite store is read directly
@@ -1875,8 +1878,8 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // retires is the source-agnostic aggregate cache that
             // `parser_generation()` keys: without it a warm aggregate would
             // keep replaying totals that counted those rows as a "legacy"
-            // model.
-            (ClientId::Kilo, 1),
+            // model. v2->v3 distinguishes event times from the DB mtime.
+            (ClientId::Kilo, 2),
         ],
     },
     SharedParserFamily {
@@ -1927,7 +1930,7 @@ fn parser_version(client: ClientId) -> u32 {
         return version;
     }
     match client {
-        ClientId::Aside => 1,
+        ClientId::Aside => 2,
         // v1->v2 (#1285): compressed OpenClaw archives were scanned as plain
         // JSONL and cached as empty. Their bytes do not change when decoding is
         // fixed, so only the parser version can retire those entries.
@@ -1960,7 +1963,8 @@ fn parser_version(client: ClientId) -> u32 {
         // transcript events now carry billing identity only from time-bound
         // message/model-change evidence.
         // v8->v9: include identity/zstd SQL transcript archives.
-        ClientId::OpenClaw => 9,
+        // v9->v10: distinguish event timestamps from file and archive times.
+        ClientId::OpenClaw => 10,
         // These clients accumulated parser-only invalidations under the old
         // global schema. Their independent counters start from those histories
         // so future changes have an obvious local version to increment.
@@ -2035,7 +2039,8 @@ fn parser_version(client: ClientId) -> u32 {
         // already-seen user message id no longer re-arms pending_turn_start
         // and mints a spurious turn.
         // v7->v8: mutable snapshot routes no longer identify historical billing.
-        ClientId::Jcode => 8,
+        // v8->v9: preserve fallback times for snapshot and journal usage.
+        ClientId::Jcode => 9,
         // v5->v6: merge same-dedup-key Copilot spans before emitting messages.
         // v6->v7: all-zero trace/span ids (the W3C sentinel for "no recording
         // span context") are now treated as absent instead of as a real,
@@ -2050,7 +2055,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v10->v11: also scope span-id-only OTEL records to their source file;
         // unchanged v10 sources must not replay the old globally shared keys.
         // v11->v12: retain missing-vs-populated attribution across rotations.
-        ClientId::Copilot => 12,
+        // v12->v13: retain event-time provenance across cache reads.
+        ClientId::Copilot => 14,
         // Devin CLI v1 could stop at a malformed chat_message. v2->v3:
         // message timestamp is now back-calculated to the turn start
         // (created_at - total_time_ms) instead of the recorded (end-anchored)
@@ -2063,10 +2069,10 @@ fn parser_version(client: ClientId) -> u32 {
         // Rebuild once using the DB+WAL fingerprint and full-snapshot parser.
         // v6->v7 also treats malformed assistant JSON as an incomplete read;
         // v6 could cache a valid prefix while silently skipping corrupt rows.
-        ClientId::DevinCli => 7,
+        ClientId::DevinCli => 8,
         // Desktop v1 parsed a non-ACP shape and did not track its CLI title
         // lookup; its timestamp handling is unaffected by the #890 follow-up.
-        ClientId::DevinDesktop => 2,
+        ClientId::DevinDesktop => 3,
         // WARNING — bumping this discards data that is not recoverable by
         // re-parsing. Claude Code rewrites a transcript in place on
         // resume/compact, and since #994 a Claude entry deliberately carries
@@ -2091,7 +2097,7 @@ fn parser_version(client: ClientId) -> u32 {
         // `is_turn_start` is now assigned to the earliest-STARTED request
         // per turn instead of the first one seen in completed_at order.
         // Second-round follow-up to #890.
-        ClientId::Zcode => 3,
+        ClientId::Zcode => 4,
         // opencodereview's llm_response timestamp is now back-calculated to
         // the call start (timestamp - duration_ms) instead of the recorded
         // (end-anchored) timestamp. Follow-up to #890. v2->v3: records without
@@ -2105,11 +2111,11 @@ fn parser_version(client: ClientId) -> u32 {
         // first version to describe real cache entries — it is not carrying
         // an invalidation debt forward, and a further bump would have had
         // nothing to invalidate.
-        ClientId::OpenCodeReview => 3,
+        ClientId::OpenCodeReview => 4,
         // v3 assigns CLI metering credits per turn instead of putting the
         // conversation sum on the first message. Reparse unchanged sources
         // so cached Unknown costs cannot be token-priced a second time.
-        ClientId::Kiro => 3,
+        ClientId::Kiro => 4,
         // Kimi v2 checks token buckets without an overflowing sum. v2->v3:
         // symbolic usage-record models now resolve from the latest llm.request.
         // v3->v4: non-positive wire timestamps (kimi-cli `timestamp`,
@@ -2124,7 +2130,7 @@ fn parser_version(client: ClientId) -> u32 {
         // the ms/1K column would stay empty for them.
         // v5->v6: recover native step timing when llm.request is absent.
         // v6->v7: retain legacy request timing across a matching step.begin.
-        ClientId::Kimi => 7,
+        ClientId::Kimi => 8, // Retain file-mtime provenance for minute usage.
         // v1->v2: cache-write now maps directly from `Input (w/ Cache Write)`
         // instead of subtracting `Input (w/o Cache Write)`, and a numeric CSV
         // `Cost` (including explicit zero) is retained as provider-reported so
@@ -2189,7 +2195,8 @@ fn parser_version(client: ClientId) -> u32 {
         // message_count = 1 and no provider-reported cost (#1387).
         // v8->v9: unified inference durations are now measured and anchored
         // at request start, while overlap selection retains the source clock.
-        ClientId::Grok => 9,
+        // v9->v10: preserve event-time provenance for minute reports.
+        ClientId::Grok => 10,
         // Droid's cumulative session totals now anchor on the settings file's
         // mtime (floored at providerLockTimestamp) instead of the lock
         // timestamp alone, so a long-running session stops reporting every
@@ -2233,7 +2240,7 @@ fn parser_version(client: ClientId) -> u32 {
         // timeline, so cached v8 entries for those sessions are rebuilt.
         // v9->v10: reply counts follow their transcript timestamps rather
         // than the first record per model, fixing date-filtered counts.
-        ClientId::Droid => 10,
+        ClientId::Droid => 11, // Mark cached settings-only usage as a session total.
         // v1->v2: `compaction/summary` events carry the provider-reported cost
         // of DSH's summarize call and used to fall through unread, so v1
         // entries undercount every session that compacted (#1152). DSH has not
@@ -2284,7 +2291,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v1->v2: `amp threads export` payloads carry a per-message
         // `usage.timestamp`. Reparse old rows so those messages move off the
         // synthesized `created + messageId * 1000` time onto their real day.
-        ClientId::Amp => 2,
+        // v2->v3: retain which rows use thread or file time for minute reports.
+        ClientId::Amp => 3,
         // These clients parse independent formats. Repeating
         // version numbers across independent parsers is harmless -- every cache
         // identity is namespaced by `client.as_str()` first, so one client's
@@ -2296,7 +2304,7 @@ fn parser_version(client: ClientId) -> u32 {
         // `define_clients!` fails compilation here until the client is
         // either added to a shared family (its version then derives from
         // the family's driver base) or given an explicit independent arm.
-        ClientId::Gemini => 1,
+        ClientId::Gemini => 2, // Reparse rows to distinguish event time from file time.
         // v1->v2: split the cached prefix out of `promptTokenCount`, and the
         // reasoning out of `candidatesTokenCount` when the recorded total
         // shows it inside. Unchanged transcripts must not replay the old
@@ -2304,7 +2312,7 @@ fn parser_version(client: ClientId) -> u32 {
         // v2->v3: an explicit `totalTokenCount: 0` (OpenAI-compatible
         // provider without `total_tokens`) keeps the reasoning inside the
         // candidates instead of counting it twice.
-        ClientId::Qwen => 3,
+        ClientId::Qwen => 4,
         ClientId::Mux => 1,
         ClientId::Crush => 1,
         // v1->v2: date recorded calls by the usage ledger.
@@ -2315,25 +2323,26 @@ fn parser_version(client: ClientId) -> u32 {
         ClientId::Zed => 2,
         ClientId::Trae => 1,
         ClientId::Warp => 1,
-        ClientId::Gjc => 1,
-        ClientId::CommandCode => 1,
+        ClientId::Gjc => 2,
+        ClientId::CommandCode => 2,
         // v1->v2: reads the 1-hour cache-write bucket into `cache_write_1h`.
-        ClientId::Augment => 2,
+        // v2->v3: distinguish completion times from the file mtime.
+        ClientId::Augment => 3,
         // v1->v2: reads the 1-hour cache-write bucket into `cache_write_1h`.
-        ClientId::CherryStudio => 2,
-        ClientId::Mcode => 1,
-        ClientId::LmStudio => 1,
+        ClientId::CherryStudio => 3,
+        ClientId::Mcode => 2,
+        ClientId::LmStudio => 2,
         // v1->v2: split cache-inclusive Hindsight input before pricing. Unchanged
         // monthly ledgers must not replay the old double-counted buckets.
         ClientId::Hindsight => 2,
         // v2 preserves actual provider identity; v3 clears stale provider
         // metadata when a persisted reset/sentinel snapshot removes it.
-        ClientId::Muse => 3,
-        ClientId::Vibe => 2,
+        ClientId::Muse => 4,
+        ClientId::Vibe => 3,
         // v1->v2: cumulative total differencing and fork deduplication.
         // v2->v3: dedup keys name the provider session and turn, so a row
         // mirrored from a Claude transcript or Codex rollout can yield to it.
-        ClientId::Bb => 3,
+        ClientId::Bb => 4,
         // v1->v2: extract workspace key from project ancestors avoiding
         // subagents and canonicalize BYOK/managed provider metadata.
         ClientId::Qoder => 1001 + crate::sessions::qoder::QODER_PARSER_BASE_VERSION,
@@ -2428,7 +2437,9 @@ struct CacheShardKey {
 /// No generation marker is a real message index; the serialized layout is unchanged.
 // Generation 4 preserves record-over-session billing evidence when streamed
 // tool-result duplicates arrive in either order.
-const CLAUDE_RETAINED_PARSE_GENERATION: u32 = 4;
+// Generation 5 recovers event-time provenance from the surviving live rows.
+const CLAUDE_RETAINED_PARSE_GENERATION: u32 = 5;
+const CLAUDE_TOOL_RESULT_BILLING_MARKER: usize = usize::MAX - 3; // generation 4
 const CLAUDE_RETENTION_PROVENANCE_MARKER: usize =
     usize::MAX - (CLAUDE_RETAINED_PARSE_GENERATION as usize - 1);
 
@@ -2446,7 +2457,7 @@ pub(crate) struct CachedSourceEntry {
     pub messages: Vec<UnifiedMessage>,
     /// Namespace-specific indices that have to survive with the message vector.
     ///
-    /// For Codex these identify fallback-timestamp messages. For Claude they
+    /// For live sources these identify fallback-timestamp messages. For Claude they
     /// identify messages retained after the live transcript stopped containing
     /// them, plus a trailing [`CLAUDE_RETENTION_PROVENANCE_MARKER`]. Claude
     /// never used this vector before retention provenance, so the second
@@ -2610,6 +2621,7 @@ impl From<LegacyUnifiedMessageV7> for UnifiedMessage {
             copilot_context: None,
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
+            timestamp_is_fallback: false,
             machine_label: None,
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
@@ -2707,6 +2719,7 @@ impl From<LegacyUnifiedMessageV8> for UnifiedMessage {
             copilot_context: None,
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
+            timestamp_is_fallback: false,
             machine_label: None,
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
@@ -2802,6 +2815,7 @@ impl From<LegacyUnifiedMessageV9> for UnifiedMessage {
             copilot_context: None,
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
+            timestamp_is_fallback: false,
             machine_label: None,
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
@@ -2972,6 +2986,7 @@ impl From<LegacyUnifiedMessageV10> for UnifiedMessage {
             copilot_context: None,
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
+            timestamp_is_fallback: false,
             machine_label: None,
             billing_identity: crate::sessions::BillingIdentity::Unknown,
             pricing_model_id: None,
@@ -3227,6 +3242,31 @@ impl From<LegacyCachedSourceEntryV6> for CachedSourceEntry {
 }
 
 impl CachedSourceEntry {
+    /// Snapshot the parsed rows and their event-time provenance in the same traversal.
+    pub(crate) fn from_live_messages(
+        identity: CacheIdentity,
+        path: &Path,
+        fingerprint: SourceFingerprint,
+        rows: &[UnifiedMessage],
+    ) -> Self {
+        let mut messages = Vec::with_capacity(rows.len());
+        let mut fallback_indices = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            if row.timestamp_is_fallback {
+                fallback_indices.push(index);
+            }
+            messages.push(row.clone());
+        }
+        Self::new(
+            identity,
+            path,
+            fingerprint,
+            messages,
+            fallback_indices,
+            None,
+        )
+    }
+
     pub(crate) fn new(
         identity: CacheIdentity,
         path: &Path,
@@ -3462,7 +3502,11 @@ impl CachedSourceEntry {
     /// cache is the only history left, so preserve every row but clear only the
     /// affected scoped identity before repricing it.
     fn remove_legacy_claude_tool_result_billing(&mut self) -> bool {
-        if !self.needs_retention_provenance_migration() {
+        if !self.is_claude_namespace()
+            || self
+                .retention_provenance_marker()
+                .is_some_and(|marker| marker <= CLAUDE_TOOL_RESULT_BILLING_MARKER)
+        {
             return false;
         }
         let mut changed = false;
@@ -4480,19 +4524,33 @@ fn validate_shard_entries(
     identity: CacheIdentity,
     path: &Path,
 ) -> ShardReadStatus {
-    let (entries, migrated) = match status {
+    let (mut entries, migrated) = match status {
         ShardReadStatus::Loaded(entries) => (entries, false),
         ShardReadStatus::Migrated(entries) => (entries, true),
         status => return status,
     };
     let mut keys = HashSet::with_capacity(entries.len());
     let shard_index = path.file_name().and_then(parse_shard_filename);
-    for entry in &entries {
+    for entry in &mut entries {
         if !entry.matches_identity(identity) {
             return ShardReadStatus::Invalid(format!(
                 "cache entry identity does not match its {} envelope",
                 identity.namespace
             ));
+        }
+        // A retained row can outlive the only transcript that could establish
+        // its event time. The retaining loader replaces live rows on migration.
+        if entry.needs_retention_provenance_migration() {
+            for message in &mut entry.messages {
+                message.timestamp_is_fallback = true;
+            }
+        }
+        if !entry.is_claude_namespace() && identity.namespace != ClientId::Codex.as_str() {
+            for &index in &entry.fallback_timestamp_indices {
+                if let Some(row) = entry.messages.get_mut(index) {
+                    row.timestamp_is_fallback = true;
+                }
+            }
         }
         let key = CacheKey::from_entry(entry);
         if shard_index.is_some_and(|index| key.shard().index != index) {
@@ -4651,37 +4709,45 @@ fn read_shard_with_limit_unchecked(
         };
     }
 
-    if envelope.format_version == CLAUDE_CACHE_FORMAT_VERSION {
+    if matches!(
+        envelope.format_version,
+        CLAUDE_CACHE_FORMAT_VERSION | LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V17
+    ) {
         if identity.namespace != ClientId::Claude.as_str() {
             return ShardReadStatus::Stale;
         }
-        type ClaudeWireEntry = (
-            CachedSourceEntry,
-            Option<crate::sessions::claudecode::ClaudeCheckpoint>,
-            Vec<crate::sessions::ClaudeEntryUuid>,
-        );
-        return match bincode::options()
-            .with_limit(max_shard_bytes)
-            .deserialize::<Vec<ClaudeWireEntry>>(&envelope.payload)
-        {
-            Ok(entries) => {
-                let mut restored = Vec::with_capacity(entries.len());
-                for (mut entry, checkpoint, entry_uuids) in entries {
-                    if entry.messages.len() != entry_uuids.len() {
-                        return ShardReadStatus::Invalid(
-                            "Claude entry uuid length mismatch".into(),
-                        );
-                    }
-                    for (message, entry_uuid) in entry.messages.iter_mut().zip(entry_uuids) {
-                        message.claude_entry_uuid = entry_uuid;
-                    }
-                    let checkpoint =
-                        checkpoint.filter(|checkpoint| checkpoint.has_valid_integrity());
-                    restored.push(entry.with_claude_checkpoint(checkpoint));
+        fn read_claude_rows<P: serde::de::DeserializeOwned>(
+            payload: &[u8],
+            limit: u64,
+            row_metadata: impl Fn(P) -> (crate::sessions::ClaudeEntryUuid, bool),
+        ) -> ShardReadStatus {
+            type Checkpoint = Option<crate::sessions::claudecode::ClaudeCheckpoint>;
+            let rows =
+                bincode::options()
+                    .with_limit(limit)
+                    .deserialize::<Vec<(CachedSourceEntry, Checkpoint, Vec<P>)>>(payload);
+            let rows = match rows {
+                Ok(rows) => rows,
+                Err(error) => return ShardReadStatus::Invalid(error.to_string()),
+            };
+            let mut restored = Vec::with_capacity(rows.len());
+            for (mut entry, checkpoint, metadata) in rows {
+                if entry.messages.len() != metadata.len() {
+                    return ShardReadStatus::Invalid("Claude row metadata length mismatch".into());
                 }
-                ShardReadStatus::Loaded(restored)
+                for (message, item) in entry.messages.iter_mut().zip(metadata) {
+                    (message.claude_entry_uuid, message.timestamp_is_fallback) = row_metadata(item);
+                }
+                restored.push(entry.with_claude_checkpoint(
+                    checkpoint.filter(|checkpoint| checkpoint.has_valid_integrity()),
+                ));
             }
-            Err(error) => ShardReadStatus::Invalid(error.to_string()),
+            ShardReadStatus::Loaded(restored)
+        }
+        return if envelope.format_version == CLAUDE_CACHE_FORMAT_VERSION {
+            read_claude_rows(&envelope.payload, max_shard_bytes, |row| row)
+        } else {
+            read_claude_rows(&envelope.payload, max_shard_bytes, |uuid| (uuid, true))
         };
     }
 
@@ -5026,7 +5092,7 @@ fn write_shard_with_limit(
                 let entry_uuids: Vec<_> = entry
                     .messages
                     .iter()
-                    .map(|message| message.claude_entry_uuid)
+                    .map(|message| (message.claude_entry_uuid, message.timestamp_is_fallback))
                     .collect();
                 (entry, &entry.claude_checkpoint, entry_uuids)
             })
@@ -5698,6 +5764,11 @@ mod tests {
             message.claude_entry_uuid = Default::default();
         }
         let mut expected = expected;
+        for message in &mut expected {
+            // The old shard is the only surviving copy of this turn.
+            message.timestamp_is_fallback =
+                message.dedup_key.as_deref() == Some("msg_retained:req_retained");
+        }
         expected.sort_by(|a, b| a.dedup_key.cmp(&b.dedup_key));
         resumed.sort_by(|a, b| a.dedup_key.cmp(&b.dedup_key));
         assert_eq!(resumed, expected);
@@ -6716,8 +6787,8 @@ mod tests {
 
     #[test]
     fn test_devin_parser_versions_invalidate_v5_row_stats_entries() {
-        assert_eq!(parser_version(ClientId::DevinCli), 7);
-        assert_eq!(parser_version(ClientId::DevinDesktop), 2);
+        assert_eq!(parser_version(ClientId::DevinCli), 8);
+        assert_eq!(parser_version(ClientId::DevinDesktop), 3);
     }
 
     #[test]
@@ -6791,7 +6862,7 @@ mod tests {
         let cache = SourceMessageCache::load();
         for path in &paths {
             let entry = cache.get(identity, path).unwrap();
-            assert_eq!(entry.parser_version, 12);
+            assert_eq!(entry.parser_version, identity.parser_version);
             assert!(entry.messages[0]
                 .dedup_key
                 .as_ref()
@@ -6870,7 +6941,7 @@ mod tests {
             let cache = SourceMessageCache::load();
             for path in &paths {
                 let entry = cache.get(identity, path).unwrap();
-                assert_eq!(entry.parser_version, 12);
+                assert_eq!(entry.parser_version, identity.parser_version);
                 assert!(entry.messages[0]
                     .dedup_key
                     .as_ref()
@@ -7004,7 +7075,7 @@ mod tests {
 
     #[test]
     fn test_copilot_context_parser_version_invalidates_pre_v12_entries() {
-        assert_eq!(parser_version(ClientId::Copilot), 12);
+        assert_eq!(parser_version(ClientId::Copilot), 14);
     }
 
     #[test]
@@ -7022,21 +7093,21 @@ mod tests {
         // again here so those stale (start-anchored-but-still-wrong) v2/v1
         // cache entries are also invalidated.
         assert_eq!(parser_version(ClientId::Junie), 3);
-        assert_eq!(parser_version(ClientId::Jcode), 8);
-        assert_eq!(parser_version(ClientId::DevinCli), 7);
-        assert_eq!(parser_version(ClientId::Zcode), 3);
-        assert_eq!(parser_version(ClientId::OpenCodeReview), 3);
-        assert_eq!(parser_version(ClientId::Kiro), 3);
+        assert_eq!(parser_version(ClientId::Jcode), 9);
+        assert_eq!(parser_version(ClientId::DevinCli), 8);
+        assert_eq!(parser_version(ClientId::Zcode), 4);
+        assert_eq!(parser_version(ClientId::OpenCodeReview), 4);
+        assert_eq!(parser_version(ClientId::Kiro), 4);
     }
 
     #[test]
-    fn test_kimi_parser_version_invalidates_v6_entries() {
-        assert_eq!(parser_version(ClientId::Kimi), 7);
+    fn test_kimi_parser_version_invalidates_v7_entries() {
+        assert_eq!(parser_version(ClientId::Kimi), 8);
     }
 
     #[test]
     fn test_qwen_parser_version_invalidates_v2_entries() {
-        assert_eq!(parser_version(ClientId::Qwen), 3);
+        assert_eq!(parser_version(ClientId::Qwen), 4);
     }
 
     #[test]
@@ -7220,12 +7291,12 @@ mod tests {
     /// v7 retires SQLite scans that omitted compressed transcript rows.
     #[test]
     fn test_openclaw_parser_version_invalidates_v6_entries() {
-        assert_eq!(parser_version(ClientId::OpenClaw), 9);
+        assert_eq!(parser_version(ClientId::OpenClaw), 10);
     }
 
     #[test]
     fn test_lossy_jsonl_parser_versions_invalidate_v3_entries() {
-        assert_eq!(parser_version(ClientId::PrimeAgent), 9);
+        assert_eq!(parser_version(ClientId::PrimeAgent), 10);
         assert_eq!(parser_version(ClientId::Reasonix), 4);
     }
 
@@ -7247,9 +7318,9 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 6,
-                ClientId::Omp => 4,
-                _ => 3,
+                ClientId::Pi => 7,
+                ClientId::Omp => 5,
+                _ => 4,
             };
             assert_eq!(
                 current.parser_version,
@@ -7297,9 +7368,9 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 4,
-                ClientId::Omp => 2,
-                _ => 1,
+                ClientId::Pi => 5,
+                ClientId::Omp => 3,
+                _ => 2,
             };
             assert_eq!(
                 current.parser_version,
@@ -7347,9 +7418,9 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 5,
-                ClientId::Omp => 3,
-                _ => 2,
+                ClientId::Pi => 6,
+                ClientId::Omp => 4,
+                _ => 3,
             };
             assert_eq!(
                 current.parser_version,
@@ -7393,7 +7464,7 @@ mod tests {
         );
         let fingerprint = SourceFingerprint::from_path(source.path()).unwrap();
         let current = CacheIdentity::for_client(ClientId::Omp);
-        assert_eq!(current.parser_version, 8);
+        assert_eq!(current.parser_version, 9);
         let previous = CacheIdentity {
             namespace: current.namespace,
             parser_version: 7,
@@ -7425,7 +7496,7 @@ mod tests {
                 b"{\"type\":\"session\",\"version\":3,\"id\":\"root\",\"cwd\":\"/tmp/project\"}\n{\"type\":\"message\",\"id\":\"valid\",\"message\":{\"role\":\"assistant\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5\",\"usage\":{\"input\":20,\"output\":8}}}\n".as_slice(),
                 "stale-prime-v3",
                 "anthropic",
-                9,
+                10,
             ),
             (
                 ClientId::Reasonix,
@@ -7490,13 +7561,11 @@ mod tests {
             assert_eq!(rebuilt.len(), 1);
             assert_eq!(rebuilt[0].provider_id, expected_provider);
             assert_ne!(rebuilt[0].tokens.input, 999);
-            cache.insert(CachedSourceEntry::new(
+            cache.insert(CachedSourceEntry::from_live_messages(
                 current_identity,
                 source.path(),
                 fingerprint,
-                rebuilt.clone(),
-                Vec::new(),
-                None,
+                &rebuilt,
             ));
             cache.save_if_dirty();
 
@@ -7664,7 +7733,7 @@ mod tests {
         // A closed Grok log keeps its fingerprint forever, so only the version
         // bump discards v8 rows (shipped in 4.20.0) that carry no inference
         // duration and still sit on the completion clock.
-        assert_eq!(parser_version(ClientId::Grok), 9);
+        assert_eq!(parser_version(ClientId::Grok), 10);
     }
 
     #[test]
@@ -7672,8 +7741,8 @@ mod tests {
         // Extension logs and JSONL transcripts are append-only and keep their
         // fingerprints forever, so only the family version retires the v2 rows
         // that were cached before either duration source was read.
-        assert_eq!(parser_version(ClientId::CodeBuddy), 3);
-        assert_eq!(parser_version(ClientId::WorkBuddy), 3);
+        assert_eq!(parser_version(ClientId::CodeBuddy), 4);
+        assert_eq!(parser_version(ClientId::WorkBuddy), 4);
     }
 
     #[test]
@@ -7753,8 +7822,8 @@ mod tests {
         let cache = SourceMessageCache::load();
         let rebuilt = cache
             .get(current_identity, &source)
-            .expect("the v9 parse must replace the stale v7 row");
-        assert_eq!(rebuilt.parser_version, 9);
+            .expect("the current parse must replace the stale v7 row");
+        assert_eq!(rebuilt.parser_version, current_identity.parser_version);
         assert_eq!(rebuilt.messages[0].message_count, 8);
         assert_eq!(
             rebuilt.messages[0].cost_source,
@@ -7897,7 +7966,7 @@ mod tests {
         // A finished Droid session's settings.json is never rewritten again, so
         // its fingerprint keeps matching and only the version bump discards the
         // v1 lock-timestamp anchor.
-        assert_eq!(parser_version(ClientId::Droid), 10);
+        assert_eq!(parser_version(ClientId::Droid), 11);
     }
 
     #[test]
@@ -8490,7 +8559,7 @@ mod tests {
         cache.save_if_dirty();
         let warm = SourceMessageCache::load();
         let cached = warm.get(identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 9);
+        assert_eq!(cached.parser_version, identity.parser_version);
         assert_eq!(cached.messages, parsed);
     }
 
@@ -8503,8 +8572,8 @@ mod tests {
             let source = home.path().join(format!("{}.db", client.as_str()));
             fs::write(&source, b"unchanged source bytes").unwrap();
             let identity = CacheIdentity::for_client(client);
-            assert_eq!(identity.parser_version, 4);
-            for parser_version in [2, 3] {
+            assert_eq!(identity.parser_version, 5);
+            for parser_version in [2, 3, 4] {
                 let old_identity = CacheIdentity {
                     parser_version,
                     ..identity
@@ -9604,22 +9673,22 @@ mod tests {
 
     #[test]
     fn test_muse_parser_version_invalidates_stale_provider_metadata_after_reset() {
-        assert_eq!(parser_version(ClientId::Muse), 3);
+        assert_eq!(parser_version(ClientId::Muse), 4);
     }
 
     #[test]
     fn test_vibe_parser_version() {
-        assert_eq!(parser_version(ClientId::Vibe), 2);
+        assert_eq!(parser_version(ClientId::Vibe), 3);
     }
 
     #[test]
     fn test_bb_parser_version() {
-        assert_eq!(parser_version(ClientId::Bb), 3);
+        assert_eq!(parser_version(ClientId::Bb), 4);
     }
 
     #[test]
     fn test_qoder_parser_version() {
-        assert_eq!(parser_version(ClientId::Qoder), 1007);
+        assert_eq!(parser_version(ClientId::Qoder), 1008);
     }
 
     #[test]
@@ -9648,7 +9717,7 @@ mod tests {
         .unwrap();
 
         let current_identity = CacheIdentity::for_client(ClientId::Qoder);
-        assert_eq!(current_identity.parser_version, 1007);
+        assert_eq!(current_identity.parser_version, 1008);
         let stale_identity = CacheIdentity {
             namespace: current_identity.namespace,
             parser_version: 1006,
@@ -9710,7 +9779,7 @@ mod tests {
         let rebuilt = cache
             .get(current_identity, &source)
             .expect("the v1007 parse must replace the stale v1006 row");
-        assert_eq!(rebuilt.parser_version, 1007);
+        assert_eq!(rebuilt.parser_version, 1008);
         assert_eq!(rebuilt.messages.len(), 1);
         assert_eq!(rebuilt.messages[0].model_id, "gpt-5");
     }
@@ -9864,7 +9933,7 @@ mod tests {
             let rebuilt = cache
                 .get(current_identity, &source)
                 .expect("the current parse must replace the stale row");
-            assert_eq!(rebuilt.parser_version, 3);
+            assert_eq!(rebuilt.parser_version, current_identity.parser_version);
         }
     }
 
@@ -9880,7 +9949,7 @@ mod tests {
         let entries: Vec<(
             CachedSourceEntry,
             Option<crate::sessions::claudecode::ClaudeCheckpoint>,
-            Vec<crate::sessions::ClaudeEntryUuid>,
+            Vec<(crate::sessions::ClaudeEntryUuid, bool)>,
         )> = bincode::options().deserialize(&envelope.payload).unwrap();
         let legacy: Vec<_> = entries
             .iter()
@@ -10077,7 +10146,7 @@ mod tests {
                 &[
                     (ClientId::RooCode, 0),
                     (ClientId::KiloCode, 0),
-                    (ClientId::Cline, 4),
+                    (ClientId::Cline, 5),
                 ],
             ),
             (
@@ -10086,7 +10155,7 @@ mod tests {
                     (ClientId::OpenCode, 2),
                     (ClientId::MiMoCode, 5),
                     (ClientId::MiMoDesktop, 5),
-                    (ClientId::Kilo, 1),
+                    (ClientId::Kilo, 2),
                 ],
             ),
             (
@@ -10979,8 +11048,8 @@ mod tests {
     fn test_roo_kilo_family_parser_versions_after_cache_overlap_fix() {
         assert_eq!(parser_version(ClientId::RooCode), 3);
         assert_eq!(parser_version(ClientId::KiloCode), 3);
-        assert_eq!(parser_version(ClientId::Cline), 7);
-        assert_eq!(parser_version(ClientId::Kilo), 2);
+        assert_eq!(parser_version(ClientId::Cline), 8);
+        assert_eq!(parser_version(ClientId::Kilo), 3);
     }
 
     /// A warm v1 entry for a `base3-free*` chat holds no rows — that is what
@@ -11281,8 +11350,8 @@ mod tests {
     fn test_codebuff_chat_family_bump_moves_the_parser_generation() {
         const PRE_BUMP_GENERATION: u64 = 13_555_121_629_452_759_766;
 
-        assert_eq!(parser_version(ClientId::Codebuff), 2);
-        assert_eq!(parser_version(ClientId::Freebuff), 2);
+        assert_eq!(parser_version(ClientId::Codebuff), 3);
+        assert_eq!(parser_version(ClientId::Freebuff), 3);
         assert_ne!(
             parser_generation(),
             PRE_BUMP_GENERATION,
@@ -11294,8 +11363,8 @@ mod tests {
     #[test]
     fn test_antigravity_family_bump_moves_the_parser_generation() {
         assert_eq!(parser_version(ClientId::Antigravity), 2);
-        assert_eq!(parser_version(ClientId::AntigravityCli), 4);
-        assert_eq!(parser_version(ClientId::AntigravityExtension), 4);
+        assert_eq!(parser_version(ClientId::AntigravityCli), 5);
+        assert_eq!(parser_version(ClientId::AntigravityExtension), 5);
 
         let pre_bump_generation = parser_generation_for_versions(
             ClientId::ALL.iter().copied().map(|c| {
@@ -11721,6 +11790,39 @@ mod tests {
             assert_eq!(restored[0].messages, entry.messages);
             assert_eq!(restored[0].claude_checkpoint, entry.claude_checkpoint);
         }
+    }
+
+    #[test]
+    fn claude_v17_keeps_rows_and_uuids_for_retention_preserving_time_migration() {
+        let dir = TempDir::new().unwrap();
+        let identity = CacheIdentity::for_client(ClientId::Claude);
+        let mut entry = claude_checkpointed_entry(&dir);
+        entry.fallback_timestamp_indices = vec![0, CLAUDE_TOOL_RESULT_BILLING_MARKER];
+        let uuids: Vec<_> = entry
+            .messages
+            .iter()
+            .map(|row| row.claude_entry_uuid)
+            .collect();
+        let envelope = CachedShardEnvelope {
+            format_version: LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V17,
+            parser_namespace: identity.namespace.into(),
+            parser_version: identity.parser_version,
+            payload: bincode::options()
+                .serialize(&vec![(&entry, &entry.claude_checkpoint, uuids)])
+                .unwrap(),
+        };
+        let shard = dir.path().join("legacy.bin");
+        fs::write(&shard, bincode::options().serialize(&envelope).unwrap()).unwrap();
+        let ShardReadStatus::Loaded(entries) = read_shard(&shard, identity) else {
+            panic!("v17 retained history must load");
+        };
+        assert!(entries[0].needs_retention_provenance_migration());
+        assert_eq!(
+            entries[0].retained_message_keys(),
+            entry.retained_message_keys()
+        );
+        entry.messages[0].timestamp_is_fallback = true;
+        assert_eq!(entries[0].messages, entry.messages);
     }
 
     #[test]

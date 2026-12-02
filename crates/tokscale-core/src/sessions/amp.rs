@@ -96,7 +96,7 @@ impl AmpUsageRecord {
     }
 
     fn into_unified(self, thread_id: &str) -> UnifiedMessage {
-        UnifiedMessage::new(
+        let mut message = UnifiedMessage::new(
             "amp",
             &self.model,
             get_provider_from_model(&self.model),
@@ -104,7 +104,9 @@ impl AmpUsageRecord {
             self.timestamp,
             self.tokens,
             self.cost,
-        )
+        );
+        message.timestamp_is_fallback = !self.has_explicit_timestamp;
+        message
     }
 }
 

@@ -97,7 +97,7 @@ fn parse_antigravity_file_inner(
                         .is_some();
                 let raw_timestamp = to_safe_i64(value.get("timestamp"));
                 let is_fallback_ts = raw_timestamp <= 0;
-                if let Some(message) = parse_usage_row(
+                if let Some(mut message) = parse_usage_row(
                     &value,
                     session_model.as_deref(),
                     fallback_ts,
@@ -105,6 +105,7 @@ fn parse_antigravity_file_inner(
                     row_is_v2,
                 ) {
                     if is_fallback_ts {
+                        message.timestamp_is_fallback = true;
                         fallback_messages.push(message);
                     } else {
                         authoritative_messages.push(message);

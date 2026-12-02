@@ -270,11 +270,11 @@ fn parse_usage_record(
         return None;
     }
 
-    let timestamp = event
+    let event_time = event
         .get("timestamp")
         .and_then(Value::as_str)
-        .and_then(parse_timestamp_str)
-        .unwrap_or(fallback_timestamp);
+        .and_then(parse_timestamp_str);
+    let timestamp = event_time.unwrap_or(fallback_timestamp);
 
     // Copilot's `cost` field is the request multiplier (quota weight), NOT USD.
     // USD is computed exclusively from `totalNanoAiu` when present.
@@ -305,6 +305,7 @@ fn parse_usage_record(
         Some(dedup_key),
     );
 
+    message.timestamp_is_fallback = event_time.is_none();
     message.duration_ms = usage.get("duration").and_then(Value::as_i64);
 
     if total_nano_aiu > 0 {
@@ -371,6 +372,7 @@ fn shutdown_to_message(
         Some(dedup_key),
     );
 
+    message.timestamp_is_fallback = true; // Shutdown counters cover the session.
     if workspace_key.is_some() {
         message.set_workspace(workspace_key, workspace_label);
     }

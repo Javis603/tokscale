@@ -998,6 +998,7 @@ mod tests {
             copilot_context: None,
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
+            timestamp_is_fallback: false,
             machine_label: None,
         }
     }
@@ -1677,6 +1678,7 @@ mod tests {
             copilot_context: None,
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
+            timestamp_is_fallback: false,
             machine_label: None,
             duration_ms: None,
             performance_timing: None,

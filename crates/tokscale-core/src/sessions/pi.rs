@@ -55,7 +55,8 @@ use std::path::Path;
 /// v5 includes standalone `usage` in Prime Agent, tolerates unrelated root
 /// metadata, and separates operation dedup identities from assistant messages.
 /// Other billed operations retain their member offsets in `message_cache.rs`.
-pub const PI_FORMAT_PARSER_BASE_VERSION: u32 = 5;
+/// v6 distinguishes recorded event times from file modification times.
+pub const PI_FORMAT_PARSER_BASE_VERSION: u32 = 6;
 
 /// Pi session header (first line of JSONL)
 #[derive(Debug, Deserialize)]
@@ -1057,12 +1058,12 @@ fn parse_pi_format_file_inner(
         // Pi's assistant timestamp is the authoritative request start. Older
         // messages do not carry it, so derive the start from the session entry's
         // completion timestamp and elapsed duration as a compatibility fallback.
-        let timestamp = match duration_ms {
+        let event_time = match duration_ms {
             Some(duration) => message_start_timestamp
-                .or_else(|| recorded_timestamp.map(|end| back_anchor_timestamp(end, duration)))
-                .unwrap_or(fallback_timestamp),
-            None => recorded_timestamp.unwrap_or(fallback_timestamp),
+                .or_else(|| recorded_timestamp.map(|end| back_anchor_timestamp(end, duration))),
+            None => recorded_timestamp.or(message_start_timestamp),
         };
+        let timestamp = event_time.unwrap_or(fallback_timestamp);
         // A billed operation has no response of its own, so its dedup key falls
         // back to the entry id below.
         let response_id = message.and_then(|message| message.response_id.as_deref());
@@ -1093,6 +1094,7 @@ fn parse_pi_format_file_inner(
         if reported_cost.is_some() {
             unified.mark_provider_reported_cost();
         }
+        unified.timestamp_is_fallback = event_time.is_none();
         unified.duration_ms = duration_ms;
         if let Some(namespace) = dedup_namespace {
             if options.cross_session_dedup {

@@ -533,9 +533,8 @@ fn message_from_record(
     let model = model_in(metadata)
         .or_else(|| carried.model.clone())
         .unwrap_or_else(|| "unknown".to_string());
-    let timestamp = last_log_timestamp(metadata)
-        .or(carried.timestamp)
-        .unwrap_or(fallback_timestamp);
+    let event_time = last_log_timestamp(metadata).or(carried.timestamp);
+    let timestamp = event_time.unwrap_or(fallback_timestamp);
     if timestamp <= 0 {
         return None;
     }
@@ -553,6 +552,7 @@ fn message_from_record(
         0.0,
         Some(dedup_key),
     );
+    message.timestamp_is_fallback = event_time.is_none();
     message.mark_provider_reported_cost();
     message.is_turn_start = true;
     Some(message)

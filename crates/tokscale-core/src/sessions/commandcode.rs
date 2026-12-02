@@ -383,11 +383,7 @@ pub fn parse_commandcode_file(path: &Path) -> Vec<UnifiedMessage> {
                     let provider_id = provider_hint_for_model(&raw_model).unwrap_or(PROVIDER_ID);
                     // The message's anchor timestamp falls back to the file
                     // mtime when the entry has none.
-                    let timestamp = entry
-                        .timestamp
-                        .as_deref()
-                        .and_then(parse_rfc3339_ms)
-                        .unwrap_or(fallback_timestamp);
+                    let event_time = entry.timestamp.as_deref().and_then(parse_rfc3339_ms);
 
                     // Dedup key. A `/fork`/`/clone` copies entries — with their
                     // per-entry `id` and `timestamp` preserved — into a new
@@ -409,11 +405,7 @@ pub fn parse_commandcode_file(path: &Path) -> Vec<UnifiedMessage> {
                     //
                     // Legacy flat-schema lines carry no entry id and fall back
                     // to the session-scoped positional key.
-                    let dedup_timestamp = entry
-                        .timestamp
-                        .as_deref()
-                        .and_then(parse_rfc3339_ms)
-                        .unwrap_or(-1);
+                    let dedup_timestamp = event_time.unwrap_or(-1);
                     let dedup_key = entry
                         .id
                         .as_deref()
@@ -423,7 +415,7 @@ pub fn parse_commandcode_file(path: &Path) -> Vec<UnifiedMessage> {
                         resolved_model,
                         provider_id,
                         resolved_session.clone(),
-                        timestamp,
+                        event_time.unwrap_or(fallback_timestamp),
                         breakdown,
                         cost.unwrap_or(0.0),
                         dedup_key.or_else(|| {
@@ -444,6 +436,7 @@ pub fn parse_commandcode_file(path: &Path) -> Vec<UnifiedMessage> {
                             ))
                         }),
                     );
+                    message.timestamp_is_fallback = event_time.is_none();
                     message.message_count = 1;
                     message.is_turn_start = pending_turn_start;
                     message.set_workspace(workspace_key.clone(), workspace_label.clone());

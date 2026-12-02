@@ -733,6 +733,15 @@ fn apportion(total: i64, weights: &[u128], total_weight: u128) -> Vec<i64> {
     parts
 }
 
+const SESSION_TOTAL_KEY: &str = "droid:session-total:";
+
+pub(crate) fn message_is_session_total(message: &UnifiedMessage) -> bool {
+    message
+        .dedup_key
+        .as_deref()
+        .is_some_and(|key| key.starts_with(SESSION_TOTAL_KEY))
+}
+
 /// Parse a Droid settings.json file
 pub fn parse_droid_file(path: &Path) -> Vec<UnifiedMessage> {
     let Some(data) = read_file_or_none(path) else {
@@ -865,7 +874,8 @@ pub fn parse_droid_file(path: &Path) -> Vec<UnifiedMessage> {
     let lock_timestamp = parse_lock_timestamp(settings.provider_lock_timestamp.as_deref());
     let timestamp = resolve_usage_timestamp(lock_timestamp, file_modified_timestamp_ms_opt(path));
 
-    vec![UnifiedMessage::new(
+    let key = format!("{SESSION_TOTAL_KEY}{session_id}");
+    vec![UnifiedMessage::new_with_dedup(
         "droid",
         session_model,
         session_provider,
@@ -873,6 +883,7 @@ pub fn parse_droid_file(path: &Path) -> Vec<UnifiedMessage> {
         timestamp,
         totals,
         0.0,
+        Some(key),
     )
     .with_billing(
         billing_provider.as_deref(),

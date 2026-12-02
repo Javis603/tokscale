@@ -578,6 +578,7 @@ pub fn parse_kimi_code_file(path: &Path) -> Vec<UnifiedMessage> {
             tokens,
             0.0,
         );
+        message.timestamp_is_fallback = wire_time_ms.is_none();
         message.duration_ms = duration_ms;
         if let Some(timing) = pending_timing.take() {
             timing.apply(&mut message, wire_time_ms);
@@ -658,7 +659,7 @@ pub fn parse_kimi_file(path: &Path) -> Vec<UnifiedMessage> {
 
         let dedup_key = payload.message_id;
 
-        let message = UnifiedMessage::new_with_dedup(
+        let mut message = UnifiedMessage::new_with_dedup(
             "kimi",
             model.clone(),
             DEFAULT_PROVIDER,
@@ -668,6 +669,7 @@ pub fn parse_kimi_file(path: &Path) -> Vec<UnifiedMessage> {
             0.0,
             dedup_key,
         );
+        message.timestamp_is_fallback = timestamp_source == TimestampSource::FileMtime;
         push_or_replace_status_update(
             &mut messages,
             &mut timestamp_sources,
@@ -1445,6 +1447,7 @@ not valid json at all
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].duration_ms, None);
         assert_eq!(messages[0].timestamp, mtime);
+        assert!(messages[0].timestamp_is_fallback);
     }
 
     #[test]

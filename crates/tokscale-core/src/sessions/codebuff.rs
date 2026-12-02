@@ -48,7 +48,7 @@ const DEFAULT_MODEL: &str = "codebuff-unknown";
 /// alone. Without this bump the TUI keeps painting the pre-fix totals
 /// (zero Freebuff rows) even after the source scan would have corrected
 /// them, so the bump is what makes the fix visible.
-pub(crate) const CODEBUFF_CHAT_PARSER_BASE_VERSION: u32 = 2;
+pub(crate) const CODEBUFF_CHAT_PARSER_BASE_VERSION: u32 = 3;
 
 /// Parse a single `chat-messages.json` file into UnifiedMessages.
 pub fn parse_codebuff_file(path: &Path) -> Vec<UnifiedMessage> {
@@ -88,9 +88,8 @@ pub fn parse_codebuff_file(path: &Path) -> Vec<UnifiedMessage> {
         } else {
             None
         };
-        let ts = message_timestamp(msg)
-            .or(chat_id_fallback)
-            .unwrap_or(file_mtime_ms);
+        let event_time = message_timestamp(msg);
+        let ts = event_time.or(chat_id_fallback).unwrap_or(file_mtime_ms);
 
         let model = usage
             .model
@@ -101,7 +100,7 @@ pub fn parse_codebuff_file(path: &Path) -> Vec<UnifiedMessage> {
         let dedup_key = upstream_message_id(msg)
             .unwrap_or_else(|| derive_dedup_key(&session_id, ts, &model, &usage, ordinal));
 
-        results.push(UnifiedMessage::new_with_dedup(
+        let mut message = UnifiedMessage::new_with_dedup(
             "codebuff",
             &model,
             provider,
@@ -117,7 +116,9 @@ pub fn parse_codebuff_file(path: &Path) -> Vec<UnifiedMessage> {
             },
             usage.credits.max(0.0),
             Some(dedup_key),
-        ));
+        );
+        message.timestamp_is_fallback = event_time.is_none();
+        results.push(message);
     }
 
     results

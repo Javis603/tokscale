@@ -209,6 +209,17 @@ fn preserve_message_count(rows: &mut [UnifiedMessage], known: i32) {
     rows[0].message_count += (known - count).max(0);
 }
 
+/// The bare key identifies session totals, including 3.x snapshot residuals.
+/// Projection events carry an additional sequence suffix. Both keys already
+/// exist in source caches, so this distinction also applies to cached rows.
+pub(crate) fn message_is_session_total(message: &UnifiedMessage) -> bool {
+    message
+        .dedup_key
+        .as_deref()
+        .and_then(|key| key.strip_prefix("vibe:"))
+        == Some(message.session_id.as_str())
+}
+
 fn vibe_message(
     meta: &Value,
     session_id: &str,
@@ -493,6 +504,7 @@ fn read_unified_session(session: &Path, id: &str) -> Option<(Vec<UnifiedMessage>
                 dated_tokens = dated_tokens.saturating_add(delta.total());
             }
             let mut message = vibe_message(&meta, id, time.unwrap_or_else(fallback), delta);
+            message.timestamp_is_fallback = time.is_none();
             message.dedup_key = Some(format!("vibe:{id}:projection:{sequence}"));
             messages.push(message);
         }

@@ -384,6 +384,7 @@ pub fn parse_cherrystudio_file(path: &Path) -> Vec<UnifiedMessage> {
         if let (Some(key), Some(label)) = (workspace_key.clone(), workspace_label.clone()) {
             msg.set_workspace(Some(key), Some(label));
         }
+        msg.timestamp_is_fallback = event_timestamp.is_none();
         records.push(UsageRecord {
             message: msg,
             event_timestamp,
@@ -760,10 +761,8 @@ pub fn parse_cherrystudio_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         // The provider is the grouping key that keeps turns together in the
         // Sessions view; most rows name neither a topic nor a conversation.
         let session_id = provider.clone();
-        let timestamp = row
-            .created_at
-            .filter(|created_at| *created_at > 0)
-            .unwrap_or(fallback_timestamp);
+        let event_time = row.created_at.filter(|created_at| *created_at > 0);
+        let timestamp = event_time.unwrap_or(fallback_timestamp);
 
         let cost = reported_cost.unwrap_or(0.0);
         let mut message = UnifiedMessage::new(
@@ -776,6 +775,7 @@ pub fn parse_cherrystudio_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         // Preserve reported USD charges and explicit zero through caching.
         // Nonzero amounts in other/unknown currencies must not be copied as
         // USD; leave their USD cost for tokscale's token-based pricing.
+        message.timestamp_is_fallback = event_time.is_none();
         message.cost_source = if reported_cost.is_some() {
             CostSource::ProviderReported
         } else {
@@ -928,6 +928,7 @@ mod tests {
         let messages = parse_cherrystudio_file(&path);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].timestamp, 1_704_164_645_000);
+        assert!(!messages[0].timestamp_is_fallback);
         assert_eq!(messages[0].tokens.input, 100);
         assert_eq!(messages[0].tokens.output, 300);
     }
@@ -1490,6 +1491,7 @@ mod tests {
             messages[0].timestamp > 0,
             "an unusable created_at must fall back to the file mtime, not epoch zero"
         );
+        assert!(messages[0].timestamp_is_fallback);
         // With no topic the provider doubles as the session grouping key.
         assert_eq!(messages[0].session_id, "deepseek");
     }

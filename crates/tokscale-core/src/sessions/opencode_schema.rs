@@ -1022,6 +1022,7 @@ impl SchemaAccumulator {
             billing_provider.as_deref(),
             super::BillingIdentityOrigin::ExplicitRecord,
         );
+        unified.timestamp_is_fallback = msg.time.is_none();
         if cfg.record_duration {
             unified.duration_ms = duration_ms(created_ms, completed_ms);
         }

@@ -179,11 +179,8 @@ pub fn parse_zcode_file(path: &Path) -> Vec<UnifiedMessage> {
                 let resolved_session = session_id
                     .clone()
                     .unwrap_or_else(|| session_id_from_path.clone());
-                let timestamp = entry
-                    .timestamp
-                    .as_deref()
-                    .and_then(parse_rfc3339_ms)
-                    .unwrap_or(fallback_timestamp);
+                let event_time = entry.timestamp.as_deref().and_then(parse_rfc3339_ms);
+                let timestamp = event_time.unwrap_or(fallback_timestamp);
 
                 let mut message = UnifiedMessage::new_with_dedup(
                     CLIENT_ID,
@@ -195,6 +192,7 @@ pub fn parse_zcode_file(path: &Path) -> Vec<UnifiedMessage> {
                     0.0,
                     Some(format!("{}:{}", resolved_session, assistant_index)),
                 );
+                message.timestamp_is_fallback = event_time.is_none();
                 message.message_count = 1;
                 message.is_turn_start = pending_turn_start;
                 message.set_workspace(workspace_key.clone(), workspace_label.clone());
@@ -468,6 +466,11 @@ pub fn parse_zcode_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             0.0,
             agent,
         );
+        message.timestamp_is_fallback = row
+            .started_at
+            .filter(|t| *t > 0)
+            .or(row.completed_at)
+            .is_none();
         message.dedup_key = Some(format!("zcode-sqlite:{}", row.id));
         message.duration_ms = row.duration_ms.filter(|duration| *duration > 0);
 

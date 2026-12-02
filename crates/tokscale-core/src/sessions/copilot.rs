@@ -289,7 +289,12 @@ enum SessionIdPriority {
 }
 
 impl CopilotUsageCandidate {
+    fn has_event_time(&self) -> bool {
+        self.start_timestamp_ms.is_some() || self.end_timestamp_ms.is_some()
+    }
+
     fn into_message(self) -> UnifiedMessage {
+        let timestamp_is_fallback = !self.has_event_time();
         let mut message = UnifiedMessage::new_with_dedup(
             "copilot",
             self.model,
@@ -300,6 +305,7 @@ impl CopilotUsageCandidate {
             0.0,
             Some(self.dedup_key),
         );
+        message.timestamp_is_fallback = timestamp_is_fallback;
         message.duration_ms = self.duration_ms;
         message.agent = self.agent.map(crate::sessions::SharedStr::from);
         message.copilot_context = Some(self.context);
@@ -318,14 +324,18 @@ impl CopilotUsageCandidate {
             self.tokens.reasoning.max(duplicate.tokens.reasoning),
         );
 
-        let fallback_timestamp_ms = self.timestamp_ms.min(duplicate.timestamp_ms);
+        let preferred_timestamp_ms = match (self.has_event_time(), duplicate.has_event_time()) {
+            (true, false) => self.timestamp_ms,
+            (false, true) => duplicate.timestamp_ms,
+            _ => self.timestamp_ms.min(duplicate.timestamp_ms),
+        };
         let fallback_duration_ms = self.duration_ms.max(duplicate.duration_ms);
         self.start_timestamp_ms = match (self.start_timestamp_ms, duplicate.start_timestamp_ms) {
             (Some(current), Some(candidate)) => Some(current.min(candidate)),
             (current, candidate) => current.or(candidate),
         };
         self.end_timestamp_ms = self.end_timestamp_ms.max(duplicate.end_timestamp_ms);
-        self.timestamp_ms = self.start_timestamp_ms.unwrap_or(fallback_timestamp_ms);
+        self.timestamp_ms = self.start_timestamp_ms.unwrap_or(preferred_timestamp_ms);
         self.duration_ms = self
             .start_timestamp_ms
             .zip(self.end_timestamp_ms)
@@ -1091,6 +1101,7 @@ pub(crate) fn merge_copilot_messages(mut messages: Vec<UnifiedMessage>) -> Vec<U
         let unique_match = first.filter(|_| matching.next().is_none());
         if let Some(index) = unique_match {
             let existing = &mut merged[index];
+            existing.timestamp_is_fallback &= message.timestamp_is_fallback;
             enrich_context(existing, &message);
             // normalize_input_tokens stores max(input - cache_read, 0).
             // Adding cache_read recovers max(inclusive_input, cache_read).
@@ -2419,6 +2430,8 @@ mod tests {
         let messages = parse_copilot_file(file.path());
 
         assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].timestamp, 4_102_444_800_000);
+        assert!(!messages[0].timestamp_is_fallback);
         assert_eq!(messages[0].duration_ms, None);
     }
 

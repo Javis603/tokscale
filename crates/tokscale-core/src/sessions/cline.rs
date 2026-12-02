@@ -229,11 +229,8 @@ pub fn parse_cline_cli_file(path: &Path) -> Vec<UnifiedMessage> {
             continue;
         }
 
-        let timestamp = entry
-            .ts
-            .as_ref()
-            .and_then(parse_timestamp_value)
-            .unwrap_or(fallback_timestamp);
+        let event_time = entry.ts.as_ref().and_then(parse_timestamp_value);
+        let timestamp = event_time.unwrap_or(fallback_timestamp);
         let dedup_key = entry
             .id
             .filter(|id| !id.trim().is_empty())
@@ -264,6 +261,7 @@ pub fn parse_cline_cli_file(path: &Path) -> Vec<UnifiedMessage> {
                 super::BillingIdentityOrigin::ExplicitSession
             },
         );
+        message.timestamp_is_fallback = event_time.is_none();
         message.dedup_key = Some(dedup_key);
         message.is_turn_start = pending_turn_start;
         message.session_title = session_title

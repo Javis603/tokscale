@@ -159,13 +159,13 @@ pub fn parse_gjc_file(path: &Path) -> Vec<UnifiedMessage> {
 
         // Prefer unix-ms message timestamp; fall back to entry ISO timestamp,
         // then the file mtime.
-        let timestamp = message.timestamp.unwrap_or_else(|| {
+        let event_time = message.timestamp.or_else(|| {
             entry
                 .timestamp
                 .and_then(|ts| chrono::DateTime::parse_from_rfc3339(&ts).ok())
                 .map(|dt| dt.timestamp_millis())
-                .unwrap_or(fallback_timestamp)
         });
+        let timestamp = event_time.unwrap_or(fallback_timestamp);
 
         let tokens = usage.to_breakdown();
 
@@ -211,6 +211,7 @@ pub fn parse_gjc_file(path: &Path) -> Vec<UnifiedMessage> {
             billing_provider.as_deref(),
             super::BillingIdentityOrigin::ExplicitRecord,
         );
+        unified.timestamp_is_fallback = event_time.is_none();
         if cost_source == CostSource::ProviderReported {
             unified.mark_provider_reported_cost();
         }

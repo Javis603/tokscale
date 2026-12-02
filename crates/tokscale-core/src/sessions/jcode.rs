@@ -302,6 +302,7 @@ fn parse_jcode_messages(
                 Some(dedup_key),
             );
             unified.billing_identity = billing_identity;
+            unified.timestamp_is_fallback = explicit_timestamp.is_none();
             unified.duration_ms = duration_ms;
             if !is_replacement
                 && message.role.as_deref() == Some("assistant")

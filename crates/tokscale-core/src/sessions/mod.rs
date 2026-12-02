@@ -231,6 +231,12 @@ pub struct UnifiedMessage {
     /// digest. See [`ClaudeEntryUuid`].
     #[serde(skip)]
     pub claude_entry_uuid: ClaudeEntryUuid,
+    /// The accounting time comes from session metadata or a file timestamp.
+    /// Live source caches store the corresponding row indices.
+    /// Claude stores the flag alongside the transcript entry uuid.
+    /// Antigravity JSONL and Junie re-derive the flag on each parse.
+    #[serde(skip)]
+    pub timestamp_is_fallback: bool,
 }
 
 /// The `uuid` of the last Claude Code transcript entry a Claude row covers.
@@ -590,6 +596,7 @@ impl UnifiedMessage {
             hermes_last_active_ms: None,
             machine_label: None,
             claude_entry_uuid: ClaudeEntryUuid::Unknown,
+            timestamp_is_fallback: false,
             billing_identity: BillingIdentity::Unknown,
             pricing_model_id: None,
             estimate_status: EstimateStatus::Unpriced,

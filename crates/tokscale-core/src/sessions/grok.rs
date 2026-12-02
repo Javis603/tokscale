@@ -166,7 +166,7 @@ struct GrokMetadata {
 struct ActiveTurn {
     baseline_total: i64,
     max_total: i64,
-    timestamp: i64,
+    timestamp: Option<i64>,
     model_id: String,
     turn_index: usize,
 }
@@ -437,7 +437,12 @@ fn message_from_tokens(
 }
 
 impl ActiveTurn {
-    fn new(baseline_total: i64, timestamp: i64, model_id: String, turn_index: usize) -> Self {
+    fn new(
+        baseline_total: i64,
+        timestamp: Option<i64>,
+        model_id: String,
+        turn_index: usize,
+    ) -> Self {
         Self {
             baseline_total,
             max_total: baseline_total,
@@ -447,7 +452,7 @@ impl ActiveTurn {
         }
     }
 
-    fn observe_total(&mut self, total: i64, timestamp: i64) {
+    fn observe_total(&mut self, total: i64, timestamp: Option<i64>) {
         if total > self.max_total {
             self.max_total = total;
             self.timestamp = timestamp;
@@ -466,10 +471,10 @@ impl ActiveTurn {
             self.model_id
         };
 
-        Some(message_from_tokens(
+        let mut message = message_from_tokens(
             metadata,
             model_id,
-            self.timestamp,
+            self.timestamp.unwrap_or(metadata.timestamp),
             TokenBreakdown {
                 input: token_delta,
                 output: 0,
@@ -480,7 +485,9 @@ impl ActiveTurn {
             },
             format!("grok:{}:{}", metadata.session_id, self.turn_index),
             true,
-        ))
+        );
+        message.timestamp_is_fallback = self.timestamp.is_none();
+        Some(message)
     }
 }
 
@@ -502,7 +509,7 @@ pub fn parse_grok_updates_file(path: &Path) -> Vec<UnifiedMessage> {
         .clone()
         .unwrap_or_else(|| UNKNOWN_MODEL.to_string());
     let mut last_total: Option<i64> = None;
-    let mut last_total_timestamp = metadata.timestamp;
+    let mut last_total_timestamp = None;
     let mut active_turn: Option<ActiveTurn> = None;
     let mut turn_index = 0usize;
     let mut usage_index = 0usize;
@@ -526,7 +533,7 @@ pub fn parse_grok_updates_file(path: &Path) -> Vec<UnifiedMessage> {
             }
         }
 
-        let timestamp = extract_timestamp_ms(&value).unwrap_or(metadata.timestamp);
+        let timestamp = extract_timestamp_ms(&value);
         if is_user_message_chunk(&value) {
             if let Some(turn) = active_turn.take() {
                 if let Some(message) = turn.into_message(&metadata) {
@@ -574,11 +581,12 @@ pub fn parse_grok_updates_file(path: &Path) -> Vec<UnifiedMessage> {
             let mut message = message_from_tokens(
                 &metadata,
                 model_id,
-                timestamp,
+                timestamp.unwrap_or(metadata.timestamp),
                 usage.tokens,
                 dedup_key,
                 true,
             );
+            message.timestamp_is_fallback = timestamp.is_none();
             if usage.model_calls > 0 {
                 message.message_count = usage.model_calls.clamp(1, i64::from(i32::MAX)) as i32;
             }
@@ -932,6 +940,7 @@ fn parse_grok_unified_log_snapshot(
             dedup_key,
             loop_index == 1,
         );
+        message.timestamp_is_fallback = recorded_timestamp.is_none();
         message.duration_ms = duration_ms;
         message.model_attribution_conflicted = model_attribution_conflicted;
         message.session_id = session_id.into();
@@ -1579,6 +1588,7 @@ fn append_signals_reconciliation(
         0.0,
         Some(format!("grok:{}:signals", metadata.session_id)),
     );
+    message.timestamp_is_fallback = true;
     message.set_workspace(
         metadata.workspace_key.clone(),
         metadata.workspace_label.clone(),
@@ -1955,6 +1965,10 @@ mod tests {
                 .and_then(parse_timestamp_value)
                 .unwrap_or_else(|| file_modified_timestamp_ms(&path));
             assert_eq!(messages[0].timestamp, expected_timestamp);
+            assert_eq!(
+                messages[0].timestamp_is_fallback,
+                event.get("ts").and_then(parse_timestamp_value).is_none()
+            );
         }
     }
 
@@ -2501,6 +2515,16 @@ mod tests {
                 .sum::<i64>(),
             3396968
         );
+
+        let mut recent = crate::RecentUsage::new(messages[1].timestamp + 1, &Default::default());
+        for message in &messages {
+            recent.add(message);
+        }
+        assert_eq!(
+            recent.by_client[CLIENT_ID][&(messages[0].timestamp / 60_000)],
+            [171056, 0]
+        );
+        assert!(recent.unallocated_clients.contains(CLIENT_ID));
     }
 
     #[test]

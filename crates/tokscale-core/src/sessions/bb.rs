@@ -717,7 +717,8 @@ pub fn scan_bb_sqlite(db_path: &Path) -> BbSqliteScan {
             return Ok(());
         }
 
-        let timestamp = created_at_ms.filter(|ts| *ts > 0).unwrap_or(db_mtime_ms);
+        let event_time = created_at_ms.filter(|ts| *ts > 0);
+        let timestamp = event_time.unwrap_or(db_mtime_ms);
 
         let (
             provider_id,
@@ -798,6 +799,7 @@ pub fn scan_bb_sqlite(db_path: &Path) -> BbSqliteScan {
             0.0,
             Some(dedup_key),
         );
+        msg.timestamp_is_fallback = event_time.is_none();
         msg.workspace_key = workspace_key.map(SharedStr::from);
         msg.workspace_label = workspace_label.map(SharedStr::from);
         msg.service_tier = service_tier.map(SharedStr::from);

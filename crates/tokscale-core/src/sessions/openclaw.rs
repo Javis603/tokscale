@@ -221,6 +221,7 @@ struct SessionEntry {
 struct OpenClawEntry {
     #[serde(rename = "type")]
     entry_type: String,
+    timestamp: Option<serde_json::Value>,
     /// Stable per-session event id. OpenClaw assigns one to every transcript
     /// entry and preserves it when it migrates a JSONL transcript into SQLite,
     /// which is what makes cross-store deduplication possible.
@@ -306,9 +307,10 @@ struct OpenClawSessionState {
 /// The inputs the two stores resolve differently for one event.
 struct OpenClawEventContext<'a> {
     session_id: &'a str,
-    /// Used when the assistant message carries no `timestamp` of its own: the
-    /// file mtime for JSONL, the row's `created_at` for SQLite.
+    /// File modification or archive creation time for undated usage.
     fallback_timestamp: i64,
+    /// Creation time of the individual SQLite transcript event.
+    row_created_at: Option<i64>,
     /// Session-level provider/model recorded by the store itself (SQLite
     /// `session_windows`). Consulted only after the message and the
     /// in-transcript model events, because they describe the session's
@@ -405,7 +407,17 @@ fn ingest_openclaw_entry(
             if let Some(provider) = message_provider {
                 state.current_provider = Some(provider);
             }
-            let timestamp = msg.timestamp.unwrap_or(ctx.fallback_timestamp);
+            let event_time = msg
+                .timestamp
+                .filter(|ts| *ts > 0)
+                .or_else(|| {
+                    entry
+                        .timestamp
+                        .as_ref()
+                        .and_then(super::utils::parse_timestamp_value)
+                })
+                .or(ctx.row_created_at);
+            let timestamp = event_time.unwrap_or(ctx.fallback_timestamp);
             let cost = usage.cost.as_ref().and_then(|c| c.total).unwrap_or(0.0);
             let tokens = usage.to_breakdown_with_reasoning();
             let dedup_key = entry.id.and_then(non_empty).map(|id| {
@@ -430,6 +442,7 @@ fn ingest_openclaw_entry(
                 cost.max(0.0),
                 dedup_key,
             );
+            message.timestamp_is_fallback = event_time.is_none();
             message.billing_identity = billing_identity;
             Some(message)
         }
@@ -531,6 +544,7 @@ fn parse_openclaw_session(session_path: &Path, session_id: &str) -> Vec<UnifiedM
     let ctx = OpenClawEventContext {
         session_id,
         fallback_timestamp: file_mtime_ms,
+        row_created_at: None,
         session_provider: None,
         session_model: None,
     };
@@ -725,13 +739,13 @@ pub(crate) fn scan_openclaw_sqlite(db_path: &Path) -> OpenClawSqliteScan {
                     return Ok(());
                 };
 
-                let fallback_timestamp = created_at
+                let row_created_at = created_at
                     .filter(|value| *value > 0.0)
-                    .map(timestamp_secs_to_ms)
-                    .unwrap_or(db_mtime_ms);
+                    .map(timestamp_secs_to_ms);
                 let ctx = OpenClawEventContext {
                     session_id: &session_id,
-                    fallback_timestamp,
+                    row_created_at,
+                    fallback_timestamp: db_mtime_ms,
                     session_provider: session_provider.as_deref(),
                     session_model: session_model.as_deref(),
                 };
@@ -790,6 +804,7 @@ fn parse_sqlite_archive(
     let ctx = OpenClawEventContext {
         session_id,
         fallback_timestamp,
+        row_created_at: None,
         session_provider: None,
         session_model: None,
     };
@@ -2191,6 +2206,9 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].timestamp, 1_756_548_001_000);
         assert_eq!(messages[1].timestamp, 1_756_548_002_000);
+        assert!(messages
+            .iter()
+            .all(|message| !message.timestamp_is_fallback));
     }
 
     #[test]

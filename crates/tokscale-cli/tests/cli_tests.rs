@@ -1145,6 +1145,408 @@ fn offline_cmd_with_home(tmp: &Path) -> Command {
     cmd
 }
 
+#[test]
+fn recent_usage_uses_capture_dates_for_bounded_and_today_reports() {
+    let home = create_codex_fixture_dir();
+    let capture = 1_767_225_660_000_i64; // 2026-01-01 00:01 UTC
+    let minute = (capture / 60_000 - 1).to_string();
+    let prior_minute = (capture / 60_000 - 2).to_string();
+    let sessions = home.path().join(".codex/sessions");
+    let prior = fs::read_to_string(sessions.join("session-1.jsonl"))
+        .unwrap()
+        .replace("2026-01-01T00:00:01Z", "2025-12-31T23:59:01Z");
+    fs::write(sessions.join("previous.jsonl"), prior).unwrap();
+    let run = |date_args: &[&str]| {
+        let output = offline_cmd_with_home(home.path())
+            .env("TOKSCALE_REPORT_RECENT_AT_MS", capture.to_string())
+            .args([
+                "--offline",
+                "--json",
+                "--no-spinner",
+                "--bucket-timezone",
+                "UTC",
+                "--client",
+                "codex",
+            ])
+            .args(date_args)
+            .assert()
+            .success();
+        serde_json::from_slice::<serde_json::Value>(&output.get_output().stdout).unwrap()
+    };
+
+    // The report itself is empty, but its independently dated sidecar has data.
+    let bounded = run(&["--window", "previous:2025-12-20:2025-12-20"]);
+    let bounded = &bounded["windows"]["previous"];
+    assert_eq!(bounded["entries"], serde_json::json!([]));
+    let usage = &bounded["recentUsage"];
+    assert_eq!(
+        usage["byClient"]["codex"][&minute],
+        serde_json::json!([150, 0])
+    );
+    assert_eq!(
+        usage["byClient"]["codex"][&prior_minute],
+        serde_json::json!([150, 0])
+    );
+
+    // Today's sidecar only replaces the capture date's minute partition.
+    let today = run(&["--today"]);
+    let counts = &today["recentUsage"]["byClient"]["codex"];
+    assert_eq!(counts[&minute], serde_json::json!([150, 0]));
+    assert!(counts.get(&prior_minute).is_none());
+}
+
+#[test]
+fn recent_usage_preserves_codex_fallback_time_across_cache_paths() {
+    use std::io::Write;
+
+    let home = create_codex_fixture_dir();
+    let path = home.path().join(".codex/sessions/session-1.jsonl");
+    let capture = 1_767_225_660_000_u64; // 2026-01-01 00:01 UTC
+    let minute = (capture / 60_000 - 1).to_string();
+    let append_untimed = |input_tokens| {
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": { "last_token_usage": { "input_tokens": input_tokens } }
+                }
+            }),
+        )
+        .unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_millis(capture - 30_000))
+            .unwrap();
+    };
+    let check = |pass: &str, input_tokens| {
+        let output = offline_cmd_with_home(home.path())
+            .env("TOKSCALE_REPORT_RECENT_AT_MS", capture.to_string())
+            .args([
+                "--offline",
+                "--json",
+                "--no-spinner",
+                "--bucket-timezone",
+                "UTC",
+                "--client",
+                "codex",
+                "--today",
+            ])
+            .assert()
+            .success();
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(report["totalInput"], input_tokens, "{pass}");
+        assert_eq!(
+            report["recentUsage"],
+            serde_json::json!({
+                "byClient": { "codex": { (minute.clone()): [150, 0] } },
+                "unallocatedClients": ["codex"]
+            }),
+            "{pass}",
+        );
+    };
+
+    append_untimed(200);
+    check("cold", 300);
+    let cache = sandbox_config_dir(home.path()).join("cache/source-message-cache-v2/codex");
+    assert!(
+        cache.read_dir().unwrap().next().is_some(),
+        "the cold scan must write a Codex cache shard"
+    );
+    check("warm", 300);
+    append_untimed(40);
+    check("after append", 340);
+}
+
+#[test]
+fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
+    let home = TempDir::new().unwrap();
+    let timestamp = 1_767_225_600_000_u64; // 2026-01-01 00:00 UTC
+    let capture = timestamp + 60_000;
+    let minute = (timestamp / 60_000).to_string();
+    let kimi = home
+        .path()
+        .join(".kimi/sessions/project/session/wire.jsonl");
+    let junie = home.path().join(".junie/sessions/session/events.jsonl");
+    let amp = home.path().join(".local/share/amp/threads/T-test.json");
+    let claude = home.path().join(".claude/projects/project/session.jsonl");
+    let gemini = home.path().join(".gemini/tmp/project/chats/session.json");
+    let gemini_headless = home
+        .path()
+        .join(".gemini/tmp/project/chats/session-headless.jsonl");
+    let openclaw = home
+        .path()
+        .join(".openclaw/agents/main/sessions/test.jsonl");
+    let pi = home.path().join(".pi/agent/sessions/test.jsonl");
+    let cline = home
+        .path()
+        .join(".cline/data/sessions/test/test.messages.json");
+    let grok = home
+        .path()
+        .join(".grok/sessions/project/test/updates.jsonl");
+    let signals = grok.with_file_name("signals.json");
+    let codebuddy = home.path().join(".codebuddy/projects/project/test.jsonl");
+    let workbuddy = home.path().join(".workbuddy/projects/project/test.jsonl");
+    let buddy_rows = concat!(
+        r#"{"id":"fallback","type":"function_call","providerData":{"rawUsage":{"prompt_tokens":120}}}"#,
+        "\n",
+        r#"{"id":"timed","timestamp":1767225603000,"type":"function_call","providerData":{"rawUsage":{"prompt_tokens":30}}}"#,
+    );
+    let augment = home.path().join(".augment/sessions/test.json");
+    let copilot = home.path().join(".copilot/otel/test.jsonl");
+    let kilo = home.path().join(".local/share/kilo/kilo.db");
+    fs::create_dir_all(kilo.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&kilo).unwrap();
+    db.execute_batch(r#"CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+        INSERT INTO message VALUES ('fallback','s','{"role":"assistant","modelID":"gpt-5","tokens":{"input":120,"output":0,"cache":{"read":0,"write":0}}}'),
+                                   ('timed','s','{"role":"assistant","modelID":"gpt-5","tokens":{"input":30,"output":0,"cache":{"read":0,"write":0}},"time":{"created":1767225603000}}');"#).unwrap();
+    drop(db);
+    fs::File::options()
+        .write(true)
+        .open(&kilo)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(timestamp))
+        .unwrap();
+    let commandcode = home.path().join(".commandcode/projects/test/test.jsonl");
+    let jcode = home.path().join(".jcode/sessions/session_test.json");
+    let journal = jcode.with_extension("journal.jsonl");
+    let qwen = home.path().join(".qwen/projects/project/chats/test.jsonl");
+    let cherry = cherrystudio_projects_root(home.path()).join("project/test.jsonl");
+    let lmstudio_home = home.path().join(".lmstudio");
+    let lmstudio = lmstudio_home.join("server-logs/2026-01/2026-01-01.log");
+    let local_time = chrono::DateTime::from_timestamp_millis(timestamp as i64 + 3000)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M:%S");
+    let lmstudio_log = format!(
+        r#"Final response: {{"id":"chatcmpl-a","model":"lm","usage":{{"prompt_tokens":120,"completion_tokens":0,"total_tokens":120}}}}
+[{local_time}][INFO][lm]
+Final response: {{"id":"chatcmpl-b","model":"lm","usage":{{"prompt_tokens":30,"completion_tokens":0,"total_tokens":30}}}}"#
+    );
+    let devin = home.path().join(".local/share/devin/cli/sessions.db");
+    fs::create_dir_all(devin.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&devin).unwrap();
+    db.execute_batch(r#"CREATE TABLE sessions(id TEXT, model TEXT, working_directory TEXT);
+        CREATE TABLE message_nodes(row_id INTEGER PRIMARY KEY, session_id TEXT, chat_message TEXT, created_at INTEGER);
+        INSERT INTO sessions VALUES ('s','gpt-5','/tmp');
+        INSERT INTO message_nodes VALUES (1,'s','{"role":"assistant","metadata":{"generation_model":"gpt-5","metrics":{"input_tokens":120}}}',NULL),
+                                         (2,'s','{"role":"assistant","metadata":{"generation_model":"gpt-5","metrics":{"input_tokens":30}}}',1767225603);"#).unwrap();
+    drop(db);
+    fs::File::options()
+        .write(true)
+        .open(devin)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(timestamp))
+        .unwrap();
+    for (path, content) in [
+        (
+            &qwen,
+            r#"{"type":"assistant","model":"qwen","usageMetadata":{"promptTokenCount":120}}
+{"type":"assistant","model":"qwen","timestamp":"2026-01-01T00:00:03Z","usageMetadata":{"promptTokenCount":30}}"#,
+        ),
+        (
+            &cherry,
+            r#"{"type":"assistant","uuid":"a","message":{"model":"gpt-5","usage":{"input_tokens":120}}}
+{"type":"assistant","uuid":"b","timestamp":"2026-01-01T00:00:03Z","message":{"model":"gpt-5","usage":{"input_tokens":30}}}"#,
+        ),
+        (&lmstudio, lmstudio_log.as_str()),
+        (
+            &commandcode,
+            r#"{"type":"message","id":"a","message":{"role":"assistant"},"model":"gpt-5","usage":{"inputTokens":120}}
+{"type":"message","id":"b","parentId":"a","timestamp":"2026-01-01T00:00:03Z","message":{"role":"assistant"},"model":"gpt-5","usage":{"inputTokens":30}}"#,
+        ),
+        (
+            &jcode,
+            r#"{"id":"test","model":"gpt-5","messages":[
+            {"id":"a","role":"assistant","token_usage":{"input_tokens":60}},
+            {"id":"b","role":"assistant","timestamp":"2026-01-01T00:00:03Z","token_usage":{"input_tokens":30}}
+        ]}"#,
+        ),
+        (
+            &journal,
+            r#"{"append_messages":[{"id":"c","role":"assistant","timestamp":"invalid","token_usage":{"input_tokens":60}}]}"#,
+        ),
+        (
+            &augment,
+            r#"{"sessionId":"test","chatHistory":[
+            {"completed":true,"exchange":{"request_id":"a","response_nodes":[{"token_usage":{"input_tokens":120}}]}},
+            {"completed":true,"finishedAt":"2026-01-01T00:00:03Z","exchange":{"request_id":"b","response_nodes":[{"token_usage":{"input_tokens":30}}]}}
+        ]}"#,
+        ),
+        (
+            &copilot,
+            r#"{"type":"span","traceId":"t","spanId":"a","name":"chat gpt-5","attributes":{"gen_ai.operation.name":"chat","gen_ai.usage.input_tokens":120}}
+{"type":"span","traceId":"t","spanId":"b","name":"chat gpt-5","startTime":[1767225603,0],"attributes":{"gen_ai.operation.name":"chat","gen_ai.usage.input_tokens":30}}"#,
+        ),
+        (&codebuddy, buddy_rows),
+        (&workbuddy, buddy_rows),
+        (
+            &grok,
+            r#"{"method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_message_chunk"},"_meta":{"totalTokens":30,"agentTimestampMs":1767225603000}}}"#,
+        ),
+        (&signals, r#"{"totalTokens":150}"#),
+        (
+            &openclaw,
+            concat!(
+                r#"{"type":"message","id":"fallback","message":{"role":"assistant","model":"gpt-5","usage":{"input":120}}}"#,
+                "\n",
+                r#"{"type":"message","id":"timed","timestamp":"2026-01-01T00:00:03Z","message":{"role":"assistant","model":"gpt-5","usage":{"input":30}}}"#,
+                "\n",
+            ),
+        ),
+        (
+            &pi,
+            concat!(
+                r#"{"type":"session","id":"test"}"#,
+                "\n",
+                r#"{"type":"message","id":"fallback","message":{"role":"assistant","model":"gpt-5","usage":{"input":120}}}"#,
+                "\n",
+                r#"{"type":"message","id":"timed","message":{"role":"assistant","model":"gpt-5","timestamp":1767225603000,"usage":{"input":30}}}"#,
+                "\n",
+            ),
+        ),
+        (
+            &cline,
+            r#"{"sessionId":"test","messages":[
+                {"id":"fallback","role":"assistant","modelInfo":{"id":"gpt-5"},"metrics":{"inputTokens":120}},
+                {"id":"timed","role":"assistant","ts":1767225603000,"modelInfo":{"id":"gpt-5"},"metrics":{"inputTokens":30}}
+            ]}"#,
+        ),
+        (
+            &claude,
+            concat!(
+                r#"{"type":"assistant","requestId":"r1","message":{"id":"m1","model":"claude-sonnet-4","usage":{"input_tokens":120}}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-01-01T00:00:00Z","requestId":"r2","message":{"id":"m2","model":"claude-sonnet-4","usage":{"input_tokens":30}}}"#,
+                "\n",
+            ),
+        ),
+        (
+            &gemini,
+            r#"{"sessionId":"mixed","projectHash":"project","startTime":"","lastUpdated":"","messages":[
+                {"id":"g1","type":"gemini","model":"gemini-2.5-pro","tokens":{"input":120}},
+                {"id":"g2","type":"gemini","timestamp":"2026-01-01T00:00:00Z","model":"gemini-2.5-pro","tokens":{"input":30}}
+            ]}"#,
+        ),
+        (
+            &gemini_headless,
+            concat!(
+                r#"{"type":"init","model":"gemini-2.5-pro","session_id":"headless"}"#,
+                "\n",
+                r#"{"type":"result","stats":{"input_tokens":8}}"#,
+                "\n",
+            ),
+        ),
+        (
+            &amp,
+            r#"{
+                "usageLedger": {"events": [
+                    {"model":"gpt-5","tokens":{"input":50}},
+                    {"model":"gpt-5","toMessageId":1,"tokens":{"input":30}}
+                ]},
+                "messages": [
+                    {"role":"assistant","messageId":1,"usage":{"model":"gpt-5","inputTokens":30,"timestamp":"2026-01-01T00:00:05Z"}},
+                    {"role":"assistant","messageId":2,"usage":{"model":"gpt-5","inputTokens":120}}
+                ]
+            }"#,
+        ),
+        (
+            &kimi,
+            concat!(
+                r#"{"message":{"type":"StatusUpdate","payload":{"token_usage":{"input_other":120},"message_id":"fallback"}}}"#,
+                "\n",
+                r#"{"timestamp":1767225600.001,"message":{"type":"StatusUpdate","payload":{"token_usage":{"input_other":30},"message_id":"timed"}}}"#,
+                "\n",
+            ),
+        ),
+        (
+            &junie,
+            concat!(
+                r#"{"event":{"agentEvent":{"kind":"LlmResponseMetadataEvent","modelUsage":[{"model":"gpt-5","inputTokens":120}]}}}"#,
+                "\n",
+                r#"{"timestampMs":1767225600001,"event":{"agentEvent":{"kind":"LlmResponseMetadataEvent","modelUsage":[{"model":"gpt-5","inputTokens":30}]}}}"#,
+                "\n",
+            ),
+        ),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(timestamp))
+            .unwrap();
+    }
+
+    let clients = [
+        "amp",
+        "augment",
+        "cherrystudio",
+        "claude",
+        "cline",
+        "codebuddy",
+        "commandcode",
+        "copilot",
+        "devin-cli",
+        "gemini",
+        "grok",
+        "jcode",
+        "junie",
+        "kilo",
+        "kimi",
+        "lmstudio",
+        "openclaw",
+        "pi",
+        "qwen",
+        "workbuddy",
+    ];
+    for pass in ["cold", "warm"] {
+        let output = offline_cmd_with_home(home.path())
+            .env("LM_STUDIO_HOME", &lmstudio_home)
+            .env("JCODE_HOME", home.path().join(".jcode"))
+            .env("TOKSCALE_REPORT_RECENT_AT_MS", capture.to_string())
+            .args([
+                "--offline",
+                "--json",
+                "--no-spinner",
+                "--bucket-timezone",
+                "UTC",
+                "--client",
+                &clients.join(","),
+                "--today",
+            ])
+            .assert()
+            .success();
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(report["totalInput"], 3058);
+        let usage = &report["recentUsage"];
+        assert_eq!(usage["unallocatedClients"], serde_json::json!(clients));
+        for client in clients {
+            assert_eq!(
+                usage["byClient"][client][&minute],
+                serde_json::json!([30, 0])
+            );
+        }
+        if pass == "cold" {
+            let cache = sandbox_config_dir(home.path()).join("cache/source-message-cache-v2");
+            // Command Code, Junie and Kilo read their sources directly on both passes.
+            for client in clients
+                .into_iter()
+                .filter(|client| !matches!(*client, "commandcode" | "junie" | "kilo"))
+            {
+                assert!(
+                    cache.join(client).read_dir().unwrap().next().is_some(),
+                    "the cold scan must write a {client} cache shard for the warm scan"
+                );
+            }
+        }
+    }
+}
+
 fn write_pricing_cache(base: &Path, timestamp: u64) {
     let litellm = format!(
         r#"{{"timestamp":{},"data":{{"gpt-4o":{{"input_cost_per_token":0.0000025,"output_cost_per_token":0.00001}},"claude-sonnet-4-20250514":{{"input_cost_per_token":0.000003,"output_cost_per_token":0.000015}}}}}}"#,
