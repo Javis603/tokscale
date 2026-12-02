@@ -2611,6 +2611,17 @@ fn parse_all_messages_streaming<S: MessageSink>(
         ) -> Option<message_cache::FingerprintStatus>,
     {
         let mut cached = source_cache.take(identity, path);
+        let records_fallback_indices =
+            identity == message_cache::CacheIdentity::for_client(ClientId::Kimi);
+        if records_fallback_indices {
+            if let Some(entry) = cached.as_mut() {
+                for &index in &entry.fallback_timestamp_indices {
+                    if let Some(message) = entry.messages.get_mut(index) {
+                        message.timestamp_is_fallback = true;
+                    }
+                }
+            }
+        }
         // An entry written before retention provenance existed cannot say
         // which of its rows the live transcript already dropped, so serving it
         // warm presents a retained copy of a response as a live one — and the
@@ -2772,7 +2783,17 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     path,
                     fingerprint,
                     messages.clone(),
-                    Vec::new(),
+                    if records_fallback_indices {
+                        messages
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, message)| {
+                                message.timestamp_is_fallback.then_some(index)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
                     None,
                 ),
                 HistoryRetention::RetainObserved { .. } => {

@@ -2124,7 +2124,7 @@ fn parser_version(client: ClientId) -> u32 {
         // the ms/1K column would stay empty for them.
         // v5->v6: recover native step timing when llm.request is absent.
         // v6->v7: retain legacy request timing across a matching step.begin.
-        ClientId::Kimi => 7,
+        ClientId::Kimi => 8, // Retain file-mtime provenance for minute usage.
         // v1->v2: cache-write now maps directly from `Input (w/ Cache Write)`
         // instead of subtracting `Input (w/o Cache Write)`, and a numeric CSV
         // `Cost` (including explicit zero) is retained as provider-reported so
@@ -2446,7 +2446,7 @@ pub(crate) struct CachedSourceEntry {
     pub messages: Vec<UnifiedMessage>,
     /// Namespace-specific indices that have to survive with the message vector.
     ///
-    /// For Codex these identify fallback-timestamp messages. For Claude they
+    /// For Codex and Kimi these identify fallback-timestamp messages. For Claude they
     /// identify messages retained after the live transcript stopped containing
     /// them, plus a trailing [`CLAUDE_RETENTION_PROVENANCE_MARKER`]. Claude
     /// never used this vector before retention provenance, so the second
@@ -7034,8 +7034,8 @@ mod tests {
     }
 
     #[test]
-    fn test_kimi_parser_version_invalidates_v6_entries() {
-        assert_eq!(parser_version(ClientId::Kimi), 7);
+    fn test_kimi_parser_version_invalidates_v7_entries() {
+        assert_eq!(parser_version(ClientId::Kimi), 8);
     }
 
     #[test]

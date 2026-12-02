@@ -145,6 +145,7 @@ pub fn parse_junie_file(path: &Path) -> Vec<UnifiedMessage> {
                 super::BillingIdentityOrigin::ExplicitRecord,
             );
             message.dedup_key = Some(dedup_key);
+            message.timestamp_is_fallback = explicit_timestamp.is_none();
             message.duration_ms = duration_ms;
             if reported_cost.is_some() {
                 message.mark_provider_reported_cost();

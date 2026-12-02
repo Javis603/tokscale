@@ -232,7 +232,8 @@ pub struct UnifiedMessage {
     #[serde(skip)]
     pub claude_entry_uuid: ClaudeEntryUuid,
     /// The accounting time comes from session metadata or a file timestamp.
-    /// The Antigravity JSONL lane is reparsed, so the flag stays in memory.
+    /// Kimi stores the corresponding row indices in its source cache.
+    /// Antigravity JSONL and Junie re-derive the flag on each parse.
     #[serde(skip)]
     pub timestamp_is_fallback: bool,
 }

@@ -1195,6 +1195,84 @@ fn recent_usage_uses_capture_dates_for_bounded_and_today_reports() {
     assert!(counts.get(&prior_minute).is_none());
 }
 
+#[test]
+fn recent_usage_preserves_kimi_and_junie_timestamp_provenance_on_warm_scans() {
+    let home = TempDir::new().unwrap();
+    let timestamp = 1_767_225_600_000_u64; // 2026-01-01 00:00 UTC
+    let capture = timestamp + 60_000;
+    let minute = (timestamp / 60_000).to_string();
+    let kimi = home
+        .path()
+        .join(".kimi/sessions/project/session/wire.jsonl");
+    let junie = home.path().join(".junie/sessions/session/events.jsonl");
+    for (path, content) in [
+        (
+            &kimi,
+            concat!(
+                r#"{"message":{"type":"StatusUpdate","payload":{"token_usage":{"input_other":120},"message_id":"fallback"}}}"#,
+                "\n",
+                r#"{"timestamp":1767225600.001,"message":{"type":"StatusUpdate","payload":{"token_usage":{"input_other":30},"message_id":"timed"}}}"#,
+                "\n",
+            ),
+        ),
+        (
+            &junie,
+            concat!(
+                r#"{"event":{"agentEvent":{"kind":"LlmResponseMetadataEvent","modelUsage":[{"model":"gpt-5","inputTokens":120}]}}}"#,
+                "\n",
+                r#"{"timestampMs":1767225600001,"event":{"agentEvent":{"kind":"LlmResponseMetadataEvent","modelUsage":[{"model":"gpt-5","inputTokens":30}]}}}"#,
+                "\n",
+            ),
+        ),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(timestamp))
+            .unwrap();
+    }
+
+    for pass in ["cold", "warm"] {
+        let output = offline_cmd_with_home(home.path())
+            .env("TOKSCALE_REPORT_RECENT_AT_MS", capture.to_string())
+            .args([
+                "--offline",
+                "--json",
+                "--no-spinner",
+                "--bucket-timezone",
+                "UTC",
+                "--client",
+                "kimi,junie",
+                "--today",
+            ])
+            .assert()
+            .success();
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(report["totalInput"], 300);
+        let usage = &report["recentUsage"];
+        assert_eq!(
+            usage["unallocatedClients"],
+            serde_json::json!(["junie", "kimi"])
+        );
+        for client in ["junie", "kimi"] {
+            assert_eq!(
+                usage["byClient"][client][&minute],
+                serde_json::json!([30, 0])
+            );
+        }
+        if pass == "cold" {
+            let kimi_cache =
+                sandbox_config_dir(home.path()).join("cache/source-message-cache-v2/kimi");
+            assert!(
+                kimi_cache.read_dir().unwrap().next().is_some(),
+                "the cold scan must write a Kimi cache shard for the warm scan"
+            );
+        }
+    }
+}
+
 fn write_pricing_cache(base: &Path, timestamp: u64) {
     let litellm = format!(
         r#"{{"timestamp":{},"data":{{"gpt-4o":{{"input_cost_per_token":0.0000025,"output_cost_per_token":0.00001}},"claude-sonnet-4-20250514":{{"input_cost_per_token":0.000003,"output_cost_per_token":0.000015}}}}}}"#,
