@@ -1114,7 +1114,7 @@ impl RecentUsage {
         // These records use session-level timestamps for ordinary reports.
         let session_total = match message.client.as_str() {
             "droid" => sessions::droid::message_is_session_total(message),
-            "fx" => true,
+            "fx" | "mux" => true,
             "hermes" => sessions::hermes::message_logged_day(message).is_none(),
             "vibe" => sessions::vibe::message_is_session_total(message),
             _ => false,
@@ -29903,12 +29903,18 @@ mod tests {
     }
 
     #[test]
-    fn recent_usage_reports_fx_and_droid_session_totals_as_unallocated() {
+    fn recent_usage_reports_fx_mux_and_droid_session_totals_as_unallocated() {
         let directory = tempfile::tempdir().unwrap();
         let fx = directory.path().join("usage-v2.json");
         std::fs::write(
             &fx,
             r#"{"schema_version":1,"session_id":"session","snapshot":{"schema_version":2,"models":[{"model":"zai/glm-5.2","input_tokens":120,"output_tokens":30}]}}"#,
+        )
+        .unwrap();
+        let mux = directory.path().join("session-usage.json");
+        std::fs::write(
+            &mux,
+            r#"{"byModel":{"openai:gpt-4o":{"input":{"tokens":120},"output":{"tokens":30}}},"lastRequest":{"timestamp":1791619500000}}"#,
         )
         .unwrap();
         let droid = directory.path().join("session.settings.json");
@@ -29920,6 +29926,7 @@ mod tests {
 
         for (client, mut rows) in [
             ("fx", sessions::fx::parse_fx_file(&fx)),
+            ("mux", sessions::mux::parse_mux_file(&mux)),
             ("droid", sessions::droid::parse_droid_file(&droid)),
         ] {
             assert_eq!(rows.len(), 1);
