@@ -61,6 +61,7 @@ impl From<TimingMessage> for UnifiedMessage {
             copilot_context: None,
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
+            timestamp_is_fallback: false,
         }
     }
 }
@@ -157,6 +158,7 @@ impl From<BillingMessage> for UnifiedMessage {
             copilot_context: None,
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
+            timestamp_is_fallback: false,
         }
     }
 }

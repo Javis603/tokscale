@@ -1127,7 +1127,11 @@ impl RecentUsage {
             "workbuddy" => sessions::workbuddy::message_is_usage_counter(message),
             _ => false,
         };
-        if message.timestamp <= 0 || recovery::is_daily(message) || aggregate {
+        if message.timestamp <= 0
+            || message.timestamp_is_fallback
+            || recovery::is_daily(message)
+            || aggregate
+        {
             if message.date.as_str() >= self.first_day.as_str()
                 && message.date.as_str() <= self.last_day.as_str()
                 && tokens.total() > 0
@@ -10943,6 +10947,7 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         copilot_context: None,
         hermes_last_active_ms: None,
         claude_entry_uuid: Default::default(),
+        timestamp_is_fallback: false,
         machine_label: None,
     }
 }
@@ -29908,6 +29913,34 @@ mod tests {
 
         assert_eq!(parsed.counts.get(ClientId::Zed), 0);
         assert!(parsed.messages.is_empty());
+    }
+
+    #[test]
+    fn recent_usage_ignores_antigravity_fallback_timestamps() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            concat!(
+                r#"{"type":"session_meta","sessionId":"session","modelId":"claude-sonnet-4.6","timestamp":1711200000000,"version":2}"#,
+                "\n",
+                r#"{"type":"usage","sessionId":"session","input":120,"responseId":"fallback"}"#,
+                "\n",
+                r#"{"type":"usage","sessionId":"session","timestamp":1711200000001,"input":30,"responseId":"timed"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let rows = sessions::antigravity::parse_antigravity_file(file.path());
+        assert_eq!(rows.iter().map(|row| row.tokens.input).sum::<i64>(), 150);
+        let mut usage = super::RecentUsage::new(1_711_200_060_000, &Default::default());
+        for row in &rows {
+            usage.add(row);
+        }
+        assert_eq!(
+            usage.by_client["antigravity"][&(1_711_200_000_000 / 60_000)],
+            [30, 0]
+        );
+        assert!(usage.unallocated_clients.contains("antigravity"));
     }
 
     #[test]
