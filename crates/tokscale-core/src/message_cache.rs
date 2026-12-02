@@ -2284,7 +2284,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v1->v2: `amp threads export` payloads carry a per-message
         // `usage.timestamp`. Reparse old rows so those messages move off the
         // synthesized `created + messageId * 1000` time onto their real day.
-        ClientId::Amp => 2,
+        // v2->v3: retain which rows use thread or file time for minute reports.
+        ClientId::Amp => 3,
         // These clients parse independent formats. Repeating
         // version numbers across independent parsers is harmless -- every cache
         // identity is namespaced by `client.as_str()` first, so one client's
@@ -2446,7 +2447,7 @@ pub(crate) struct CachedSourceEntry {
     pub messages: Vec<UnifiedMessage>,
     /// Namespace-specific indices that have to survive with the message vector.
     ///
-    /// For Codex and Kimi these identify fallback-timestamp messages. For Claude they
+    /// For Amp, Codex and Kimi these identify fallback-timestamp messages. For Claude they
     /// identify messages retained after the live transcript stopped containing
     /// them, plus a trailing [`CLAUDE_RETENTION_PROVENANCE_MARKER`]. Claude
     /// never used this vector before retention provenance, so the second

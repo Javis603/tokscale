@@ -2614,8 +2614,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
         ) -> Option<message_cache::FingerprintStatus>,
     {
         let mut cached = source_cache.take(identity, path);
-        let records_fallback_indices =
-            identity == message_cache::CacheIdentity::for_client(ClientId::Kimi);
+        let records_fallback_indices = identity
+            == message_cache::CacheIdentity::for_client(ClientId::Amp)
+            || identity == message_cache::CacheIdentity::for_client(ClientId::Kimi);
         if records_fallback_indices {
             if let Some(entry) = cached.as_mut() {
                 for &index in &entry.fallback_timestamp_indices {

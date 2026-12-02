@@ -1261,7 +1261,7 @@ fn recent_usage_preserves_codex_fallback_time_across_cache_paths() {
 }
 
 #[test]
-fn recent_usage_preserves_kimi_and_junie_timestamp_provenance_on_warm_scans() {
+fn recent_usage_preserves_amp_kimi_and_junie_timestamp_provenance_on_warm_scans() {
     let home = TempDir::new().unwrap();
     let timestamp = 1_767_225_600_000_u64; // 2026-01-01 00:00 UTC
     let capture = timestamp + 60_000;
@@ -1270,7 +1270,21 @@ fn recent_usage_preserves_kimi_and_junie_timestamp_provenance_on_warm_scans() {
         .path()
         .join(".kimi/sessions/project/session/wire.jsonl");
     let junie = home.path().join(".junie/sessions/session/events.jsonl");
+    let amp = home.path().join(".local/share/amp/threads/T-test.json");
     for (path, content) in [
+        (
+            &amp,
+            r#"{
+                "usageLedger": {"events": [
+                    {"model":"gpt-5","tokens":{"input":50}},
+                    {"model":"gpt-5","toMessageId":1,"tokens":{"input":30}}
+                ]},
+                "messages": [
+                    {"role":"assistant","messageId":1,"usage":{"model":"gpt-5","inputTokens":30,"timestamp":"2026-01-01T00:00:05Z"}},
+                    {"role":"assistant","messageId":2,"usage":{"model":"gpt-5","inputTokens":120}}
+                ]
+            }"#,
+        ),
         (
             &kimi,
             concat!(
@@ -1292,7 +1306,9 @@ fn recent_usage_preserves_kimi_and_junie_timestamp_provenance_on_warm_scans() {
     ] {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
-        fs::File::open(path)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(timestamp))
             .unwrap();
@@ -1308,32 +1324,33 @@ fn recent_usage_preserves_kimi_and_junie_timestamp_provenance_on_warm_scans() {
                 "--bucket-timezone",
                 "UTC",
                 "--client",
-                "kimi,junie",
+                "amp,kimi,junie",
                 "--today",
             ])
             .assert()
             .success();
         let report: serde_json::Value =
             serde_json::from_slice(&output.get_output().stdout).unwrap();
-        assert_eq!(report["totalInput"], 300);
+        assert_eq!(report["totalInput"], 500);
         let usage = &report["recentUsage"];
         assert_eq!(
             usage["unallocatedClients"],
-            serde_json::json!(["junie", "kimi"])
+            serde_json::json!(["amp", "junie", "kimi"])
         );
-        for client in ["junie", "kimi"] {
+        for client in ["amp", "junie", "kimi"] {
             assert_eq!(
                 usage["byClient"][client][&minute],
                 serde_json::json!([30, 0])
             );
         }
         if pass == "cold" {
-            let kimi_cache =
-                sandbox_config_dir(home.path()).join("cache/source-message-cache-v2/kimi");
-            assert!(
-                kimi_cache.read_dir().unwrap().next().is_some(),
-                "the cold scan must write a Kimi cache shard for the warm scan"
-            );
+            let cache = sandbox_config_dir(home.path()).join("cache/source-message-cache-v2");
+            for client in ["amp", "kimi"] {
+                assert!(
+                    cache.join(client).read_dir().unwrap().next().is_some(),
+                    "the cold scan must write a {client} cache shard for the warm scan"
+                );
+            }
         }
     }
 }
