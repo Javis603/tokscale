@@ -1283,7 +1283,16 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
     let cline = home
         .path()
         .join(".cline/data/sessions/test/test.messages.json");
+    let grok = home
+        .path()
+        .join(".grok/sessions/project/test/updates.jsonl");
+    let signals = grok.with_file_name("signals.json");
     for (path, content) in [
+        (
+            &grok,
+            r#"{"method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_message_chunk"},"_meta":{"totalTokens":30,"agentTimestampMs":1767225603000}}}"#,
+        ),
+        (&signals, r#"{"totalTokens":150}"#),
         (
             &openclaw,
             concat!(
@@ -1388,23 +1397,23 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
                 "--bucket-timezone",
                 "UTC",
                 "--client",
-                "amp,claude,cline,gemini,junie,kimi,openclaw,pi",
+                "amp,claude,cline,gemini,grok,junie,kimi,openclaw,pi",
                 "--today",
             ])
             .assert()
             .success();
         let report: serde_json::Value =
             serde_json::from_slice(&output.get_output().stdout).unwrap();
-        assert_eq!(report["totalInput"], 1258);
+        assert_eq!(report["totalInput"], 1408);
         let usage = &report["recentUsage"];
         assert_eq!(
             usage["unallocatedClients"],
             serde_json::json!([
-                "amp", "claude", "cline", "gemini", "junie", "kimi", "openclaw", "pi"
+                "amp", "claude", "cline", "gemini", "grok", "junie", "kimi", "openclaw", "pi"
             ])
         );
         for client in [
-            "amp", "claude", "cline", "gemini", "junie", "kimi", "openclaw", "pi",
+            "amp", "claude", "cline", "gemini", "grok", "junie", "kimi", "openclaw", "pi",
         ] {
             assert_eq!(
                 usage["byClient"][client][&minute],
@@ -1413,7 +1422,9 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
         }
         if pass == "cold" {
             let cache = sandbox_config_dir(home.path()).join("cache/source-message-cache-v2");
-            for client in ["amp", "claude", "cline", "gemini", "kimi", "openclaw", "pi"] {
+            for client in [
+                "amp", "claude", "cline", "gemini", "grok", "kimi", "openclaw", "pi",
+            ] {
                 assert!(
                     cache.join(client).read_dir().unwrap().next().is_some(),
                     "the cold scan must write a {client} cache shard for the warm scan"
