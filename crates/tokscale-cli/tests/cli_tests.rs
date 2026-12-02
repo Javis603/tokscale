@@ -1261,7 +1261,7 @@ fn recent_usage_preserves_codex_fallback_time_across_cache_paths() {
 }
 
 #[test]
-fn recent_usage_preserves_amp_kimi_and_junie_timestamp_provenance_on_warm_scans() {
+fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
     let home = TempDir::new().unwrap();
     let timestamp = 1_767_225_600_000_u64; // 2026-01-01 00:00 UTC
     let capture = timestamp + 60_000;
@@ -1271,7 +1271,37 @@ fn recent_usage_preserves_amp_kimi_and_junie_timestamp_provenance_on_warm_scans(
         .join(".kimi/sessions/project/session/wire.jsonl");
     let junie = home.path().join(".junie/sessions/session/events.jsonl");
     let amp = home.path().join(".local/share/amp/threads/T-test.json");
+    let claude = home.path().join(".claude/projects/project/session.jsonl");
+    let gemini = home.path().join(".gemini/tmp/project/chats/session.json");
+    let gemini_headless = home
+        .path()
+        .join(".gemini/tmp/project/chats/session-headless.jsonl");
     for (path, content) in [
+        (
+            &claude,
+            concat!(
+                r#"{"type":"assistant","requestId":"r1","message":{"id":"m1","model":"claude-sonnet-4","usage":{"input_tokens":120}}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-01-01T00:00:00Z","requestId":"r2","message":{"id":"m2","model":"claude-sonnet-4","usage":{"input_tokens":30}}}"#,
+                "\n",
+            ),
+        ),
+        (
+            &gemini,
+            r#"{"sessionId":"mixed","projectHash":"project","startTime":"","lastUpdated":"","messages":[
+                {"id":"g1","type":"gemini","model":"gemini-2.5-pro","tokens":{"input":120}},
+                {"id":"g2","type":"gemini","timestamp":"2026-01-01T00:00:00Z","model":"gemini-2.5-pro","tokens":{"input":30}}
+            ]}"#,
+        ),
+        (
+            &gemini_headless,
+            concat!(
+                r#"{"type":"init","model":"gemini-2.5-pro","session_id":"headless"}"#,
+                "\n",
+                r#"{"type":"result","stats":{"input_tokens":8}}"#,
+                "\n",
+            ),
+        ),
         (
             &amp,
             r#"{
@@ -1324,20 +1354,20 @@ fn recent_usage_preserves_amp_kimi_and_junie_timestamp_provenance_on_warm_scans(
                 "--bucket-timezone",
                 "UTC",
                 "--client",
-                "amp,kimi,junie",
+                "amp,claude,gemini,kimi,junie",
                 "--today",
             ])
             .assert()
             .success();
         let report: serde_json::Value =
             serde_json::from_slice(&output.get_output().stdout).unwrap();
-        assert_eq!(report["totalInput"], 500);
+        assert_eq!(report["totalInput"], 808);
         let usage = &report["recentUsage"];
         assert_eq!(
             usage["unallocatedClients"],
-            serde_json::json!(["amp", "junie", "kimi"])
+            serde_json::json!(["amp", "claude", "gemini", "junie", "kimi"])
         );
-        for client in ["amp", "junie", "kimi"] {
+        for client in ["amp", "claude", "gemini", "junie", "kimi"] {
             assert_eq!(
                 usage["byClient"][client][&minute],
                 serde_json::json!([30, 0])
@@ -1345,7 +1375,7 @@ fn recent_usage_preserves_amp_kimi_and_junie_timestamp_provenance_on_warm_scans(
         }
         if pass == "cold" {
             let cache = sandbox_config_dir(home.path()).join("cache/source-message-cache-v2");
-            for client in ["amp", "kimi"] {
+            for client in ["amp", "claude", "gemini", "kimi"] {
                 assert!(
                     cache.join(client).read_dir().unwrap().next().is_some(),
                     "the cold scan must write a {client} cache shard for the warm scan"

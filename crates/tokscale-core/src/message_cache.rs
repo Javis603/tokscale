@@ -71,7 +71,9 @@ const LEGACY_MICODE_CACHE_FORMAT_VERSION_V11: u32 = 11;
 // still loads as current (not migrated): its rows may be the only record of
 // turns Claude Code rewrote out of their transcripts, so they must never be
 // rebuilt for this; they load with `ClaudeEntryUuid::Unknown`.
-const CLAUDE_CACHE_FORMAT_VERSION: u32 = 17;
+// v18 stores the fallback-time flag with each transcript entry uuid.
+const CLAUDE_CACHE_FORMAT_VERSION: u32 = 18;
+const LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V17: u32 = 17;
 const LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V16: u32 = 16;
 const LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V12: u32 = 12;
 // Billing fields change CachedSourceEntry's positional layout. Copilot's
@@ -2297,7 +2299,7 @@ fn parser_version(client: ClientId) -> u32 {
         // `define_clients!` fails compilation here until the client is
         // either added to a shared family (its version then derives from
         // the family's driver base) or given an explicit independent arm.
-        ClientId::Gemini => 1,
+        ClientId::Gemini => 2, // Reparse rows to distinguish event time from file time.
         // v1->v2: split the cached prefix out of `promptTokenCount`, and the
         // reasoning out of `candidatesTokenCount` when the recorded total
         // shows it inside. Unchanged transcripts must not replay the old
@@ -2429,7 +2431,9 @@ struct CacheShardKey {
 /// No generation marker is a real message index; the serialized layout is unchanged.
 // Generation 4 preserves record-over-session billing evidence when streamed
 // tool-result duplicates arrive in either order.
-const CLAUDE_RETAINED_PARSE_GENERATION: u32 = 4;
+// Generation 5 recovers event-time provenance from the surviving live rows.
+const CLAUDE_RETAINED_PARSE_GENERATION: u32 = 5;
+const CLAUDE_TOOL_RESULT_BILLING_MARKER: usize = usize::MAX - 3; // generation 4
 const CLAUDE_RETENTION_PROVENANCE_MARKER: usize =
     usize::MAX - (CLAUDE_RETAINED_PARSE_GENERATION as usize - 1);
 
@@ -2447,7 +2451,7 @@ pub(crate) struct CachedSourceEntry {
     pub messages: Vec<UnifiedMessage>,
     /// Namespace-specific indices that have to survive with the message vector.
     ///
-    /// For Amp, Codex and Kimi these identify fallback-timestamp messages. For Claude they
+    /// For Amp, Codex, Gemini and Kimi these identify fallback-timestamp messages. For Claude they
     /// identify messages retained after the live transcript stopped containing
     /// them, plus a trailing [`CLAUDE_RETENTION_PROVENANCE_MARKER`]. Claude
     /// never used this vector before retention provenance, so the second
@@ -3467,7 +3471,11 @@ impl CachedSourceEntry {
     /// cache is the only history left, so preserve every row but clear only the
     /// affected scoped identity before repricing it.
     fn remove_legacy_claude_tool_result_billing(&mut self) -> bool {
-        if !self.needs_retention_provenance_migration() {
+        if !self.is_claude_namespace()
+            || self
+                .retention_provenance_marker()
+                .is_some_and(|marker| marker <= CLAUDE_TOOL_RESULT_BILLING_MARKER)
+        {
             return false;
         }
         let mut changed = false;
@@ -4485,19 +4493,26 @@ fn validate_shard_entries(
     identity: CacheIdentity,
     path: &Path,
 ) -> ShardReadStatus {
-    let (entries, migrated) = match status {
+    let (mut entries, migrated) = match status {
         ShardReadStatus::Loaded(entries) => (entries, false),
         ShardReadStatus::Migrated(entries) => (entries, true),
         status => return status,
     };
     let mut keys = HashSet::with_capacity(entries.len());
     let shard_index = path.file_name().and_then(parse_shard_filename);
-    for entry in &entries {
+    for entry in &mut entries {
         if !entry.matches_identity(identity) {
             return ShardReadStatus::Invalid(format!(
                 "cache entry identity does not match its {} envelope",
                 identity.namespace
             ));
+        }
+        // A retained row can outlive the only transcript that could establish
+        // its event time. The retaining loader replaces live rows on migration.
+        if entry.needs_retention_provenance_migration() {
+            for message in &mut entry.messages {
+                message.timestamp_is_fallback = true;
+            }
         }
         let key = CacheKey::from_entry(entry);
         if shard_index.is_some_and(|index| key.shard().index != index) {
@@ -4656,37 +4671,45 @@ fn read_shard_with_limit_unchecked(
         };
     }
 
-    if envelope.format_version == CLAUDE_CACHE_FORMAT_VERSION {
+    if matches!(
+        envelope.format_version,
+        CLAUDE_CACHE_FORMAT_VERSION | LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V17
+    ) {
         if identity.namespace != ClientId::Claude.as_str() {
             return ShardReadStatus::Stale;
         }
-        type ClaudeWireEntry = (
-            CachedSourceEntry,
-            Option<crate::sessions::claudecode::ClaudeCheckpoint>,
-            Vec<crate::sessions::ClaudeEntryUuid>,
-        );
-        return match bincode::options()
-            .with_limit(max_shard_bytes)
-            .deserialize::<Vec<ClaudeWireEntry>>(&envelope.payload)
-        {
-            Ok(entries) => {
-                let mut restored = Vec::with_capacity(entries.len());
-                for (mut entry, checkpoint, entry_uuids) in entries {
-                    if entry.messages.len() != entry_uuids.len() {
-                        return ShardReadStatus::Invalid(
-                            "Claude entry uuid length mismatch".into(),
-                        );
-                    }
-                    for (message, entry_uuid) in entry.messages.iter_mut().zip(entry_uuids) {
-                        message.claude_entry_uuid = entry_uuid;
-                    }
-                    let checkpoint =
-                        checkpoint.filter(|checkpoint| checkpoint.has_valid_integrity());
-                    restored.push(entry.with_claude_checkpoint(checkpoint));
+        fn read_claude_rows<P: serde::de::DeserializeOwned>(
+            payload: &[u8],
+            limit: u64,
+            row_metadata: impl Fn(P) -> (crate::sessions::ClaudeEntryUuid, bool),
+        ) -> ShardReadStatus {
+            type Checkpoint = Option<crate::sessions::claudecode::ClaudeCheckpoint>;
+            let rows =
+                bincode::options()
+                    .with_limit(limit)
+                    .deserialize::<Vec<(CachedSourceEntry, Checkpoint, Vec<P>)>>(payload);
+            let rows = match rows {
+                Ok(rows) => rows,
+                Err(error) => return ShardReadStatus::Invalid(error.to_string()),
+            };
+            let mut restored = Vec::with_capacity(rows.len());
+            for (mut entry, checkpoint, metadata) in rows {
+                if entry.messages.len() != metadata.len() {
+                    return ShardReadStatus::Invalid("Claude row metadata length mismatch".into());
                 }
-                ShardReadStatus::Loaded(restored)
+                for (message, item) in entry.messages.iter_mut().zip(metadata) {
+                    (message.claude_entry_uuid, message.timestamp_is_fallback) = row_metadata(item);
+                }
+                restored.push(entry.with_claude_checkpoint(
+                    checkpoint.filter(|checkpoint| checkpoint.has_valid_integrity()),
+                ));
             }
-            Err(error) => ShardReadStatus::Invalid(error.to_string()),
+            ShardReadStatus::Loaded(restored)
+        }
+        return if envelope.format_version == CLAUDE_CACHE_FORMAT_VERSION {
+            read_claude_rows(&envelope.payload, max_shard_bytes, |row| row)
+        } else {
+            read_claude_rows(&envelope.payload, max_shard_bytes, |uuid| (uuid, true))
         };
     }
 
@@ -5031,7 +5054,7 @@ fn write_shard_with_limit(
                 let entry_uuids: Vec<_> = entry
                     .messages
                     .iter()
-                    .map(|message| message.claude_entry_uuid)
+                    .map(|message| (message.claude_entry_uuid, message.timestamp_is_fallback))
                     .collect();
                 (entry, &entry.claude_checkpoint, entry_uuids)
             })
@@ -5703,6 +5726,11 @@ mod tests {
             message.claude_entry_uuid = Default::default();
         }
         let mut expected = expected;
+        for message in &mut expected {
+            // The old shard is the only surviving copy of this turn.
+            message.timestamp_is_fallback =
+                message.dedup_key.as_deref() == Some("msg_retained:req_retained");
+        }
         expected.sort_by(|a, b| a.dedup_key.cmp(&b.dedup_key));
         resumed.sort_by(|a, b| a.dedup_key.cmp(&b.dedup_key));
         assert_eq!(resumed, expected);
@@ -9885,7 +9913,7 @@ mod tests {
         let entries: Vec<(
             CachedSourceEntry,
             Option<crate::sessions::claudecode::ClaudeCheckpoint>,
-            Vec<crate::sessions::ClaudeEntryUuid>,
+            Vec<(crate::sessions::ClaudeEntryUuid, bool)>,
         )> = bincode::options().deserialize(&envelope.payload).unwrap();
         let legacy: Vec<_> = entries
             .iter()
@@ -11726,6 +11754,39 @@ mod tests {
             assert_eq!(restored[0].messages, entry.messages);
             assert_eq!(restored[0].claude_checkpoint, entry.claude_checkpoint);
         }
+    }
+
+    #[test]
+    fn claude_v17_keeps_rows_and_uuids_for_retention_preserving_time_migration() {
+        let dir = TempDir::new().unwrap();
+        let identity = CacheIdentity::for_client(ClientId::Claude);
+        let mut entry = claude_checkpointed_entry(&dir);
+        entry.fallback_timestamp_indices = vec![0, CLAUDE_TOOL_RESULT_BILLING_MARKER];
+        let uuids: Vec<_> = entry
+            .messages
+            .iter()
+            .map(|row| row.claude_entry_uuid)
+            .collect();
+        let envelope = CachedShardEnvelope {
+            format_version: LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V17,
+            parser_namespace: identity.namespace.into(),
+            parser_version: identity.parser_version,
+            payload: bincode::options()
+                .serialize(&vec![(&entry, &entry.claude_checkpoint, uuids)])
+                .unwrap(),
+        };
+        let shard = dir.path().join("legacy.bin");
+        fs::write(&shard, bincode::options().serialize(&envelope).unwrap()).unwrap();
+        let ShardReadStatus::Loaded(entries) = read_shard(&shard, identity) else {
+            panic!("v17 retained history must load");
+        };
+        assert!(entries[0].needs_retention_provenance_migration());
+        assert_eq!(
+            entries[0].retained_message_keys(),
+            entry.retained_message_keys()
+        );
+        entry.messages[0].timestamp_is_fallback = true;
+        assert_eq!(entries[0].messages, entry.messages);
     }
 
     #[test]

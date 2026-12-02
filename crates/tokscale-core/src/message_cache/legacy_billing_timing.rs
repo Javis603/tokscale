@@ -314,7 +314,16 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("legacy.bin");
             std::fs::write(&path, bytes).unwrap();
-            let identity = CacheIdentity::for_client(client);
+            let mut identity = CacheIdentity::for_client(client);
+            if client == ClientId::Amp {
+                // Current Amp needs source bytes for event-time provenance. Exercise
+                // the frozen billing decoder below using the fixture's own version.
+                assert!(matches!(
+                    read_shard(&path, identity),
+                    ShardReadStatus::Stale
+                ));
+                identity.parser_version = 2;
+            }
             let status = read_shard(&path, identity);
             let ShardReadStatus::Migrated(entries) = status else {
                 panic!("{} generation {generation} must migrate", client.as_str());

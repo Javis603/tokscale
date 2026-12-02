@@ -2309,7 +2309,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         let is_claude = cached.is_claude_namespace();
         let mut messages = cached.messages;
         if is_claude {
-            sessions::claudecode::reconcile_advisor_billing(&mut messages);
+            sessions::claudecode::reconcile_advisor_metadata(&mut messages);
         }
         apply_pricing_to_messages(&mut messages, pricing);
         messages
@@ -2616,7 +2616,8 @@ fn parse_all_messages_streaming<S: MessageSink>(
         let mut cached = source_cache.take(identity, path);
         let records_fallback_indices = identity
             == message_cache::CacheIdentity::for_client(ClientId::Amp)
-            || identity == message_cache::CacheIdentity::for_client(ClientId::Kimi);
+            || identity == message_cache::CacheIdentity::for_client(ClientId::Kimi)
+            || identity == message_cache::CacheIdentity::for_client(ClientId::Gemini);
         if records_fallback_indices {
             if let Some(entry) = cached.as_mut() {
                 for &index in &entry.fallback_timestamp_indices {
@@ -2769,7 +2770,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     );
                 }
                 if identity == message_cache::CacheIdentity::for_client(ClientId::Claude) {
-                    let changed = sessions::claudecode::reconcile_advisor_billing(&mut messages);
+                    let changed = sessions::claudecode::reconcile_advisor_metadata(&mut messages);
                     // Retained tail rows are outside the parser checkpoint.
                     // Only a changed live prefix requires a fresh full parse.
                     if changed.iter().any(|&index| index < live_message_count) {
@@ -4174,7 +4175,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             apply_pricing_if_available(message, pricing);
         }
     }
-    for index in sessions::claudecode::reconcile_advisor_billing(&mut claude_messages) {
+    for index in sessions::claudecode::reconcile_advisor_metadata(&mut claude_messages) {
         apply_pricing_if_available(&mut claude_messages[index], pricing);
     }
     claude_turns.resolve_legacy_rows(scan_result.get(ClientId::Claude), &claude_home);
@@ -9095,7 +9096,7 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     if include_all || clients.iter().any(|client| client == "claude") {
         claude_desktop::read(Path::new(&home_dir)).merge_into(&mut claude_messages);
     }
-    sessions::claudecode::reconcile_advisor_billing(&mut claude_messages);
+    sessions::claudecode::reconcile_advisor_metadata(&mut claude_messages);
     claude_turns.resolve_legacy_rows(scan_result.get(ClientId::Claude), &claude_home);
     let claude_msgs: Vec<_> = claude_messages.iter().map(unified_to_parsed).collect();
     // Advisor calls and undated Desktop balances add usage, not extra replies.

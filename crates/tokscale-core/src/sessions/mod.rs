@@ -232,7 +232,8 @@ pub struct UnifiedMessage {
     #[serde(skip)]
     pub claude_entry_uuid: ClaudeEntryUuid,
     /// The accounting time comes from session metadata or a file timestamp.
-    /// Amp, Codex and Kimi store the corresponding row indices in their source caches.
+    /// Amp, Codex, Gemini and Kimi cache the corresponding row indices.
+    /// Claude stores the flag alongside the transcript entry uuid.
     /// Antigravity JSONL and Junie re-derive the flag on each parse.
     #[serde(skip)]
     pub timestamp_is_fallback: bool,
