@@ -1117,6 +1117,8 @@ impl RecentUsage {
             || recovery::is_daily(message)
             || (message.client.as_str() == "hermes"
                 && sessions::hermes::message_logged_day(message).is_none())
+            || (message.client.as_str() == "vibe"
+                && sessions::vibe::message_is_session_total(message))
         {
             if message.date.as_str() >= self.first_day.as_str()
                 && message.date.as_str() <= self.last_day.as_str()
@@ -7078,6 +7080,9 @@ impl MessageSink for ModelReportSink<'_> {
     }
 
     fn accept(&mut self, message: UnifiedMessage) {
+        // Single reports collect minute counts for their own dates. The
+        // desktop's Today refresh replaces only today's client partitions;
+        // earlier minutes come from the separate windowed baseline.
         if !message_passes_report_filter(&message, self.options) {
             return;
         }
@@ -29895,6 +29900,30 @@ mod tests {
 
         assert_eq!(parsed.counts.get(ClientId::Zed), 0);
         assert!(parsed.messages.is_empty());
+    }
+
+    #[test]
+    fn recent_usage_reports_vibe_session_totals_as_unallocated() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("session.json");
+        std::fs::write(
+            &file,
+            r#"{"metadata":{"session_id":"legacy","end_time":"2026-10-10T08:05:00Z","stats":{"session_prompt_tokens":15000}}}"#,
+        )
+        .unwrap();
+        let mut rows = sessions::vibe::parse_vibe_file(&file);
+        let mut row = rows.pop().unwrap();
+        assert!(rows.is_empty());
+        let minute = row.timestamp / 60_000;
+        let mut usage = super::RecentUsage::new(row.timestamp + 60_000, &Default::default());
+        usage.add(&row);
+        assert!(usage.by_client.is_empty());
+        assert!(usage.unallocated_clients.contains("vibe"));
+        assert_eq!(row.tokens.input, 15_000);
+
+        row.dedup_key = Some("vibe:legacy:projection:1".into());
+        usage.add(&row);
+        assert_eq!(usage.by_client["vibe"][&minute], [15_000, 0]);
     }
 
     #[test]

@@ -1150,6 +1150,12 @@ fn recent_usage_uses_capture_dates_for_bounded_and_today_reports() {
     let home = create_codex_fixture_dir();
     let capture = 1_767_225_660_000_i64; // 2026-01-01 00:01 UTC
     let minute = (capture / 60_000 - 1).to_string();
+    let prior_minute = (capture / 60_000 - 2).to_string();
+    let sessions = home.path().join(".codex/sessions");
+    let prior = fs::read_to_string(sessions.join("session-1.jsonl"))
+        .unwrap()
+        .replace("2026-01-01T00:00:01Z", "2025-12-31T23:59:01Z");
+    fs::write(sessions.join("previous.jsonl"), prior).unwrap();
     let run = |date_args: &[&str]| {
         let output = offline_cmd_with_home(home.path())
             .env("TOKSCALE_REPORT_RECENT_AT_MS", capture.to_string())
@@ -1177,10 +1183,16 @@ fn recent_usage_uses_capture_dates_for_bounded_and_today_reports() {
         usage["byClient"]["codex"][&minute],
         serde_json::json!([150, 0])
     );
+    assert_eq!(
+        usage["byClient"]["codex"][&prior_minute],
+        serde_json::json!([150, 0])
+    );
 
-    // A delayed invocation still uses the local date of its capture instant.
+    // Today's sidecar only replaces the capture date's minute partition.
     let today = run(&["--today"]);
-    assert_eq!(today["recentUsage"], *usage);
+    let counts = &today["recentUsage"]["byClient"]["codex"];
+    assert_eq!(counts[&minute], serde_json::json!([150, 0]));
+    assert!(counts.get(&prior_minute).is_none());
 }
 
 fn write_pricing_cache(base: &Path, timestamp: u64) {
