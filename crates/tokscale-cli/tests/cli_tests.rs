@@ -1309,7 +1309,26 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(timestamp))
         .unwrap();
+    let commandcode = home.path().join(".commandcode/projects/test/test.jsonl");
+    let jcode = home.path().join(".jcode/sessions/session_test.json");
+    let journal = jcode.with_extension("journal.jsonl");
     for (path, content) in [
+        (
+            &commandcode,
+            r#"{"type":"message","id":"a","message":{"role":"assistant"},"model":"gpt-5","usage":{"inputTokens":120}}
+{"type":"message","id":"b","parentId":"a","timestamp":"2026-01-01T00:00:03Z","message":{"role":"assistant"},"model":"gpt-5","usage":{"inputTokens":30}}"#,
+        ),
+        (
+            &jcode,
+            r#"{"id":"test","model":"gpt-5","messages":[
+            {"id":"a","role":"assistant","token_usage":{"input_tokens":60}},
+            {"id":"b","role":"assistant","timestamp":"2026-01-01T00:00:03Z","token_usage":{"input_tokens":30}}
+        ]}"#,
+        ),
+        (
+            &journal,
+            r#"{"append_messages":[{"id":"c","role":"assistant","timestamp":"invalid","token_usage":{"input_tokens":60}}]}"#,
+        ),
         (
             &augment,
             r#"{"sessionId":"test","chatHistory":[
@@ -1429,9 +1448,11 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
         "claude",
         "cline",
         "codebuddy",
+        "commandcode",
         "copilot",
         "gemini",
         "grok",
+        "jcode",
         "junie",
         "kilo",
         "kimi",
@@ -1441,6 +1462,7 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
     ];
     for pass in ["cold", "warm"] {
         let output = offline_cmd_with_home(home.path())
+            .env("JCODE_HOME", home.path().join(".jcode"))
             .env("TOKSCALE_REPORT_RECENT_AT_MS", capture.to_string())
             .args([
                 "--offline",
@@ -1456,7 +1478,7 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
             .success();
         let report: serde_json::Value =
             serde_json::from_slice(&output.get_output().stdout).unwrap();
-        assert_eq!(report["totalInput"], 2158);
+        assert_eq!(report["totalInput"], 2458);
         let usage = &report["recentUsage"];
         assert_eq!(usage["unallocatedClients"], serde_json::json!(clients));
         for client in clients {
@@ -1467,10 +1489,10 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
         }
         if pass == "cold" {
             let cache = sandbox_config_dir(home.path()).join("cache/source-message-cache-v2");
-            // Junie and Kilo read their sources directly on both passes.
+            // Command Code, Junie and Kilo read their sources directly on both passes.
             for client in clients
                 .into_iter()
-                .filter(|client| !matches!(*client, "junie" | "kilo"))
+                .filter(|client| !matches!(*client, "commandcode" | "junie" | "kilo"))
             {
                 assert!(
                     cache.join(client).read_dir().unwrap().next().is_some(),
