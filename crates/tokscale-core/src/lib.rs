@@ -1111,15 +1111,23 @@ impl RecentUsage {
     fn add(&mut self, message: &UnifiedMessage) {
         let minute = message.timestamp.div_euclid(60_000);
         let tokens = &message.tokens;
-        // These records use session-level timestamps for ordinary reports.
-        let session_total = match message.client.as_str() {
+        // A date or checkpoint can place a total in an ordinary report even
+        // when the individual calls cannot be placed in minute buckets.
+        let aggregate = match message.client.as_str() {
+            "capy" | "fx" | "mux" | "zed" => true,
+            "copilot" => message
+                .dedup_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("copilot-desktop:")),
             "droid" => sessions::droid::message_is_session_total(message),
-            "fx" | "mux" => true,
+            "goose" => message.dedup_key.as_deref() == Some(message.session_id.as_str()),
+            "grok" => message.message_count > 1,
             "hermes" => sessions::hermes::message_logged_day(message).is_none(),
             "vibe" => sessions::vibe::message_is_session_total(message),
+            "workbuddy" => sessions::workbuddy::message_is_usage_counter(message),
             _ => false,
         };
-        if message.timestamp <= 0 || recovery::is_daily(message) || session_total {
+        if message.timestamp <= 0 || recovery::is_daily(message) || aggregate {
             if message.date.as_str() >= self.first_day.as_str()
                 && message.date.as_str() <= self.last_day.as_str()
                 && tokens.total() > 0
@@ -29900,6 +29908,60 @@ mod tests {
 
         assert_eq!(parsed.counts.get(ClientId::Zed), 0);
         assert!(parsed.messages.is_empty());
+    }
+
+    #[test]
+    fn recent_usage_reports_aggregate_sources_without_hiding_request_rows() {
+        let timestamp = 1_775_100_000_000;
+        let minute = timestamp / 60_000;
+        for (client, aggregate_key, count, request_key) in [
+            ("capy", "capy:bucket", 1, None),
+            ("zed", "zed:session", 1, None),
+            (
+                "copilot",
+                "copilot-desktop:session:shutdown:event:model",
+                1,
+                Some("copilot:session:request"),
+            ),
+            ("goose", "session", 1, Some("session:ledger:1")),
+            (
+                "grok",
+                "grok:session:turn-1",
+                2,
+                Some("grok:session:turn-2"),
+            ),
+            (
+                "workbuddy",
+                "workbuddy:session:1775100000000",
+                1,
+                Some("workbuddy:session:request"),
+            ),
+        ] {
+            let mut message = UnifiedMessage::new_with_dedup(
+                client,
+                "model",
+                "provider",
+                "session",
+                timestamp,
+                TokenBreakdown {
+                    input: 150,
+                    ..Default::default()
+                },
+                0.0,
+                Some(aggregate_key.into()),
+            );
+            message.message_count = count;
+            let mut usage = super::RecentUsage::new(timestamp + 60_000, &Default::default());
+            usage.add(&message);
+            assert!(usage.by_client.is_empty(), "{client}");
+            assert!(usage.unallocated_clients.contains(client), "{client}");
+            if let Some(key) = request_key {
+                message.dedup_key = Some(key.into());
+                message.message_count = 1;
+                usage.add(&message);
+                assert_eq!(usage.by_client[client][&minute], [150, 0]);
+            }
+        }
     }
 
     #[test]

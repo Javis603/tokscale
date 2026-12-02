@@ -31,6 +31,19 @@ pub fn is_detailed_workbuddy_source(path: &Path) -> bool {
         || super::tencent_buddy::is_extension_log_source(path)
 }
 
+/// The database fallback provides a usage counter with its update timestamp.
+/// Detailed records instead use a provider call ID or an extension-log key.
+pub(crate) fn message_is_usage_counter(message: &UnifiedMessage) -> bool {
+    message
+        .dedup_key
+        .as_deref()
+        .and_then(|key| key.strip_prefix("workbuddy:"))
+        .and_then(|key| key.strip_prefix(message.session_id.as_str()))
+        .and_then(|key| key.strip_prefix(':'))
+        .and_then(|key| key.parse::<i64>().ok())
+        .is_some_and(|timestamp| normalize_timestamp_ms(timestamp) == message.timestamp)
+}
+
 #[derive(Debug)]
 struct WorkBuddyUsageRow {
     session_id: String,
