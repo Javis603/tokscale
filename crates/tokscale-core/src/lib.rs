@@ -1111,15 +1111,15 @@ impl RecentUsage {
     fn add(&mut self, message: &UnifiedMessage) {
         let minute = message.timestamp.div_euclid(60_000);
         let tokens = &message.tokens;
-        // Hermes can assign a session balance to its start day even when
-        // there is no per-call evidence for those tokens.
-        if message.timestamp <= 0
-            || recovery::is_daily(message)
-            || (message.client.as_str() == "hermes"
-                && sessions::hermes::message_logged_day(message).is_none())
-            || (message.client.as_str() == "vibe"
-                && sessions::vibe::message_is_session_total(message))
-        {
+        // These records use session-level timestamps for ordinary reports.
+        let session_total = match message.client.as_str() {
+            "droid" => sessions::droid::message_is_session_total(message),
+            "fx" => true,
+            "hermes" => sessions::hermes::message_logged_day(message).is_none(),
+            "vibe" => sessions::vibe::message_is_session_total(message),
+            _ => false,
+        };
+        if message.timestamp <= 0 || recovery::is_daily(message) || session_total {
             if message.date.as_str() >= self.first_day.as_str()
                 && message.date.as_str() <= self.last_day.as_str()
                 && tokens.total() > 0
@@ -29900,6 +29900,53 @@ mod tests {
 
         assert_eq!(parsed.counts.get(ClientId::Zed), 0);
         assert!(parsed.messages.is_empty());
+    }
+
+    #[test]
+    fn recent_usage_reports_fx_and_droid_session_totals_as_unallocated() {
+        let directory = tempfile::tempdir().unwrap();
+        let fx = directory.path().join("usage-v2.json");
+        std::fs::write(
+            &fx,
+            r#"{"schema_version":1,"session_id":"session","snapshot":{"schema_version":2,"models":[{"model":"zai/glm-5.2","input_tokens":120,"output_tokens":30}]}}"#,
+        )
+        .unwrap();
+        let droid = directory.path().join("session.settings.json");
+        std::fs::write(
+            &droid,
+            r#"{"model":"gpt-4o","tokenUsage":{"inputTokens":120,"outputTokens":30}}"#,
+        )
+        .unwrap();
+
+        for (client, mut rows) in [
+            ("fx", sessions::fx::parse_fx_file(&fx)),
+            ("droid", sessions::droid::parse_droid_file(&droid)),
+        ] {
+            assert_eq!(rows.len(), 1);
+            let row = &mut rows[0];
+            row.refresh_derived_fields();
+            assert_eq!(row.tokens.total(), 150);
+            let mut usage = super::RecentUsage::new(row.timestamp + 60_000, &Default::default());
+            usage.add(row);
+            assert!(usage.by_client.is_empty());
+            assert!(usage.unallocated_clients.contains(client));
+        }
+
+        std::fs::write(
+            directory.path().join("session.jsonl"),
+            r#"{"type":"message","timestamp":"2026-10-10T08:05:00Z","message":{"role":"assistant","content":"ok"}}"#,
+        )
+        .unwrap();
+        let rows = sessions::droid::parse_droid_file(&droid);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let mut usage = super::RecentUsage::new(row.timestamp + 60_000, &Default::default());
+        usage.add(row);
+        assert_eq!(
+            usage.by_client["droid"][&(row.timestamp / 60_000)],
+            [150, 0]
+        );
+        assert!(usage.unallocated_clients.is_empty());
     }
 
     #[test]
