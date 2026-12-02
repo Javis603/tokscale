@@ -1294,7 +1294,34 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
         "\n",
         r#"{"id":"timed","timestamp":1767225603000,"type":"function_call","providerData":{"rawUsage":{"prompt_tokens":30}}}"#,
     );
+    let augment = home.path().join(".augment/sessions/test.json");
+    let copilot = home.path().join(".copilot/otel/test.jsonl");
+    let kilo = home.path().join(".local/share/kilo/kilo.db");
+    fs::create_dir_all(kilo.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&kilo).unwrap();
+    db.execute_batch(r#"CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+        INSERT INTO message VALUES ('fallback','s','{"role":"assistant","modelID":"gpt-5","tokens":{"input":120,"output":0,"cache":{"read":0,"write":0}}}'),
+                                   ('timed','s','{"role":"assistant","modelID":"gpt-5","tokens":{"input":30,"output":0,"cache":{"read":0,"write":0}},"time":{"created":1767225603000}}');"#).unwrap();
+    drop(db);
+    fs::File::options()
+        .write(true)
+        .open(&kilo)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(timestamp))
+        .unwrap();
     for (path, content) in [
+        (
+            &augment,
+            r#"{"sessionId":"test","chatHistory":[
+            {"completed":true,"exchange":{"request_id":"a","response_nodes":[{"token_usage":{"input_tokens":120}}]}},
+            {"completed":true,"finishedAt":"2026-01-01T00:00:03Z","exchange":{"request_id":"b","response_nodes":[{"token_usage":{"input_tokens":30}}]}}
+        ]}"#,
+        ),
+        (
+            &copilot,
+            r#"{"type":"span","traceId":"t","spanId":"a","name":"chat gpt-5","attributes":{"gen_ai.operation.name":"chat","gen_ai.usage.input_tokens":120}}
+{"type":"span","traceId":"t","spanId":"b","name":"chat gpt-5","startTime":[1767225603,0],"attributes":{"gen_ai.operation.name":"chat","gen_ai.usage.input_tokens":30}}"#,
+        ),
         (&codebuddy, buddy_rows),
         (&workbuddy, buddy_rows),
         (
@@ -1398,12 +1425,15 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
 
     let clients = [
         "amp",
+        "augment",
         "claude",
         "cline",
         "codebuddy",
+        "copilot",
         "gemini",
         "grok",
         "junie",
+        "kilo",
         "kimi",
         "openclaw",
         "pi",
@@ -1426,7 +1456,7 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
             .success();
         let report: serde_json::Value =
             serde_json::from_slice(&output.get_output().stdout).unwrap();
-        assert_eq!(report["totalInput"], 1708);
+        assert_eq!(report["totalInput"], 2158);
         let usage = &report["recentUsage"];
         assert_eq!(usage["unallocatedClients"], serde_json::json!(clients));
         for client in clients {
@@ -1437,8 +1467,11 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
         }
         if pass == "cold" {
             let cache = sandbox_config_dir(home.path()).join("cache/source-message-cache-v2");
-            // Junie reads its source directly on both passes.
-            for client in clients.into_iter().filter(|client| *client != "junie") {
+            // Junie and Kilo read their sources directly on both passes.
+            for client in clients
+                .into_iter()
+                .filter(|client| !matches!(*client, "junie" | "kilo"))
+            {
                 assert!(
                     cache.join(client).read_dir().unwrap().next().is_some(),
                     "the cold scan must write a {client} cache shard for the warm scan"

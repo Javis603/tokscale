@@ -1870,7 +1870,7 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // while retaining the original call's surface attribution.
             (ClientId::MiMoCode, 5),
             (ClientId::MiMoDesktop, 5),
-            // +1 for Kilo's independent history. v1->v2: assistant rows the
+            // v1->v2: assistant rows the
             // Kilo CLI migrated from the VS Code extension (`providerID` and
             // `modelID` both `"legacy"`, zero usage, `ses_migrated_*` session)
             // are no longer emitted. Kilo's SQLite store is read directly
@@ -1878,8 +1878,8 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // retires is the source-agnostic aggregate cache that
             // `parser_generation()` keys: without it a warm aggregate would
             // keep replaying totals that counted those rows as a "legacy"
-            // model.
-            (ClientId::Kilo, 1),
+            // model. v2->v3 distinguishes event times from the DB mtime.
+            (ClientId::Kilo, 2),
         ],
     },
     SharedParserFamily {
@@ -2054,7 +2054,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v10->v11: also scope span-id-only OTEL records to their source file;
         // unchanged v10 sources must not replay the old globally shared keys.
         // v11->v12: retain missing-vs-populated attribution across rotations.
-        ClientId::Copilot => 12,
+        // v12->v13: retain event-time provenance across cache reads.
+        ClientId::Copilot => 13,
         // Devin CLI v1 could stop at a malformed chat_message. v2->v3:
         // message timestamp is now back-calculated to the turn start
         // (created_at - total_time_ms) instead of the recorded (end-anchored)
@@ -2324,7 +2325,8 @@ fn parser_version(client: ClientId) -> u32 {
         ClientId::Gjc => 1,
         ClientId::CommandCode => 1,
         // v1->v2: reads the 1-hour cache-write bucket into `cache_write_1h`.
-        ClientId::Augment => 2,
+        // v2->v3: distinguish completion times from the file mtime.
+        ClientId::Augment => 3,
         // v1->v2: reads the 1-hour cache-write bucket into `cache_write_1h`.
         ClientId::CherryStudio => 2,
         ClientId::Mcode => 1,
@@ -6859,7 +6861,7 @@ mod tests {
         let cache = SourceMessageCache::load();
         for path in &paths {
             let entry = cache.get(identity, path).unwrap();
-            assert_eq!(entry.parser_version, 12);
+            assert_eq!(entry.parser_version, identity.parser_version);
             assert!(entry.messages[0]
                 .dedup_key
                 .as_ref()
@@ -6938,7 +6940,7 @@ mod tests {
             let cache = SourceMessageCache::load();
             for path in &paths {
                 let entry = cache.get(identity, path).unwrap();
-                assert_eq!(entry.parser_version, 12);
+                assert_eq!(entry.parser_version, identity.parser_version);
                 assert!(entry.messages[0]
                     .dedup_key
                     .as_ref()
@@ -7072,7 +7074,7 @@ mod tests {
 
     #[test]
     fn test_copilot_context_parser_version_invalidates_pre_v12_entries() {
-        assert_eq!(parser_version(ClientId::Copilot), 12);
+        assert_eq!(parser_version(ClientId::Copilot), 13);
     }
 
     #[test]
@@ -10152,7 +10154,7 @@ mod tests {
                     (ClientId::OpenCode, 2),
                     (ClientId::MiMoCode, 5),
                     (ClientId::MiMoDesktop, 5),
-                    (ClientId::Kilo, 1),
+                    (ClientId::Kilo, 2),
                 ],
             ),
             (
@@ -11046,7 +11048,7 @@ mod tests {
         assert_eq!(parser_version(ClientId::RooCode), 3);
         assert_eq!(parser_version(ClientId::KiloCode), 3);
         assert_eq!(parser_version(ClientId::Cline), 8);
-        assert_eq!(parser_version(ClientId::Kilo), 2);
+        assert_eq!(parser_version(ClientId::Kilo), 3);
     }
 
     /// A warm v1 entry for a `base3-free*` chat holds no rows — that is what

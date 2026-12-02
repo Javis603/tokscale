@@ -210,23 +210,20 @@ pub fn parse_augment_file(path: &Path) -> Vec<UnifiedMessage> {
                 .or(Some(default_model.as_str())),
         );
         let provider = provider_for_model(&model);
-        let timestamp = turn
-            .finished_at
-            .as_deref()
-            .and_then(parse_timestamp_str)
-            .unwrap_or(fallback_ts);
+        let finished_at = turn.finished_at.as_deref().and_then(parse_timestamp_str);
 
         let mut msg = UnifiedMessage::new_with_dedup(
             "augment",
             model,
             provider,
             session_id.clone(),
-            timestamp,
+            finished_at.unwrap_or(fallback_ts),
             tokens,
             0.0,
             Some(turn_dedup_key(&session_id, &turn, index)),
         );
         // One message per completed turn (see module docs).
+        msg.timestamp_is_fallback = finished_at.is_none();
         msg.is_turn_start = true;
         messages.push(msg);
     }
