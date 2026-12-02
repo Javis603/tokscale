@@ -141,11 +141,8 @@ pub fn parse_aside_file(path: &Path) -> Vec<UnifiedMessage> {
             .flatten()
             .or_else(|| inferred_provider_from_model_delimited(model))
             .unwrap_or("unknown");
-        let timestamp = record
-            .timestamp
-            .as_ref()
-            .and_then(parse_timestamp_value)
-            .unwrap_or(fallback_timestamp);
+        let event_time = record.timestamp.as_ref().and_then(parse_timestamp_value);
+        let timestamp = event_time.unwrap_or(fallback_timestamp);
         let mut message = UnifiedMessage::new(
             "aside",
             model,
@@ -163,6 +160,7 @@ pub fn parse_aside_file(path: &Path) -> Vec<UnifiedMessage> {
             message.mark_provider_reported_cost();
         }
         // Length framing prevents delimiter collisions; no ID means no dedup.
+        message.timestamp_is_fallback = event_time.is_none();
         message.dedup_key = record
             .response_id
             .as_deref()

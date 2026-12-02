@@ -733,6 +733,7 @@ fn antigravity_pending_timestamp_does_not_survive_in_the_warm_cache() {
             load_or_parse_antigravity_db_source(&path, client, &cache, |path, client| {
                 scan_antigravity_db_file_at(path, client, ELIGIBLE_MS - 1)
             });
+        assert!(early[0].timestamp_is_fallback);
         assert_eq!(early[0].timestamp, ANCHOR_SECS as i64 * 1_000);
         assert_eq!(early[0].tokens.input, 100);
         // Simulate the next process, loading any shard the early scan published.
@@ -747,6 +748,7 @@ fn antigravity_pending_timestamp_does_not_survive_in_the_warm_cache() {
                 scan_antigravity_db_file_at(path, client, ELIGIBLE_MS)
             });
         assert_eq!(late[0].timestamp, TURN_MS);
+        assert!(!late[0].timestamp_is_fallback);
         assert_ne!(early[0].date, late[0].date);
         assert_eq!(early[0].tokens, late[0].tokens);
         cache.insert(entry.expect("settled timestamp can be cached"));

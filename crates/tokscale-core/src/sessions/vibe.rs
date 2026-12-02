@@ -504,6 +504,7 @@ fn read_unified_session(session: &Path, id: &str) -> Option<(Vec<UnifiedMessage>
                 dated_tokens = dated_tokens.saturating_add(delta.total());
             }
             let mut message = vibe_message(&meta, id, time.unwrap_or_else(fallback), delta);
+            message.timestamp_is_fallback = time.is_none();
             message.dedup_key = Some(format!("vibe:{id}:projection:{sequence}"));
             messages.push(message);
         }

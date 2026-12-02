@@ -163,10 +163,8 @@ pub fn parse_qwen_file(path: &Path) -> Vec<UnifiedMessage> {
         };
 
         // Parse timestamp, fallback to file mtime
-        let timestamp_ms = qwen_line
-            .timestamp
-            .and_then(|ts| parse_timestamp_str(&ts))
-            .unwrap_or(file_mtime);
+        let event_time = qwen_line.timestamp.and_then(|ts| parse_timestamp_str(&ts));
+        let timestamp_ms = event_time.unwrap_or(file_mtime);
 
         let tokens = qwen_token_breakdown(&usage);
 
@@ -195,6 +193,7 @@ pub fn parse_qwen_file(path: &Path) -> Vec<UnifiedMessage> {
             0.0, // Cost calculated later by pricing resolver
             dedup_key,
         );
+        unified.timestamp_is_fallback = event_time.is_none();
         unified.set_workspace(workspace_key.clone(), workspace_label.clone());
         messages.push(unified);
     });

@@ -1930,7 +1930,7 @@ fn parser_version(client: ClientId) -> u32 {
         return version;
     }
     match client {
-        ClientId::Aside => 1,
+        ClientId::Aside => 2,
         // v1->v2 (#1285): compressed OpenClaw archives were scanned as plain
         // JSONL and cached as empty. Their bytes do not change when decoding is
         // fixed, so only the parser version can retire those entries.
@@ -2056,7 +2056,7 @@ fn parser_version(client: ClientId) -> u32 {
         // unchanged v10 sources must not replay the old globally shared keys.
         // v11->v12: retain missing-vs-populated attribution across rotations.
         // v12->v13: retain event-time provenance across cache reads.
-        ClientId::Copilot => 13,
+        ClientId::Copilot => 14,
         // Devin CLI v1 could stop at a malformed chat_message. v2->v3:
         // message timestamp is now back-calculated to the turn start
         // (created_at - total_time_ms) instead of the recorded (end-anchored)
@@ -2069,10 +2069,10 @@ fn parser_version(client: ClientId) -> u32 {
         // Rebuild once using the DB+WAL fingerprint and full-snapshot parser.
         // v6->v7 also treats malformed assistant JSON as an incomplete read;
         // v6 could cache a valid prefix while silently skipping corrupt rows.
-        ClientId::DevinCli => 7,
+        ClientId::DevinCli => 8,
         // Desktop v1 parsed a non-ACP shape and did not track its CLI title
         // lookup; its timestamp handling is unaffected by the #890 follow-up.
-        ClientId::DevinDesktop => 2,
+        ClientId::DevinDesktop => 3,
         // WARNING — bumping this discards data that is not recoverable by
         // re-parsing. Claude Code rewrites a transcript in place on
         // resume/compact, and since #994 a Claude entry deliberately carries
@@ -2097,7 +2097,7 @@ fn parser_version(client: ClientId) -> u32 {
         // `is_turn_start` is now assigned to the earliest-STARTED request
         // per turn instead of the first one seen in completed_at order.
         // Second-round follow-up to #890.
-        ClientId::Zcode => 3,
+        ClientId::Zcode => 4,
         // opencodereview's llm_response timestamp is now back-calculated to
         // the call start (timestamp - duration_ms) instead of the recorded
         // (end-anchored) timestamp. Follow-up to #890. v2->v3: records without
@@ -2111,11 +2111,11 @@ fn parser_version(client: ClientId) -> u32 {
         // first version to describe real cache entries — it is not carrying
         // an invalidation debt forward, and a further bump would have had
         // nothing to invalidate.
-        ClientId::OpenCodeReview => 3,
+        ClientId::OpenCodeReview => 4,
         // v3 assigns CLI metering credits per turn instead of putting the
         // conversation sum on the first message. Reparse unchanged sources
         // so cached Unknown costs cannot be token-priced a second time.
-        ClientId::Kiro => 3,
+        ClientId::Kiro => 4,
         // Kimi v2 checks token buckets without an overflowing sum. v2->v3:
         // symbolic usage-record models now resolve from the latest llm.request.
         // v3->v4: non-positive wire timestamps (kimi-cli `timestamp`,
@@ -2312,7 +2312,7 @@ fn parser_version(client: ClientId) -> u32 {
         // v2->v3: an explicit `totalTokenCount: 0` (OpenAI-compatible
         // provider without `total_tokens`) keeps the reasoning inside the
         // candidates instead of counting it twice.
-        ClientId::Qwen => 3,
+        ClientId::Qwen => 4,
         ClientId::Mux => 1,
         ClientId::Crush => 1,
         // v1->v2: date recorded calls by the usage ledger.
@@ -2323,26 +2323,26 @@ fn parser_version(client: ClientId) -> u32 {
         ClientId::Zed => 2,
         ClientId::Trae => 1,
         ClientId::Warp => 1,
-        ClientId::Gjc => 1,
+        ClientId::Gjc => 2,
         ClientId::CommandCode => 2,
         // v1->v2: reads the 1-hour cache-write bucket into `cache_write_1h`.
         // v2->v3: distinguish completion times from the file mtime.
         ClientId::Augment => 3,
         // v1->v2: reads the 1-hour cache-write bucket into `cache_write_1h`.
-        ClientId::CherryStudio => 2,
-        ClientId::Mcode => 1,
-        ClientId::LmStudio => 1,
+        ClientId::CherryStudio => 3,
+        ClientId::Mcode => 2,
+        ClientId::LmStudio => 2,
         // v1->v2: split cache-inclusive Hindsight input before pricing. Unchanged
         // monthly ledgers must not replay the old double-counted buckets.
         ClientId::Hindsight => 2,
         // v2 preserves actual provider identity; v3 clears stale provider
         // metadata when a persisted reset/sentinel snapshot removes it.
-        ClientId::Muse => 3,
-        ClientId::Vibe => 2,
+        ClientId::Muse => 4,
+        ClientId::Vibe => 3,
         // v1->v2: cumulative total differencing and fork deduplication.
         // v2->v3: dedup keys name the provider session and turn, so a row
         // mirrored from a Claude transcript or Codex rollout can yield to it.
-        ClientId::Bb => 3,
+        ClientId::Bb => 4,
         // v1->v2: extract workspace key from project ancestors avoiding
         // subagents and canonicalize BYOK/managed provider metadata.
         ClientId::Qoder => 1001 + crate::sessions::qoder::QODER_PARSER_BASE_VERSION,
@@ -6787,8 +6787,8 @@ mod tests {
 
     #[test]
     fn test_devin_parser_versions_invalidate_v5_row_stats_entries() {
-        assert_eq!(parser_version(ClientId::DevinCli), 7);
-        assert_eq!(parser_version(ClientId::DevinDesktop), 2);
+        assert_eq!(parser_version(ClientId::DevinCli), 8);
+        assert_eq!(parser_version(ClientId::DevinDesktop), 3);
     }
 
     #[test]
@@ -7075,7 +7075,7 @@ mod tests {
 
     #[test]
     fn test_copilot_context_parser_version_invalidates_pre_v12_entries() {
-        assert_eq!(parser_version(ClientId::Copilot), 13);
+        assert_eq!(parser_version(ClientId::Copilot), 14);
     }
 
     #[test]
@@ -7094,10 +7094,10 @@ mod tests {
         // cache entries are also invalidated.
         assert_eq!(parser_version(ClientId::Junie), 3);
         assert_eq!(parser_version(ClientId::Jcode), 9);
-        assert_eq!(parser_version(ClientId::DevinCli), 7);
-        assert_eq!(parser_version(ClientId::Zcode), 3);
-        assert_eq!(parser_version(ClientId::OpenCodeReview), 3);
-        assert_eq!(parser_version(ClientId::Kiro), 3);
+        assert_eq!(parser_version(ClientId::DevinCli), 8);
+        assert_eq!(parser_version(ClientId::Zcode), 4);
+        assert_eq!(parser_version(ClientId::OpenCodeReview), 4);
+        assert_eq!(parser_version(ClientId::Kiro), 4);
     }
 
     #[test]
@@ -7107,7 +7107,7 @@ mod tests {
 
     #[test]
     fn test_qwen_parser_version_invalidates_v2_entries() {
-        assert_eq!(parser_version(ClientId::Qwen), 3);
+        assert_eq!(parser_version(ClientId::Qwen), 4);
     }
 
     #[test]
@@ -8572,8 +8572,8 @@ mod tests {
             let source = home.path().join(format!("{}.db", client.as_str()));
             fs::write(&source, b"unchanged source bytes").unwrap();
             let identity = CacheIdentity::for_client(client);
-            assert_eq!(identity.parser_version, 4);
-            for parser_version in [2, 3] {
+            assert_eq!(identity.parser_version, 5);
+            for parser_version in [2, 3, 4] {
                 let old_identity = CacheIdentity {
                     parser_version,
                     ..identity
@@ -9673,22 +9673,22 @@ mod tests {
 
     #[test]
     fn test_muse_parser_version_invalidates_stale_provider_metadata_after_reset() {
-        assert_eq!(parser_version(ClientId::Muse), 3);
+        assert_eq!(parser_version(ClientId::Muse), 4);
     }
 
     #[test]
     fn test_vibe_parser_version() {
-        assert_eq!(parser_version(ClientId::Vibe), 2);
+        assert_eq!(parser_version(ClientId::Vibe), 3);
     }
 
     #[test]
     fn test_bb_parser_version() {
-        assert_eq!(parser_version(ClientId::Bb), 3);
+        assert_eq!(parser_version(ClientId::Bb), 4);
     }
 
     #[test]
     fn test_qoder_parser_version() {
-        assert_eq!(parser_version(ClientId::Qoder), 1007);
+        assert_eq!(parser_version(ClientId::Qoder), 1008);
     }
 
     #[test]
@@ -9717,7 +9717,7 @@ mod tests {
         .unwrap();
 
         let current_identity = CacheIdentity::for_client(ClientId::Qoder);
-        assert_eq!(current_identity.parser_version, 1007);
+        assert_eq!(current_identity.parser_version, 1008);
         let stale_identity = CacheIdentity {
             namespace: current_identity.namespace,
             parser_version: 1006,
@@ -9779,7 +9779,7 @@ mod tests {
         let rebuilt = cache
             .get(current_identity, &source)
             .expect("the v1007 parse must replace the stale v1006 row");
-        assert_eq!(rebuilt.parser_version, 1007);
+        assert_eq!(rebuilt.parser_version, 1008);
         assert_eq!(rebuilt.messages.len(), 1);
         assert_eq!(rebuilt.messages[0].model_id, "gpt-5");
     }
@@ -9933,7 +9933,7 @@ mod tests {
             let rebuilt = cache
                 .get(current_identity, &source)
                 .expect("the current parse must replace the stale row");
-            assert_eq!(rebuilt.parser_version, 3);
+            assert_eq!(rebuilt.parser_version, current_identity.parser_version);
         }
     }
 
@@ -11350,8 +11350,8 @@ mod tests {
     fn test_codebuff_chat_family_bump_moves_the_parser_generation() {
         const PRE_BUMP_GENERATION: u64 = 13_555_121_629_452_759_766;
 
-        assert_eq!(parser_version(ClientId::Codebuff), 2);
-        assert_eq!(parser_version(ClientId::Freebuff), 2);
+        assert_eq!(parser_version(ClientId::Codebuff), 3);
+        assert_eq!(parser_version(ClientId::Freebuff), 3);
         assert_ne!(
             parser_generation(),
             PRE_BUMP_GENERATION,
@@ -11363,8 +11363,8 @@ mod tests {
     #[test]
     fn test_antigravity_family_bump_moves_the_parser_generation() {
         assert_eq!(parser_version(ClientId::Antigravity), 2);
-        assert_eq!(parser_version(ClientId::AntigravityCli), 4);
-        assert_eq!(parser_version(ClientId::AntigravityExtension), 4);
+        assert_eq!(parser_version(ClientId::AntigravityCli), 5);
+        assert_eq!(parser_version(ClientId::AntigravityExtension), 5);
 
         let pre_bump_generation = parser_generation_for_versions(
             ClientId::ALL.iter().copied().map(|c| {

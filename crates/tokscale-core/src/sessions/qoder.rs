@@ -45,7 +45,7 @@ use std::path::Path;
 /// - Version 4: Treats `qoder/` and `qoder-cn/` model prefixes as client
 ///   namespaces so BYOK rows retain their vendor attribution, and stops
 ///   attributing orphan transcripts to the `projects` layout directory.
-pub const QODER_PARSER_BASE_VERSION: u32 = 6;
+pub const QODER_PARSER_BASE_VERSION: u32 = 7;
 
 const CLIENT_ID: &str = "qoder";
 const DEFAULT_PROVIDER: &str = "qoder";
@@ -379,6 +379,7 @@ struct AssembledAssistantTurn {
     session_id: String,
     parent_session_id: Option<String>,
     timestamp: i64,
+    timestamp_is_fallback: bool,
     duration_ms: Option<i64>,
     is_turn_start: bool,
     dedup_key: String,
@@ -396,6 +397,15 @@ struct AssembledAssistantTurn {
 }
 
 impl AssembledAssistantTurn {
+    fn adopt_event_time(&mut self, time: Option<i64>) {
+        if self.timestamp_is_fallback {
+            if let Some(time) = time {
+                self.timestamp = time;
+                self.timestamp_is_fallback = false;
+            }
+        }
+    }
+
     fn upgrade_auto_model(&mut self, raw: &str, canonical: String, provider: String) {
         if self.canonical_model.eq_ignore_ascii_case("auto")
             && !canonical.eq_ignore_ascii_case("auto")
@@ -490,6 +500,7 @@ impl AssembledAssistantTurn {
             0.0,
             Some(self.dedup_key),
         );
+        msg.timestamp_is_fallback = self.timestamp_is_fallback;
         msg.qoder_prompt_tokens = self.inclusive_prompt_tokens;
         msg.qoder_inclusive_output_tokens = self.inclusive_output_tokens;
         msg.preserve_pricing_model(&self.raw_model);
@@ -869,10 +880,10 @@ fn parse_qoder_source(
                 let parsed_ts = value
                     .get("ts")
                     .or_else(|| value.get("timestamp"))
-                    .and_then(parse_timestamp_value)
-                    .unwrap_or(fallback_timestamp);
+                    .and_then(parse_timestamp_value);
 
                 if let Some(&existing_idx) = turn_index_by_key.get(&turn_key) {
+                    turns[existing_idx].adopt_event_time(parsed_ts);
                     turns[existing_idx].upgrade_auto_model(raw_model, canonical_model, provider_id);
                     turns[existing_idx].merge_authoritative(
                         breakdown,
@@ -889,7 +900,8 @@ fn parse_qoder_source(
                         provider_id,
                         session_id: resolved_session,
                         parent_session_id: None,
-                        timestamp: parsed_ts,
+                        timestamp: parsed_ts.unwrap_or(fallback_timestamp),
+                        timestamp_is_fallback: parsed_ts.is_none(),
                         duration_ms: None,
                         is_turn_start: pending_turn_start,
                         dedup_key: format!("qoder:{turn_key}"),
@@ -1034,6 +1046,7 @@ fn parse_qoder_source(
 
                 if let Some(&existing_idx) = turn_index_by_key.get(&turn_key) {
                     let turn = &mut turns[existing_idx];
+                    turn.adopt_event_time(parsed_ts);
                     turn.upgrade_auto_model(&raw_model, canonical_model, provider_id);
                     if let Some((breakdown, reports_split, prompt, output)) = usage_breakdown {
                         turn.merge_authoritative(breakdown, reports_split, prompt, output);
@@ -1106,6 +1119,7 @@ fn parse_qoder_source(
                     session_id: effective_session_id,
                     parent_session_id,
                     timestamp,
+                    timestamp_is_fallback: pending_request_start_ms.or(parsed_ts).is_none(),
                     duration_ms,
                     is_turn_start: pending_turn_start,
                     dedup_key: format!("qoder:{turn_key}"),

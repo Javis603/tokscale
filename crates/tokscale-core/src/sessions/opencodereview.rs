@@ -127,6 +127,7 @@ pub fn parse_opencodereview_file(path: &Path) -> Vec<UnifiedMessage> {
             0.0,
         );
         msg.dedup_key = Some(dedup_key);
+        msg.timestamp_is_fallback = explicit_timestamp.is_none();
         msg.duration_ms = duration_ms;
 
         if let Some(ws) = &workspace {

@@ -71,7 +71,7 @@ use std::time::Duration;
 /// Bump when parsing behavior for Antigravity generation databases changes.
 /// The CLI and IDE extension clients share this parser and cache generation.
 // v4 retires snapshots with potentially stale inferred timestamps.
-pub const ANTIGRAVITY_DB_PARSER_BASE_VERSION: u32 = 4;
+pub const ANTIGRAVITY_DB_PARSER_BASE_VERSION: u32 = 5;
 
 /// Parse an Antigravity CLI conversation database.
 pub fn parse_antigravity_cli_file(path: &Path) -> Vec<UnifiedMessage> {
@@ -511,9 +511,9 @@ fn parse_gen_metadata_with_mode(
                 .and_then(|id| ctx.step_timestamps.by_response_id.get(id).copied())
         })
         .or_else(|| gen_idx.and_then(|idx| ctx.step_timestamps.by_gen_idx.get(&idx).copied()));
-    let timestamp = generation_started_at
-        .or_else(|| message_field(chat_model, 9).and_then(|gen| generation_timestamp_ms(gen, ctx)))
-        .unwrap_or(ctx.session_timestamp);
+    let event_time = generation_started_at
+        .or_else(|| message_field(chat_model, 9).and_then(|gen| generation_timestamp_ms(gen, ctx)));
+    let timestamp = event_time.unwrap_or(ctx.session_timestamp);
 
     let response_model = non_empty_string_field(chat_model, 19);
     let model_raw = response_model
@@ -552,6 +552,7 @@ fn parse_gen_metadata_with_mode(
         0.0,
         dedup_key,
     );
+    message.timestamp_is_fallback = event_time.is_none();
     message.duration_ms = generation_started_at.and_then(|_| generation_duration_ms(chat_model));
     Some(message)
 }

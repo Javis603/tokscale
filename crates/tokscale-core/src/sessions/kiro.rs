@@ -440,6 +440,7 @@ pub fn parse_kiro_file(path: &Path) -> Vec<UnifiedMessage> {
                 0.0,
                 Some(format!("{}:{}", session_id, index)),
             );
+            message.timestamp_is_fallback = prompt_timestamp_ms.or(end_timestamp_ms).is_none();
             message.message_count = turn.total_request_count.unwrap_or(1).max(1);
             message.duration_ms = duration_ms;
             message.is_turn_start = true;
@@ -886,6 +887,8 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
                     0.0,
                     Some(format!("{}:ide:{}", session_id, index)),
                 );
+                message.timestamp_is_fallback =
+                    turn.prompt_timestamp_ms.or(turn.end_timestamp_ms).is_none();
                 message.message_count = turn.request_count.max(1);
                 message.is_turn_start = true;
                 message.duration_ms = duration_ms;
@@ -937,6 +940,7 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
         0.0,
         Some(format!("{}:ide-session", session_id)),
     );
+    message.timestamp_is_fallback = true;
     message.message_count = flat_assistant_turns.max(1);
     message.duration_ms = duration_ms;
     message.is_turn_start = true;
@@ -1184,6 +1188,7 @@ fn parse_kiro_global_storage_file(path: &Path) -> Vec<UnifiedMessage> {
         0.0,
         Some(dedup_key),
     );
+    message.timestamp_is_fallback = true;
     message.message_count = 1;
     message.is_turn_start = true;
     message.set_workspace(workspace_key, workspace_label);
@@ -1330,6 +1335,7 @@ fn try_parse_kiro_execution_file(value: &Value, path: &Path) -> Option<Vec<Unifi
         0.0,
         Some(format!("execution:{}", execution_id)),
     );
+    message.timestamp_is_fallback = start_time.is_none();
     message.message_count = 1;
     message.is_turn_start = true;
     message.duration_ms = duration_ms;
@@ -1420,6 +1426,7 @@ fn try_parse_kiro_workspace_session(
         0.0,
         Some(format!("{}:workspace-session", session_id)),
     );
+    message.timestamp_is_fallback = true;
     message.message_count = prompt_log_count.max(1);
     message.is_turn_start = true;
     message.set_workspace(workspace_key, workspace_label);

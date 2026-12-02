@@ -1312,7 +1312,46 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
     let commandcode = home.path().join(".commandcode/projects/test/test.jsonl");
     let jcode = home.path().join(".jcode/sessions/session_test.json");
     let journal = jcode.with_extension("journal.jsonl");
+    let qwen = home.path().join(".qwen/projects/project/chats/test.jsonl");
+    let cherry = cherrystudio_projects_root(home.path()).join("project/test.jsonl");
+    let lmstudio_home = home.path().join(".lmstudio");
+    let lmstudio = lmstudio_home.join("server-logs/2026-01/2026-01-01.log");
+    let local_time = chrono::DateTime::from_timestamp_millis(timestamp as i64 + 3000)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M:%S");
+    let lmstudio_log = format!(
+        r#"Final response: {{"id":"chatcmpl-a","model":"lm","usage":{{"prompt_tokens":120,"completion_tokens":0,"total_tokens":120}}}}
+[{local_time}][INFO][lm]
+Final response: {{"id":"chatcmpl-b","model":"lm","usage":{{"prompt_tokens":30,"completion_tokens":0,"total_tokens":30}}}}"#
+    );
+    let devin = home.path().join(".local/share/devin/cli/sessions.db");
+    fs::create_dir_all(devin.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&devin).unwrap();
+    db.execute_batch(r#"CREATE TABLE sessions(id TEXT, model TEXT, working_directory TEXT);
+        CREATE TABLE message_nodes(row_id INTEGER PRIMARY KEY, session_id TEXT, chat_message TEXT, created_at INTEGER);
+        INSERT INTO sessions VALUES ('s','gpt-5','/tmp');
+        INSERT INTO message_nodes VALUES (1,'s','{"role":"assistant","metadata":{"generation_model":"gpt-5","metrics":{"input_tokens":120}}}',NULL),
+                                         (2,'s','{"role":"assistant","metadata":{"generation_model":"gpt-5","metrics":{"input_tokens":30}}}',1767225603);"#).unwrap();
+    drop(db);
+    fs::File::options()
+        .write(true)
+        .open(devin)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(timestamp))
+        .unwrap();
     for (path, content) in [
+        (
+            &qwen,
+            r#"{"type":"assistant","model":"qwen","usageMetadata":{"promptTokenCount":120}}
+{"type":"assistant","model":"qwen","timestamp":"2026-01-01T00:00:03Z","usageMetadata":{"promptTokenCount":30}}"#,
+        ),
+        (
+            &cherry,
+            r#"{"type":"assistant","uuid":"a","message":{"model":"gpt-5","usage":{"input_tokens":120}}}
+{"type":"assistant","uuid":"b","timestamp":"2026-01-01T00:00:03Z","message":{"model":"gpt-5","usage":{"input_tokens":30}}}"#,
+        ),
+        (&lmstudio, lmstudio_log.as_str()),
         (
             &commandcode,
             r#"{"type":"message","id":"a","message":{"role":"assistant"},"model":"gpt-5","usage":{"inputTokens":120}}
@@ -1445,23 +1484,28 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
     let clients = [
         "amp",
         "augment",
+        "cherrystudio",
         "claude",
         "cline",
         "codebuddy",
         "commandcode",
         "copilot",
+        "devin-cli",
         "gemini",
         "grok",
         "jcode",
         "junie",
         "kilo",
         "kimi",
+        "lmstudio",
         "openclaw",
         "pi",
+        "qwen",
         "workbuddy",
     ];
     for pass in ["cold", "warm"] {
         let output = offline_cmd_with_home(home.path())
+            .env("LM_STUDIO_HOME", &lmstudio_home)
             .env("JCODE_HOME", home.path().join(".jcode"))
             .env("TOKSCALE_REPORT_RECENT_AT_MS", capture.to_string())
             .args([
@@ -1478,7 +1522,7 @@ fn recent_usage_only_buckets_timestamped_events_on_cold_and_warm_scans() {
             .success();
         let report: serde_json::Value =
             serde_json::from_slice(&output.get_output().stdout).unwrap();
-        assert_eq!(report["totalInput"], 2458);
+        assert_eq!(report["totalInput"], 3058);
         let usage = &report["recentUsage"];
         assert_eq!(usage["unallocatedClients"], serde_json::json!(clients));
         for client in clients {

@@ -207,9 +207,8 @@ pub fn parse_freebuff_file(path: &Path) -> Vec<UnifiedMessage> {
         } else {
             None
         };
-        let ts = message_timestamp(msg)
-            .or(chat_id_fallback)
-            .unwrap_or(file_mtime_ms);
+        let event_time = message_timestamp(msg);
+        let ts = event_time.or(chat_id_fallback).unwrap_or(file_mtime_ms);
 
         let mut message = UnifiedMessage::new_with_dedup(
             CLIENT_ID,
@@ -228,6 +227,7 @@ pub fn parse_freebuff_file(path: &Path) -> Vec<UnifiedMessage> {
             0.0,
             Some(format!("{}:{}", session_id, assistant_index)),
         );
+        message.timestamp_is_fallback = event_time.is_none();
         message.message_count = 1;
         message.is_turn_start = pending_turn_start;
         results.push(message);

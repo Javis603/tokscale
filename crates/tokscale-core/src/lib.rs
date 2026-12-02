@@ -10801,13 +10801,11 @@ fn load_or_parse_antigravity_db_source(
         return (scan.messages, None);
     }
     if scan.complete && stable {
-        let entry = CachedSourceEntry::new(
+        let entry = CachedSourceEntry::from_live_messages(
             identity,
             path,
             fingerprint.unwrap(),
-            scan.messages.clone(),
-            Vec::new(),
-            None,
+            &scan.messages,
         );
         return (scan.messages, Some(entry));
     }

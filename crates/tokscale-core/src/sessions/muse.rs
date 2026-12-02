@@ -159,6 +159,7 @@ pub fn parse_muse_file(path: &Path) -> Vec<UnifiedMessage> {
             0.0,
             Some(dedup_key),
         );
+        message.timestamp_is_fallback = explicit_timestamp.is_none();
         message.preserve_pricing_model(model_raw);
         message.duration_ms = duration_ms;
         messages.push((index, message));

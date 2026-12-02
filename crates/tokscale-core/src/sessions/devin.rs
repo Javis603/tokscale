@@ -423,6 +423,7 @@ fn parse_devin_cli_row(
         Some(dedup_key),
     );
 
+    unified.timestamp_is_fallback = created_at_ms.is_none();
     unified.duration_ms = duration_ms;
 
     if let Some(ws) = workspace {
@@ -571,6 +572,7 @@ fn notification_model(notification: &serde_json::Value) -> Option<String> {
 }
 
 struct DevinDesktopMessage<'a> {
+    timestamp_is_fallback: bool,
     file_session_id: &'a str,
     title: Option<&'a str>,
     model_hint: Option<&'a str>,
@@ -599,6 +601,7 @@ fn desktop_message(
         .map(str::to_string)
         .unwrap_or_else(|| "devin".to_string());
     let source_key = path.to_string_lossy();
+    let timestamp_is_fallback = message.timestamp_is_fallback;
     let mut message = UnifiedMessage::new_with_dedup(
         "devin-desktop",
         model_id,
@@ -610,6 +613,7 @@ fn desktop_message(
         Some(format!("devin-desktop:{source_key}:{dedup_suffix}")),
     );
 
+    message.timestamp_is_fallback = timestamp_is_fallback;
     if let Some(workspace) = resolved.and_then(|session| session.workspace.as_deref()) {
         let workspace_key = normalize_workspace_key(workspace);
         let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
@@ -755,6 +759,7 @@ pub fn parse_devin_desktop_ndjson_with_lookup(
         }
 
         let model_hint = notification_model(&notification);
+        let event_time = notification_timestamp(&notification);
         legacy_messages.push(desktop_message(
             path,
             lookup,
@@ -762,7 +767,8 @@ pub fn parse_devin_desktop_ndjson_with_lookup(
                 file_session_id: &file_session_id,
                 title: title.as_deref(),
                 model_hint: model_hint.as_deref(),
-                timestamp: notification_timestamp(&notification).unwrap_or(fallback_timestamp),
+                timestamp: event_time.unwrap_or(fallback_timestamp),
+                timestamp_is_fallback: event_time.is_none(),
                 tokens: TokenBreakdown {
                     input,
                     output,
@@ -800,6 +806,7 @@ pub fn parse_devin_desktop_ndjson_with_lookup(
                 title: title.as_deref(),
                 model_hint: usage.model_id.as_deref(),
                 timestamp: usage.timestamp.unwrap_or(fallback_timestamp),
+                timestamp_is_fallback: true, // Cumulative usage across the ACP file.
                 tokens,
             },
             "usage",
