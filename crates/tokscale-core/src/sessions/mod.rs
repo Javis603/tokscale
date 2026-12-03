@@ -653,6 +653,9 @@ impl UnifiedMessage {
     }
 
     pub(crate) fn refresh_derived_fields(&mut self) {
+        if crate::claude_desktop::is_undated_balance(self) {
+            return;
+        }
         self.date = SharedStr::from(timestamp_to_date(self.timestamp));
     }
 

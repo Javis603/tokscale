@@ -736,12 +736,17 @@ fn read_unified_session(session: &Path, id: &str) -> Option<(Vec<UnifiedMessage>
             meta.entry("title").or_insert_with(|| title.clone());
         }
     }
-    let started = public
-        .and_then(|p| p.get("createdAt"))
-        .and_then(parse_timestamp_value)
-        .or_else(|| meta.get("start_time").and_then(parse_timestamp_value))
-        .filter(|&time| time > 0);
-    let fallback = || started.unwrap_or_else(|| file_modified_timestamp_ms(session));
+    // The recovery store timestamps projections, not native completion records.
+    // An undated balance remains available to unrestricted reports until the
+    // projection supplies a day. A mutable session or file time would move
+    // previously archived tokens each time the journal grows.
+    let journal_message = |time: Option<i64>, tokens| {
+        let mut row = vibe_message(&meta, id, time.unwrap_or(0), tokens);
+        if time.is_none() {
+            row.date = crate::claude_desktop::UNKNOWN_DATE.into();
+        }
+        row
+    };
     let snapshot_usage = public.and_then(projected_usage).unwrap_or_default();
     let mut segments: Vec<_> = fs::read_dir(session.join("journal"))
         .into_iter()
@@ -762,7 +767,6 @@ fn read_unified_session(session: &Path, id: &str) -> Option<(Vec<UnifiedMessage>
     let mut last_sequence = 0;
     let mut calls = TokenBreakdown::default();
     let mut projected_after_snapshot = TokenBreakdown::default();
-    let mut last_tail_segment = None;
     let mut pending_calls = TokenBreakdown::default();
     let mut call_count = 0_i32;
     let mut prior = segments.first().and_then(|(start, _)| {
@@ -793,7 +797,6 @@ fn read_unified_session(session: &Path, id: &str) -> Option<(Vec<UnifiedMessage>
             prior = Some(snapshot_usage.clone());
             pending_calls = TokenBreakdown::default();
         }
-        let mut has_tail_call = false;
         for (sequence, usage) in journal_usage(&path) {
             if sequence < start
                 || sequence <= last_sequence
@@ -806,7 +809,6 @@ fn read_unified_session(session: &Path, id: &str) -> Option<(Vec<UnifiedMessage>
                 JournalUsage::Completion(call) => {
                     if sequence > published {
                         calls += &call;
-                        has_tail_call = true;
                     }
                     pending_calls += &call;
                     call_count = call_count.saturating_add(1);
@@ -843,23 +845,24 @@ fn read_unified_session(session: &Path, id: &str) -> Option<(Vec<UnifiedMessage>
             if time.is_some() {
                 dated_tokens = dated_tokens.saturating_add(delta.total());
             }
-            let mut message = vibe_message(&meta, id, time.unwrap_or_else(fallback), delta);
+            let mut message = journal_message(time, delta);
             message.dedup_key = Some(format!("vibe:{id}:projection:{sequence}"));
             messages.push(message);
-        }
-        if has_tail_call {
-            last_tail_segment = Some(path);
         }
     }
     if let Some(residual) =
         usage_delta(&snapshot_usage, &dated_covered).filter(|tokens| tokens.total() > 0)
     {
-        messages.push(vibe_message(&meta, id, fallback(), residual));
+        messages.push(journal_message(None, residual));
     }
 
     // Retained completions can outgrow the last projection. Only add the
     // uncovered buckets so replaying the same usage after an envelope is safe.
-    if call_count > 0 && !messages.is_empty() {
+    let legacy_stats = meta
+        .pointer("/metadata/stats")
+        .or_else(|| meta.get("stats"))
+        .is_some_and(Value::is_object);
+    if call_count > 0 && (!messages.is_empty() || !legacy_stats) {
         // A published snapshot already covers earlier completions. Reconcile the
         // surviving tail only against projections on the same side of the boundary.
         let covered = projected_after_snapshot;
@@ -893,12 +896,7 @@ fn read_unified_session(session: &Path, id: &str) -> Option<(Vec<UnifiedMessage>
                 reasoning,
                 ..Default::default()
             };
-            let time = meta
-                .get("end_time")
-                .and_then(parse_timestamp_value)
-                .or_else(|| last_tail_segment.as_deref().map(file_modified_timestamp_ms))
-                .unwrap_or_else(fallback);
-            let mut row = vibe_message(&meta, id, time, tokens);
+            let mut row = journal_message(None, tokens);
             row.dedup_key = Some(format!("vibe:{id}:completions"));
             messages.push(row);
         }
@@ -911,7 +909,14 @@ fn read_unified_session(session: &Path, id: &str) -> Option<(Vec<UnifiedMessage>
     }
     if messages.is_empty() {
         // Keep accepting a legacy-style stats file in this location.
-        return Some((parse_vibe_file(&meta_path), 0));
+        let mut rows = parse_vibe_file(&meta_path);
+        if !legacy_stats {
+            for row in &mut rows {
+                row.timestamp = 0;
+                row.date = crate::claude_desktop::UNKNOWN_DATE.into();
+            }
+        }
+        return Some((rows, 0));
     }
     preserve_message_count(
         &mut messages,
@@ -1077,7 +1082,7 @@ mod tests {
         assert_eq!(rotated.len(), 2);
         assert_eq!(rotated[0].tokens.total(), 1400);
         assert_eq!(rotated[1].tokens.total(), 1400);
-        assert_eq!(rotated[1].timestamp, 1_796_040_000_000);
+        assert!(crate::claude_desktop::is_undated_balance(&rotated[1]));
         assert_eq!(rotated[1].tokens.reasoning, 50);
 
         let mut settled = projection;
