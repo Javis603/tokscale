@@ -303,7 +303,9 @@ tokscale monthly --json            # Monthly breakdown as JSON
 tokscale models --json > report.json   # Save to file
 ```
 
-With `--today` or repeatable `--window`, `--include-hourly` adds a top-level `hourly` object to the default JSON report in the same scan. It contains token counts keyed by local hour (`YYYY-MM-DD HH:00` in the report timezone), then by client. Only hours with usage in the selected dates appear, within the current hour and preceding 23 hours. Overlapping windows count each record once. Hour assignment follows `tokscale hourly`, including its treatment of missing timestamps and repeated local hours.
+Use `--window NAME:SINCE:UNTIL` once per named report. Both dates are inclusive and use `YYYY-MM-DD`. Leave either date empty for an open bound. For example, `--window allTime::` includes all dates and returns its report under `windows.allTime`.
+
+With `--today` or `--window`, `--include-hourly` adds a top-level `hourly` object to the default JSON report in the same scan. It contains token counts keyed by local hour (`YYYY-MM-DD HH:00` in the report timezone), then by client. Only hours with usage in the selected dates appear, within the current hour and preceding 23 hours. Overlapping windows count each record once. Hour assignment follows `tokscale hourly`, including its treatment of missing timestamps and repeated local hours.
 
 ### TUI Features
 
