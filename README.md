@@ -295,11 +295,15 @@ tokscale tui
 tokscale graph --output data.json
 
 # Output data as JSON (for scripting/automation)
+tokscale --json --today --include-hourly
+tokscale --json --window allTime:: --include-hourly
 tokscale --json                    # Default models view as JSON
 tokscale models --json             # Models breakdown as JSON
 tokscale monthly --json            # Monthly breakdown as JSON
 tokscale models --json > report.json   # Save to file
 ```
+
+With `--today` or repeatable `--window`, `--include-hourly` adds a top-level `hourly` object to the default JSON report in the same scan. It contains token counts keyed by local hour (`YYYY-MM-DD HH:00` in the report timezone), then by client. Only hours with usage in the selected dates appear, within the current hour and preceding 23 hours. Overlapping windows count each record once. Hour assignment follows `tokscale hourly`, including its treatment of missing timestamps and repeated local hours.
 
 ### TUI Features
 
