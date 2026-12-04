@@ -289,6 +289,7 @@ struct AntigravityStatus {
 #[derive(Debug, Clone)]
 struct SessionArtifact {
     contents: String,
+    uses_file_mtime: bool,
     last_modified_ms: Option<i64>,
     step_count: Option<i32>,
     artifact_hash: Option<String>,
@@ -456,7 +457,11 @@ fn sync_antigravity_cache_impl_with_deadline(
         if let Some(summary) = find_summary_for_candidate(&summaries, &candidate.session_id) {
             match fetch_session_artifact(summary, connections, &mut enrichment, &mut rpc) {
                 Ok(Some(artifact)) => {
-                    let path = write_session_artifact(&summary.session_id, &artifact.contents)?;
+                    let path = write_session_artifact(
+                        &summary.session_id,
+                        &artifact.contents,
+                        artifact.uses_file_mtime,
+                    )?;
                     let relative_path = to_relative_artifact_path(&path)?;
 
                     next_manifest.sessions.push(ManifestSessionEntry {
@@ -1033,11 +1038,50 @@ pub fn save_antigravity_manifest(manifest: &AntigravityManifest) -> Result<()> {
     atomic_write_file(&manifest_path, &json)
 }
 
-pub fn write_session_artifact(session_id: &str, contents: &str) -> Result<PathBuf> {
+fn write_session_artifact(
+    session_id: &str,
+    contents: &str,
+    uses_file_mtime: bool,
+) -> Result<PathBuf> {
     let file_name = session_artifact_file_stem(session_id);
     let path = get_antigravity_sessions_dir()?.join(format!("{}.jsonl", file_name));
+    // Verify the artifact itself so a missing or corrupted cache is repaired
+    // even when the manifest still describes the expected content.
+    // The reader dates usage with no timestamp from the file mtime. Preserve
+    // that fallback on a successful sync without rewriting the payload.
+    if cached_artifact_matches(&path, contents.as_bytes()).unwrap_or(false)
+        && (!uses_file_mtime
+            || fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(SystemTime::now()))
+                .is_ok())
+    {
+        return Ok(path);
+    }
     atomic_write_file(&path, contents)?;
     Ok(path)
+}
+
+fn cached_artifact_matches(path: &Path, mut contents: &[u8]) -> std::io::Result<bool> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.len() != contents.len() as u64 {
+        return Ok(false);
+    }
+
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(contents.is_empty());
+        }
+        let Some(remaining) = contents.strip_prefix(chunk) else {
+            return Ok(false);
+        };
+        contents = remaining;
+        let count = chunk.len();
+        reader.consume(count);
+    }
 }
 
 fn to_relative_artifact_path(path: &Path) -> Result<String> {
@@ -2432,7 +2476,8 @@ fn fetch_historical_session_artifact(
     };
 
     if let Some(artifact) = fetch_session_artifact(&fallback_summary, connections, budget, rpc)? {
-        let path = write_session_artifact(session_id, &artifact.contents)?;
+        let path =
+            write_session_artifact(session_id, &artifact.contents, artifact.uses_file_mtime)?;
         return Ok(Some(ManifestSessionEntry {
             session_id: session_id.to_string(),
             artifact_path: to_relative_artifact_path(&path)?,
@@ -3710,7 +3755,7 @@ fn try_fetch_session_artifact(
     } else {
         HashMap::new()
     };
-    let lines = normalize_session_metadata_with_timestamps(
+    let (lines, uses_file_mtime) = normalize_session_metadata_with_timestamps(
         &summary.session_id,
         &metadata,
         &usage_timestamps,
@@ -3729,6 +3774,7 @@ fn try_fetch_session_artifact(
 
     Ok(Some(SessionArtifact {
         contents,
+        uses_file_mtime,
         last_modified_ms: summary.last_modified_ms,
         step_count: summary.step_count,
         artifact_hash,
@@ -3834,14 +3880,16 @@ fn timestamp_for_usage(usage: &Value, timestamps: &HashMap<String, i64>) -> Opti
 #[cfg(test)]
 fn normalize_session_metadata(session_id: &str, metadata: &[Value]) -> Result<Vec<String>> {
     normalize_session_metadata_with_timestamps(session_id, metadata, &HashMap::new())
+        .map(|(lines, _)| lines)
 }
 
 fn normalize_session_metadata_with_timestamps(
     session_id: &str,
     metadata: &[Value],
     usage_timestamps: &HashMap<String, i64>,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, bool)> {
     let mut lines = Vec::new();
+    let mut uses_file_mtime = false;
 
     for meta in metadata {
         let chat_model = meta.get("chatModel").unwrap_or(meta);
@@ -3887,6 +3935,7 @@ fn normalize_session_metadata_with_timestamps(
                 {
                     continue;
                 }
+                uses_file_mtime |= timestamp.is_none();
 
                 // Both identities go into the artifact so that
                 // `cached_usage_timestamps` can key a recovered timestamp the
@@ -3912,7 +3961,7 @@ fn normalize_session_metadata_with_timestamps(
         }
     }
 
-    Ok(lines)
+    Ok((lines, uses_file_mtime))
 }
 
 fn resolve_model_id(chat_model: &Value) -> String {
@@ -4936,8 +4985,9 @@ mod tests {
         });
 
         let timestamps = usage_timestamps_from_trajectory(&trajectory);
-        let lines = normalize_session_metadata_with_timestamps("session-1", &metadata, &timestamps)
-            .unwrap();
+        let (lines, _) =
+            normalize_session_metadata_with_timestamps("session-1", &metadata, &timestamps)
+                .unwrap();
         let usages: Vec<Value> = lines
             .iter()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -4984,8 +5034,9 @@ mod tests {
         });
 
         let timestamps = usage_timestamps_from_trajectory(&trajectory);
-        let lines = normalize_session_metadata_with_timestamps("session-1", &metadata, &timestamps)
-            .unwrap();
+        let (lines, _) =
+            normalize_session_metadata_with_timestamps("session-1", &metadata, &timestamps)
+                .unwrap();
         let usage: Value = serde_json::from_str(&lines[1]).unwrap();
 
         assert_eq!(
@@ -5025,8 +5076,9 @@ mod tests {
         });
 
         let timestamps = usage_timestamps_from_trajectory(&trajectory);
-        let lines = normalize_session_metadata_with_timestamps("session-1", &metadata, &timestamps)
-            .unwrap();
+        let (lines, _) =
+            normalize_session_metadata_with_timestamps("session-1", &metadata, &timestamps)
+                .unwrap();
         let usage: Value = serde_json::from_str(&lines[1]).unwrap();
 
         assert_eq!(
@@ -5116,7 +5168,7 @@ mod tests {
         let legacy_path = get_antigravity_cache_dir().unwrap().join(&legacy_relative);
         std::fs::write(&legacy_path, "legacy\n").unwrap();
 
-        let new_path = write_session_artifact("session/one", "new\n").unwrap();
+        let new_path = write_session_artifact("session/one", "new\n", false).unwrap();
         let new_relative = to_relative_artifact_path(&new_path).unwrap();
 
         let previous = AntigravityManifest {
@@ -5340,7 +5392,7 @@ mod tests {
         assert_eq!(loaded.sessions.len(), 1);
         assert_eq!(loaded.connections.len(), 1);
 
-        let artifact_path = write_session_artifact("session/one", "{}\n").unwrap();
+        let artifact_path = write_session_artifact("session/one", "{}\n", false).unwrap();
         assert!(artifact_path.exists());
         assert!(artifact_path
             .file_name()
@@ -5700,6 +5752,102 @@ mod tests {
 
     #[test]
     #[serial]
+    fn repeated_sync_reuses_only_matching_session_artifacts() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _env = TestEnvGuard::redirect_to(temp_dir.path());
+        let active_input = Arc::new(AtomicU64::new(10));
+        let rpc_input = Arc::clone(&active_input);
+        let summaries: Vec<Value> = ["active", "idle", "undated"]
+            .iter()
+            .map(|id| serde_json::json!({"cascadeId": id, "lastModifiedTime": 1700000000000_i64}))
+            .collect();
+        let summaries = serde_json::json!({ "cascadeTrajectories": summaries }).to_string();
+        let (port, _) = serve_rpc_requests(move |method, request| match method {
+            "GetAllCascadeTrajectories" => Some((200, summaries.clone())),
+            "GetCascadeTrajectoryGeneratorMetadata" => {
+                let metadata = match request["cascadeId"].as_str()? {
+                    "active" => timestamped_test_metadata(rpc_input.load(Ordering::Relaxed), 5),
+                    "idle" => timestamped_test_metadata(20, 5),
+                    "undated" => metadata_needing_enrichment(),
+                    _ => return None,
+                };
+                Some((200, metadata))
+            }
+            "GetCascadeTrajectory" => Some((200, r#"{"trajectory":{"steps":[]}}"#.to_string())),
+            _ => None,
+        });
+        let connections = [enrichment_test_connection(port)];
+        let sync = || {
+            let result = sync_antigravity_cache_with_connections(&connections, true);
+            assert!(result.synced && !result.partial, "{result:?}");
+            assert_eq!(result.sessions, 3);
+        };
+        sync();
+
+        let cache_dir = get_antigravity_cache_dir().unwrap();
+        let manifest = load_antigravity_manifest().unwrap();
+        let artifact_path = |id| {
+            let entry = manifest
+                .sessions
+                .iter()
+                .find(|entry| entry.session_id == id)
+                .unwrap();
+            cache_dir.join(&entry.artifact_path)
+        };
+        let active = artifact_path("active");
+        let idle = artifact_path("idle");
+        let undated = artifact_path("undated");
+        let idle_usage = fs::read(&idle).unwrap();
+        let initial_usage = fs::read_to_string(&active).unwrap();
+        let marker = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let stamp = |path: &Path| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(marker)
+                .unwrap();
+        };
+        let reused = |path: &Path| fs::metadata(path).unwrap().modified().unwrap() == marker;
+
+        stamp(&active);
+        stamp(&idle);
+        stamp(&undated);
+        // The linked file can observe an mtime change, but not an atomic replacement.
+        let undated_link = temp_dir.path().join("undated-link");
+        fs::hard_link(&undated, &undated_link).unwrap();
+        sync();
+        assert!(
+            reused(&active) && reused(&idle),
+            "unchanged sync rewrote a session artifact"
+        );
+        assert_eq!(fs::read_to_string(&active).unwrap(), initial_usage);
+        assert!(!reused(&undated) && !reused(&undated_link));
+
+        // Token changes still replace the artifact even when the RPC summary
+        // and the serialized length remain unchanged.
+        active_input.store(11, Ordering::Relaxed);
+        sync();
+        assert!(!reused(&active) && reused(&idle));
+        let updated_usage = fs::read_to_string(&active).unwrap();
+        assert_eq!(
+            updated_usage,
+            initial_usage.replace("\"input\":10", "\"input\":11")
+        );
+        assert_ne!(updated_usage, initial_usage);
+
+        fs::remove_file(&active).unwrap();
+        fs::write(&idle, vec![b'x'; idle_usage.len()]).unwrap();
+        sync();
+        assert_eq!(fs::read_to_string(&active).unwrap(), updated_usage);
+        assert_eq!(fs::read(&idle).unwrap(), idle_usage);
+    }
+
+    #[test]
+    #[serial]
     fn deleted_sessions_keep_cached_usage_without_failing_sync_or_blocking_live_sessions() {
         for (deleted_still_listed, missing_message) in [
             (false, "not_found: trajectory not found"),
@@ -5727,7 +5875,7 @@ mod tests {
                 )
                 .unwrap();
                 let contents = format!("{}\n", lines.join("\n"));
-                let path = write_session_artifact(session_id, &contents).unwrap();
+                let path = write_session_artifact(session_id, &contents, false).unwrap();
                 if session_id.starts_with("deleted-") {
                     cached.push((path.clone(), contents));
                 }
@@ -6376,7 +6524,7 @@ mod tests {
         })
         .to_string()
             + "\n";
-        write_session_artifact("null-session", &session_with_null).unwrap();
+        write_session_artifact("null-session", &session_with_null, false).unwrap();
         assert!(!cached_artifact_has_timestamps("null-session"));
 
         let session_with_ts = serde_json::json!({
@@ -6386,7 +6534,7 @@ mod tests {
         })
         .to_string()
             + "\n";
-        write_session_artifact("ts-session", &session_with_ts).unwrap();
+        write_session_artifact("ts-session", &session_with_ts, false).unwrap();
         assert!(cached_artifact_has_timestamps("ts-session"));
     }
 
@@ -6494,7 +6642,7 @@ mod tests {
         })
         .to_string()
             + "\n";
-        let session_file = write_session_artifact(session_id, &existing_content).unwrap();
+        let session_file = write_session_artifact(session_id, &existing_content, false).unwrap();
         assert!(session_file.exists());
         assert!(cached_artifact_has_timestamps(session_id));
 
@@ -6563,7 +6711,7 @@ mod tests {
         })
         .to_string()
             + "\n";
-        write_session_artifact(session_id, &cached_content).unwrap();
+        write_session_artifact(session_id, &cached_content, false).unwrap();
 
         let metadata = serde_json::json!({
             "generatorMetadata": [{
@@ -6649,7 +6797,8 @@ mod tests {
                 "round {round}: r1 keeps its cached timestamp, r2 keeps its own, no duplicates"
             );
             // `sync` writes the artifact back, so the next round reads this one.
-            write_session_artifact(session_id, &artifact.contents).unwrap();
+            write_session_artifact(session_id, &artifact.contents, artifact.uses_file_mtime)
+                .unwrap();
         }
 
         let seen = seen.lock().unwrap();
@@ -6748,7 +6897,7 @@ mod tests {
         let usage = usage_rows(&artifact);
         assert_eq!(usage.len(), 1, "round 1: {}", artifact.contents);
         assert_eq!(usage[0]["timestamp"], 1700000000000_i64, "round 1");
-        write_session_artifact(session_id, &artifact.contents).unwrap();
+        write_session_artifact(session_id, &artifact.contents, artifact.uses_file_mtime).unwrap();
         assert!(cached_artifact_has_timestamps(session_id));
 
         // Round 2: the trajectory has grown past the cap, so enrichment
