@@ -163,6 +163,14 @@ pub enum TimestampEvidence {
     /// Possible activity after the inferred anchor, ending at this bound.
     /// `i64::MAX` represents an unknown end.
     PossibleUntil(i64),
+    /// Observed bounds of a counter delta with no per-request timestamp.
+    /// Zero denotes an unknown start or end.
+    UnattributedBetween { start: i64, end: i64 },
+    /// Reply group ending at the calendar timestamp. Only attributable when
+    /// the entire group falls in one report bucket.
+    BucketedSince(i64),
+    /// A dated usage row carries the session's undated message count.
+    SessionCountSince(i64),
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

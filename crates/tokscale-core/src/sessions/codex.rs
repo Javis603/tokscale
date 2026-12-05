@@ -345,6 +345,9 @@ pub(crate) struct CodexParseState {
     #[serde(default)]
     pub request_timing: super::codex_timing::CodexRequestTiming,
     pub previous_totals: Option<CodexTotals>,
+    /// When the accumulated counters were observed, independently of the
+    /// duration cursor that resets at turn boundaries.
+    pub previous_totals_timestamp_ms: Option<i64>,
     pub session_is_headless: bool,
     /// Set when session_meta marks a thread Codex started itself (any
     /// `source.subagent` variant, or `thread_source: "subagent"`), as opposed
@@ -1723,6 +1726,9 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                     // The usage this token_count emits, in whichever form the
                     // snapshot reports it, and the baseline it leaves behind;
                     // `None` when it emits nothing.
+                    let parsed_timestamp = parse_codex_entry_timestamp(entry.timestamp.as_deref());
+                    let observed_timestamp = parsed_timestamp.filter(|&time| time > 0);
+                    let previous_totals_timestamp = state.previous_totals_timestamp_ms;
                     let emitted = match (total_usage, last_usage, state.previous_totals) {
                         // Both present with previous baseline (standard path)
                         (Some(total), Some(last), Some(previous)) => {
@@ -1747,6 +1753,7 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                                 Some((delta, Some(total)))
                             } else {
                                 state.previous_totals = Some(total);
+                                state.previous_totals_timestamp_ms = observed_timestamp;
                                 None
                             }
                         }
@@ -1793,6 +1800,7 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                     };
                     let tokens = emitted_usage.into_tokens();
                     state.previous_totals = next_totals;
+                    state.previous_totals_timestamp_ms = next_totals.and(observed_timestamp);
 
                     // Settle the pending record against the usage this
                     // token_count emits (see `pending_usage_record`).
@@ -1813,6 +1821,12 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                                 }
                             })
                         });
+                    let recorded_response_time = state
+                        .pending_usage_record
+                        .as_ref()
+                        .filter(|_| reports_pending)
+                        .and_then(|record| record.timestamp_ms)
+                        .filter(|&time| time > 0);
                     if reports_pending {
                         // The same response: counted once, from here.
                         state.pending_usage_record = None;
@@ -1842,7 +1856,6 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                         state.pending_usage_record = None;
                     }
 
-                    let parsed_timestamp = parse_codex_entry_timestamp(entry.timestamp.as_deref());
                     let timestamp = state
                         .last_accepted_token_timestamp_ms
                         .unwrap_or_else(|| parsed_timestamp.unwrap_or(fallback_timestamp));
@@ -1863,6 +1876,23 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                         .clone()
                         .or_else(|| state.thread_service_tier.clone())
                         .map(crate::sessions::SharedStr::from);
+                    // Keep the duration and calendar attribution at their
+                    // original anchor. Exact usage follows the response time
+                    // or the current last-usage event, never the prior counter.
+                    message.timestamp_is_inferred = true;
+                    message.timestamp_evidence = if let Some(event) =
+                        recorded_response_time.or_else(|| last_usage.and(observed_timestamp))
+                    {
+                        super::TimestampEvidence::RecordedCopy(event)
+                    } else {
+                        let start = previous_totals_timestamp
+                            .filter(|&start| observed_timestamp.is_none_or(|end| start <= end))
+                            .unwrap_or(0);
+                        super::TimestampEvidence::UnattributedBetween {
+                            start,
+                            end: observed_timestamp.unwrap_or(0),
+                        }
+                    };
                     message.duration_ms = duration_ms;
                     message.performance_timing = Some(pending_timing.unwrap_or_else(|| {
                         state
@@ -2484,6 +2514,7 @@ fn remember_forked_child_inherited_baseline(state: &mut CodexParseState, info: &
 
     let totals = CodexTotals::from_usage(total_usage);
     state.previous_totals = Some(totals);
+    state.previous_totals_timestamp_ms = None;
     state.forked_child_inherited_baseline = Some(totals);
     state.forked_child_inherited_reported_total = reported_total_tokens(total_usage);
 }

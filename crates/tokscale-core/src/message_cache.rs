@@ -348,6 +348,7 @@ impl SourceFingerprint {
                         | "antigravity-cli"
                         | "antigravity-extension"
                         | "droid"
+                        | "openclaw"
                         | "workbuddy"
                         | "codebuddy"
                         | "reasonix"
@@ -1323,6 +1324,7 @@ impl From<LegacyCodexStateV14> for CodexParseState {
             current_turn_start_ms: state.current_turn_start_ms,
             last_accepted_token_timestamp_ms: state.last_accepted_token_timestamp_ms,
             previous_totals: state.previous_totals,
+            previous_totals_timestamp_ms: None,
             session_is_headless: state.session_is_headless,
             session_is_subagent: state.session_is_subagent,
             session_is_guardian: state.session_is_guardian,
@@ -1469,6 +1471,7 @@ impl From<LegacyCodexStateV15> for CodexParseState {
             current_turn_start_ms: state.current_turn_start_ms,
             last_accepted_token_timestamp_ms: state.last_accepted_token_timestamp_ms,
             previous_totals: state.previous_totals,
+            previous_totals_timestamp_ms: None,
             session_is_headless: state.session_is_headless,
             session_is_subagent: state.session_is_subagent,
             session_is_guardian: state.session_is_guardian,
@@ -1615,6 +1618,7 @@ impl From<LegacyCodexStateV19> for CodexParseState {
             current_turn_start_ms: state.current_turn_start_ms,
             last_accepted_token_timestamp_ms: state.last_accepted_token_timestamp_ms,
             previous_totals: state.previous_totals,
+            previous_totals_timestamp_ms: None,
             session_is_headless: state.session_is_headless,
             session_is_subagent: state.session_is_subagent,
             session_is_guardian: state.session_is_guardian,
@@ -2231,7 +2235,8 @@ fn parser_version(client: ClientId) -> u32 {
         // transcript events now carry billing identity only from time-bound
         // message/model-change evidence.
         // v8->v9: include identity/zstd SQL transcript archives.
-        ClientId::OpenClaw => 9,
+        // v9->v10: distinguish event times from archive and file write times.
+        ClientId::OpenClaw => 10,
         // These clients accumulated parser-only invalidations under the old
         // global schema. Their independent counters start from those histories
         // so future changes have an obvious local version to increment.
@@ -2294,7 +2299,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v22->v23: world_state model attribution reparses shipped v22 rollouts.
         // v23->v24: freeze each usage record's request timing before later
         // responses and tool waits can alter its pending settlement.
-        ClientId::Codex => 24,
+        // v24->v25: cache response times and cumulative observation bounds.
+        ClientId::Codex => 25,
         // v4->v5: jcode's assistant-message timestamp is now back-calculated
         // to the turn start (timestamp - tool_duration_ms) instead of using
         // the recorded (end-anchored) timestamp directly. Follow-up to #890.
@@ -2516,7 +2522,8 @@ fn parser_version(client: ClientId) -> u32 {
         // timeline, so cached v8 entries for those sessions are rebuilt.
         // v9->v10: reply counts follow their transcript timestamps rather
         // than the first record per model, fixing date-filtered counts.
-        ClientId::Droid => 11,
+        // v11->v12: retain the time span of coalesced reply groups.
+        ClientId::Droid => 12,
         // v1->v2: `compaction/summary` events carry the provider-reported cost
         // of DSH's summarize call and used to fall through unread, so v1
         // entries undercount every session that compacted (#1152). DSH has not
@@ -3571,26 +3578,40 @@ pub(crate) fn inferred_timestamp_indices(messages: &[UnifiedMessage]) -> Vec<usi
 }
 
 pub(crate) fn encode_timestamp_evidence(messages: &[UnifiedMessage]) -> Vec<usize> {
+    let inferred = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| message.timestamp_is_inferred.then_some(index));
+    encode_window_timing(messages, inferred.collect())
+}
+
+// Codex keeps the original file-time remapping indices separate from the
+// timing records. Its calendar anchor can be inferred while the response
+// timestamp is available independently.
+pub(crate) fn encode_window_timing(
+    messages: &[UnifiedMessage],
+    mut indices: Vec<usize>,
+) -> Vec<usize> {
     use crate::sessions::TimestampEvidence;
-    let mut indices = Vec::new();
     let mut timing = Vec::new();
+    let push = |timing: &mut Vec<usize>, index, tag, value: i64| {
+        let bits = value as u64;
+        timing.extend([index, tag, bits as u32 as usize, (bits >> 32) as usize]);
+    };
     for (index, message) in messages.iter().enumerate() {
-        if message.timestamp_is_inferred {
-            indices.push(index);
-        }
         let (tag, timestamp) = match message.timestamp_evidence {
             TimestampEvidence::RecordedCopy(timestamp) => (1, timestamp),
             TimestampEvidence::AccumulatedSince(start) => (2, start),
             TimestampEvidence::PossibleUntil(end) => (3, end),
+            TimestampEvidence::BucketedSince(start) => (4, start),
+            TimestampEvidence::SessionCountSince(start) => (5, start),
+            TimestampEvidence::UnattributedBetween { start, end } => {
+                push(&mut timing, index, 6, start);
+                (7, end)
+            }
             TimestampEvidence::None => continue,
         };
-        let timestamp = timestamp as u64;
-        timing.extend([
-            index,
-            tag,
-            timestamp as u32 as usize,
-            (timestamp >> 32) as usize,
-        ]);
+        push(&mut timing, index, tag, timestamp);
     }
     if !timing.is_empty() {
         indices.push(WINDOW_TIMING_MARKER);
@@ -3599,21 +3620,27 @@ pub(crate) fn encode_timestamp_evidence(messages: &[UnifiedMessage]) -> Vec<usiz
     indices
 }
 
-fn restore_timestamp_evidence(
-    indices: &[usize],
-    messages: &mut [UnifiedMessage],
-) -> Result<(), &'static str> {
-    use crate::sessions::TimestampEvidence;
-    let marker = indices
+pub(crate) fn file_time_indices(indices: &[usize]) -> &[usize] {
+    let end = indices
         .iter()
         .position(|&index| matches!(index, WINDOW_TIMING_MARKER | LEGACY_WINDOW_TIMING_MARKER))
         .unwrap_or(indices.len());
-    for &index in &indices[..marker] {
+    &indices[..end]
+}
+
+fn restore_timestamp_evidence(
+    indices: &[usize],
+    messages: &mut [UnifiedMessage],
+    codex: bool,
+) -> Result<(), &'static str> {
+    use crate::sessions::TimestampEvidence;
+    let file_time = file_time_indices(indices);
+    for &index in file_time {
         if let Some(message) = messages.get_mut(index) {
             message.timestamp_is_inferred = true;
         }
     }
-    let Some((&version, timing)) = indices[marker..].split_first() else {
+    let Some((&version, timing)) = indices[file_time.len()..].split_first() else {
         return Ok(());
     };
     let timestamp = |low: usize, high: usize| -> Result<i64, &'static str> {
@@ -3624,8 +3651,13 @@ fn restore_timestamp_evidence(
     let mut restore = |index: usize, evidence| -> Result<(), &'static str> {
         let message = messages
             .get_mut(index)
-            .filter(|message| message.timestamp_is_inferred)
-            .ok_or("cached window timing index does not identify a fallback row")?;
+            .ok_or("invalid cached window timing index")?;
+        if !matches!(evidence, TimestampEvidence::SessionCountSince(_)) {
+            if !codex && !message.timestamp_is_inferred {
+                return Err("cached window timing index does not identify a fallback row");
+            }
+            message.timestamp_is_inferred = true;
+        }
         message.timestamp_evidence = evidence;
         Ok(())
     };
@@ -3650,12 +3682,25 @@ fn restore_timestamp_evidence(
         if !remainder.is_empty() {
             return Err("cached window timing record is truncated");
         }
-        for &[index, tag, low, high] in records {
+        let mut records = records.iter();
+        while let Some(&[index, tag, low, high]) = records.next() {
             let value = timestamp(low, high)?;
             let evidence = match tag {
                 1 if value > 0 => TimestampEvidence::RecordedCopy(value),
                 2 if value >= 0 => TimestampEvidence::AccumulatedSince(value),
                 3 if value >= 0 => TimestampEvidence::PossibleUntil(value),
+                4 if value > 0 => TimestampEvidence::BucketedSince(value),
+                5 if value >= 0 => TimestampEvidence::SessionCountSince(value),
+                6 if value >= 0 => {
+                    let Some(&[same_index, 7, low, high]) = records.next() else {
+                        return Err("cached counter interval is truncated");
+                    };
+                    let end = timestamp(low, high)?;
+                    if same_index != index || end < 0 || (end != 0 && end < value) {
+                        return Err("invalid cached counter interval");
+                    }
+                    TimestampEvidence::UnattributedBetween { start: value, end }
+                }
                 _ => return Err("invalid cached window timing evidence"),
             };
             restore(index, evidence)?;
@@ -4968,9 +5013,11 @@ fn validate_shard_entries(
                 message.timestamp_is_inferred = true;
             }
         } else if !entry.is_claude_namespace() {
-            if let Err(message) =
-                restore_timestamp_evidence(&entry.fallback_timestamp_indices, &mut entry.messages)
-            {
+            if let Err(message) = restore_timestamp_evidence(
+                &entry.fallback_timestamp_indices,
+                &mut entry.messages,
+                identity.namespace == ClientId::Codex.as_str(),
+            ) {
                 return ShardReadStatus::Invalid(message.into());
             }
             entry
@@ -5144,7 +5191,7 @@ fn read_shard_with_limit_unchecked(
                             );
                         }
                         if let Err(message) =
-                            restore_timestamp_evidence(&indices, &mut entry.messages)
+                            restore_timestamp_evidence(&indices, &mut entry.messages, false)
                         {
                             return ShardReadStatus::Invalid(message.into());
                         }
@@ -5972,6 +6019,7 @@ mod tests {
         let fresh = parse_codex_file_incremental(&source, 0, CodexParseState::default());
         assert!(fresh.parse_succeeded);
         let mut resumed = entry.messages;
+        let historical_rows = resumed.len();
         resumed.extend(pending.messages);
         assert_eq!(resumed.len(), 3);
         assert_eq!(resumed.len(), fresh.messages.len());
@@ -5981,13 +6029,20 @@ mod tests {
         // The frozen producer ran in UTC; newly parsed display dates follow
         // the host timezone. Compare copies in one zone without changing the
         // historical payload or the process-global timezone.
-        for (mut actual, mut fresh) in resumed.into_iter().zip(fresh.messages) {
+        for (index, (mut actual, mut fresh)) in resumed.into_iter().zip(fresh.messages).enumerate()
+        {
             actual.rebucket_date(&fixture_timezone);
             fresh.rebucket_date(&fixture_timezone);
             fresh.billing_identity = actual.billing_identity.clone();
             // Parser 19 never recorded request-performance timing.
             actual.performance_timing = None;
             fresh.performance_timing = None;
+            if index < historical_rows {
+                // Parser 19 also predates the separate response timeline.
+                assert_eq!(actual.timestamp_evidence, Default::default());
+                fresh.timestamp_evidence = Default::default();
+                fresh.timestamp_is_inferred = actual.timestamp_is_inferred;
+            }
             assert_eq!(actual, fresh);
         }
         assert_eq!(fresh.state.turn_coverage, settled.state.turn_coverage);
@@ -6253,7 +6308,7 @@ mod tests {
     #[test]
     fn historical_codex_cache_is_stale_before_decoding_old_state() {
         let identity = CacheIdentity::for_client(ClientId::Codex);
-        assert_eq!(identity.parser_version, 24);
+        assert_eq!(identity.parser_version, 25);
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("old.bin");
         for bytes in [
@@ -7655,7 +7710,7 @@ mod tests {
         // v21->v22 excludes explicit empty completions from performance.
         // Each bump is what stops an existing cache from replaying the old
         // rows, so it has to be asserted rather than assumed.
-        assert_eq!(parser_version(ClientId::Codex), 24);
+        assert_eq!(parser_version(ClientId::Codex), 25);
         assert_eq!(parser_version(ClientId::Claude), 2);
     }
 
@@ -8276,7 +8331,7 @@ mod tests {
     /// v7 retires SQLite scans that omitted compressed transcript rows.
     #[test]
     fn test_openclaw_parser_version_invalidates_v6_entries() {
-        assert_eq!(parser_version(ClientId::OpenClaw), 9);
+        assert_eq!(parser_version(ClientId::OpenClaw), 10);
     }
 
     #[test]
@@ -8957,7 +9012,7 @@ mod tests {
         // A finished Droid session's settings.json is never rewritten again, so
         // its fingerprint keeps matching and only the version bump discards the
         // v1 lock-timestamp anchor.
-        assert_eq!(parser_version(ClientId::Droid), 11);
+        assert_eq!(parser_version(ClientId::Droid), 12);
     }
 
     #[test]
@@ -9039,7 +9094,7 @@ mod tests {
             &source,
             fingerprint,
             parsed.clone(),
-            Vec::new(),
+            encode_window_timing(&parsed, Vec::new()),
             None,
         ));
         cache.save_if_dirty();
@@ -9133,13 +9188,13 @@ mod tests {
             &source,
             fingerprint,
             parsed.clone(),
-            Vec::new(),
+            encode_window_timing(&parsed, Vec::new()),
             None,
         ));
         cache.save_if_dirty();
         let warm = SourceMessageCache::load();
         let cached = warm.get(identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 24);
+        assert_eq!(cached.parser_version, 25);
         assert_eq!(cached.messages, parsed);
     }
 
@@ -9248,7 +9303,7 @@ mod tests {
         let fresh_entry = fresh_cache
             .get(identity, &source)
             .expect("the production scan must persist a v22 replacement");
-        assert_eq!(fresh_entry.parser_version, 24);
+        assert_eq!(fresh_entry.parser_version, 25);
         assert!(
             codex_cache_entry_matches_fingerprint(&fresh_entry, &fingerprint),
             "the v19 replacement must carry valid incremental metadata"
@@ -9368,7 +9423,7 @@ mod tests {
         let fresh_entry = fresh_cache
             .get(identity, &source)
             .expect("the production scan must persist a v22 replacement");
-        assert_eq!(fresh_entry.parser_version, 24);
+        assert_eq!(fresh_entry.parser_version, 25);
         assert!(
             codex_cache_entry_matches_fingerprint(&fresh_entry, &fingerprint),
             "the v19 replacement must carry valid incremental metadata"
@@ -9460,7 +9515,7 @@ mod tests {
             assert_eq!(missing_usage_warnings(), 0);
         }
         let entry = SourceMessageCache::load().get(identity, &source).unwrap();
-        assert_eq!(entry.parser_version, 24);
+        assert_eq!(entry.parser_version, 25);
         let state = &entry.codex_incremental.as_ref().unwrap().state;
         assert!(state.has_entered_review_mode);
         assert!(!state.has_own_turn_context);
@@ -9550,7 +9605,7 @@ mod tests {
         cache.save_if_dirty();
         let warm = SourceMessageCache::load();
         let cached = warm.get(identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 9);
+        assert_eq!(cached.parser_version, 10);
         assert_eq!(cached.messages, parsed);
     }
 

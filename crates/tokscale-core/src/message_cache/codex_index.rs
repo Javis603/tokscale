@@ -53,7 +53,10 @@ impl CodexHistory {
         {
             return None;
         }
-        let fallback: HashSet<_> = entry.fallback_timestamp_indices.iter().copied().collect();
+        let fallback: HashSet<_> = file_time_indices(&entry.fallback_timestamp_indices)
+            .iter()
+            .copied()
+            .collect();
         let mut identities = Vec::new();
         let mut identity_indices = HashMap::new();
         let rows = entry
@@ -95,7 +98,13 @@ impl IndexedEntry {
         reader.seek(SeekFrom::Start(self.offset)).ok()?;
         let mut bytes = vec![0; usize::try_from(self.len).ok()?];
         reader.read_exact(&mut bytes).ok()?;
-        let entry: CachedSourceEntry = bincode::options().deserialize(&bytes).ok()?;
+        let mut entry: CachedSourceEntry = bincode::options().deserialize(&bytes).ok()?;
+        super::restore_timestamp_evidence(
+            &entry.fallback_timestamp_indices,
+            &mut entry.messages,
+            true,
+        )
+        .ok()?;
         (entry.path == self.path
             && entry.fingerprint == self.fingerprint
             && entry.matches_identity(CacheIdentity::for_client(ClientId::Codex)))

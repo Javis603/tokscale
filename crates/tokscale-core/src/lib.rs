@@ -1404,10 +1404,11 @@ impl<'a> PricingWindow<'a> {
             .then(|| message.date_in_timezone(&self.timezone))
             .flatten();
         self.matches_date(pinned_date.as_deref().unwrap_or(&message.date))
-            || matches!(
-                message.timestamp_evidence,
-                TimestampEvidence::RecordedCopy(timestamp) if self.matches_timestamp(timestamp)
-            )
+            || (self.requires_exact_timing
+                && matches!(
+                    message.timestamp_evidence,
+                    TimestampEvidence::RecordedCopy(timestamp) if self.matches_timestamp(timestamp)
+                ))
     }
 
     fn matches_timestamp(&self, timestamp: i64) -> bool {
@@ -2472,12 +2473,14 @@ fn parse_all_messages_streaming<S: MessageSink>(
             )?
         };
 
+        let timing_indices =
+            message_cache::encode_window_timing(&raw_messages, fallback_timestamp_indices);
         Some(message_cache::CachedSourceEntry::new(
             message_cache::CacheIdentity::for_client(ClientId::Codex),
             path,
             fingerprint,
             raw_messages,
-            fallback_timestamp_indices,
+            timing_indices,
             Some(codex_incremental),
         ))
     }
@@ -3785,7 +3788,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                         cached.messages,
                         pricing,
                         is_headless,
-                        &cached.fallback_timestamp_indices,
+                        message_cache::file_time_indices(&cached.fallback_timestamp_indices),
                         fallback_timestamp,
                         price_window,
                     );
@@ -3817,8 +3820,10 @@ fn parse_all_messages_streaming<S: MessageSink>(
                         );
                         if parsed.parse_succeeded && !parsed.unresolved_model_events {
                             let mut raw_messages = cached.messages.clone();
-                            let mut fallback_timestamp_indices =
-                                cached.fallback_timestamp_indices.clone();
+                            let mut fallback_timestamp_indices = message_cache::file_time_indices(
+                                &cached.fallback_timestamp_indices,
+                            )
+                            .to_vec();
                             let existing_len = raw_messages.len();
                             fallback_timestamp_indices.extend(
                                 parsed
@@ -7448,12 +7453,21 @@ fn message_in_report_window(
     timestamps: Option<&std::ops::Range<i64>>,
 ) -> bool {
     match timestamps {
-        Some(bounds) => {
-            exact_accounting_timestamp(message).is_some_and(|timestamp| bounds.contains(&timestamp))
-        }
+        Some(bounds) => match message.timestamp_evidence {
+            TimestampEvidence::BucketedSince(start) => {
+                bounds.contains(&start)
+                    && bounds.contains(&message.timestamp)
+                    && (start - bounds.start) / REPORT_HOUR_MS
+                        == (message.timestamp - bounds.start) / REPORT_HOUR_MS
+            }
+            _ => exact_accounting_timestamp(message)
+                .is_some_and(|timestamp| bounds.contains(&timestamp)),
+        },
         None => message_passes_report_filter(message, options),
     }
 }
+
+const REPORT_HOUR_MS: i64 = 3_600_000;
 
 fn untimed_usage_overlaps(
     message: &UnifiedMessage,
@@ -7479,7 +7493,10 @@ fn untimed_usage_overlaps(
         )
     };
     match message.timestamp_evidence {
-        TimestampEvidence::AccumulatedSince(start) => {
+        TimestampEvidence::UnattributedBetween { start, end } => {
+            return (start == 0 || start < bounds.end) && (end == 0 || end >= bounds.start);
+        }
+        TimestampEvidence::BucketedSince(start) | TimestampEvidence::AccumulatedSince(start) => {
             return (start == 0 || start < bounds.end) && message.timestamp >= bounds.start;
         }
         TimestampEvidence::PossibleUntil(latest) if latest > 0 && latest >= message.timestamp => {
@@ -7514,7 +7531,21 @@ fn timed_report_active_time(messages: &[UnifiedMessage], bounds: &std::ops::Rang
     let spans = messages
         .iter()
         .filter_map(|message| {
-            let timestamp = exact_accounting_timestamp(message)?;
+            let event = exact_accounting_timestamp(message)?;
+            // Codex durations still run from the request/counter anchor to
+            // the completion, even when usage is attributed at completion.
+            let timestamp = if matches!(message.client.as_str(), "codex" | "openclaw")
+                && matches!(
+                    message.timestamp_evidence,
+                    TimestampEvidence::RecordedCopy(_)
+                )
+                && message.duration_ms.is_some()
+                && message.timestamp > 0
+            {
+                message.timestamp
+            } else {
+                event
+            };
             if timestamp >= bounds.end.saturating_add(gap)
                 || timestamp.saturating_add(message.duration_ms.unwrap_or(0).max(0))
                     < bounds.start.saturating_sub(gap)
@@ -7651,8 +7682,20 @@ pub async fn get_model_reports_v2(
         let incomplete = bounds.as_ref().is_some_and(|bounds| {
             messages.iter().any(|message| {
                 (message.tokens.total() > 0 || message.cost > 0.0 || message.message_count > 0)
-                    && exact_accounting_timestamp(message).is_none()
-                    && untimed_usage_overlaps(message, window, bounds)
+                    && match message.timestamp_evidence {
+                        TimestampEvidence::SessionCountSince(start) => {
+                            let end = message
+                                .hermes_last_active_ms
+                                .filter(|&end| end >= start && end >= message.timestamp)
+                                .unwrap_or(i64::MAX);
+                            (start == 0 || start < bounds.end) && end >= bounds.start
+                        }
+                        _ => {
+                            !matches(message)
+                                && exact_accounting_timestamp(message).is_none()
+                                && untimed_usage_overlaps(message, window, bounds)
+                        }
+                    }
             })
         });
         let active_time_ms = bounds
@@ -7671,9 +7714,13 @@ pub async fn get_model_reports_v2(
         };
         if bounds.is_some() {
             for message in &mut filtered {
-                if let TimestampEvidence::RecordedCopy(timestamp) = message.timestamp_evidence {
-                    message.timestamp = timestamp;
-                    message.rebucket_date(&zone);
+                match message.timestamp_evidence {
+                    TimestampEvidence::RecordedCopy(timestamp) => {
+                        message.timestamp = timestamp;
+                        message.rebucket_date(&zone);
+                    }
+                    TimestampEvidence::SessionCountSince(_) => message.message_count = 0,
+                    _ => {}
                 }
             }
         }
@@ -7686,8 +7733,8 @@ pub async fn get_model_reports_v2(
         let timed_activity = bounds.as_ref().map(|bounds| {
             let mut hourly = BTreeMap::<i64, BTreeMap<String, HourlyClientUsage>>::new();
             for message in &filtered {
-                let hour =
-                    bounds.start + (message.timestamp - bounds.start) / 3_600_000 * 3_600_000;
+                let hour = bounds.start
+                    + (message.timestamp - bounds.start) / REPORT_HOUR_MS * REPORT_HOUR_MS;
                 hourly
                     .entry(hour)
                     .or_default()
@@ -35633,7 +35680,7 @@ mod tests {
             claude_desktop, get_model_report_v2, get_model_reports_v2,
             load_pricing_for_local_parse, model_report_token_totals,
             parse_all_messages_with_coverage, recovery, report_window_union, ModelReportSink,
-            ModelReportV2, ModelUsage, ReportWindow,
+            ModelReportV2, ModelUsage, ReportWindow, REPORT_HOUR_MS,
         };
         use super::*;
         use std::sync::Mutex;
@@ -36886,6 +36933,432 @@ mod tests {
             }
         }
 
+        fn exact_window(name: &str, start: i64, end: i64) -> ReportWindow {
+            ReportWindow {
+                name: name.into(),
+                since: Some(format!("@{start}")),
+                until: Some(format!("@{end}")),
+            }
+        }
+
+        fn exact_fixture_options(home: &Path, client: &str) -> ReportOptions {
+            let mut opts = options(
+                home,
+                "UTC",
+                GroupBy::ClientSession,
+                WorktreeRollup::Separate,
+                (None, None, None),
+            );
+            opts.clients = Some(vec![client.into()]);
+            opts
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_use_codex_observation_times_and_preserve_calendar_anchors() {
+            use std::io::Write;
+            let home = tempfile::tempdir().unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let mut env = redirect_cache_home(cache.path());
+            env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let root = client_scan_root(home.path(), ClientId::Codex);
+            std::fs::create_dir_all(&root).unwrap();
+            let path =
+                root.join("rollout-2026-05-02T15-00-00-00000000-0000-4000-8000-000000000001.jsonl");
+            let ms = |stamp: &str| {
+                chrono::DateTime::parse_from_rfc3339(stamp)
+                    .unwrap()
+                    .timestamp_millis()
+            };
+            let start = ms("2026-05-02T15:42:00Z");
+            let end = start + 2 * REPORT_HOUR_MS;
+            let counter = |time, total, last: Option<i64>| {
+                let timestamp = chrono::DateTime::from_timestamp_millis(time)
+                    .unwrap()
+                    .to_rfc3339();
+                let mut info = serde_json::json!({"total_token_usage":{"input_tokens":total}});
+                if let Some(last) = last {
+                    info["last_token_usage"] = serde_json::json!({"input_tokens":last});
+                }
+                serde_json::json!({"type":"event_msg","timestamp":timestamp,
+                    "payload":{"type":"token_count","info":info}})
+            };
+            let context = |time| {
+                serde_json::json!({"type":"turn_context", "timestamp":time,
+                "payload":{"model":"gpt-5.5"}})
+            };
+            let response = |time, id, input| {
+                serde_json::json!({"type":"token_usage_record",
+                "timestamp":time, "payload":{"response_id":id,"usage":{"input_tokens":input}}})
+            };
+            let write_rows = |path: &Path, rows: &[serde_json::Value]| {
+                let mut file = std::fs::File::create(path).unwrap();
+                for row in rows {
+                    writeln!(file, "{row}").unwrap();
+                }
+            };
+            write_rows(
+                &path,
+                &[
+                    context("2026-05-02T15:00:00Z"),
+                    counter(start - 1000, 100, Some(100)),
+                    counter(start, 110, Some(10)),
+                    counter(start + REPORT_HOUR_MS - 1000, 130, Some(20)),
+                    counter(start + REPORT_HOUR_MS, 160, Some(30)),
+                    counter(end, 360, Some(200)),
+                ],
+            );
+            let opts = exact_fixture_options(home.path(), "codex");
+            let calendar = ReportWindow {
+                name: "calendar".into(),
+                since: Some("2026-05-02".into()),
+                until: Some("2026-05-02".into()),
+            };
+            let rt = runtime();
+            let scan = |windows: &[ReportWindow]| {
+                rt.block_on(get_model_reports_v2(opts.clone(), windows))
+                    .unwrap()
+            };
+            for phase in ["cold", "warm"] {
+                let result = scan(&[exact_window("event", start, end), calendar.clone()]);
+                let activity = result[0].timed_activity.as_ref().unwrap();
+                assert_eq!(result[0].report.total_input, 60, "{phase}");
+                assert_eq!(
+                    activity.hourly[&start]["codex"].totals.tokens.input, 30,
+                    "{phase}"
+                );
+                assert_eq!(
+                    activity.hourly[&(start + REPORT_HOUR_MS)]["codex"]
+                        .totals
+                        .tokens
+                        .input,
+                    30,
+                    "{phase}"
+                );
+                assert!(!activity.incomplete, "{phase}");
+                assert_eq!(result[1].report.total_input, 360, "{phase}");
+                assert_eq!(
+                    result[1].report.sessions[0].first_active_ms,
+                    ms("2026-05-02T15:00:00Z")
+                );
+            }
+
+            // A response record can give both a matched counter and a standalone
+            // call their actual time, even if the matching counter lacks a time.
+            // A total-only increment across the next turn reset remains ambiguous.
+            let paired_path =
+                root.join("rollout-2026-05-02T18-00-00-00000000-0000-4000-8000-000000000002.jsonl");
+            let paired = ms("2026-05-02T18:00:00Z");
+            let mut missing_counter_time = counter(paired, 13, Some(13));
+            missing_counter_time
+                .as_object_mut()
+                .unwrap()
+                .remove("timestamp");
+            write_rows(
+                &paired_path,
+                &[
+                    context("2026-05-02T17:59:30Z"),
+                    response("2026-05-02T18:00:00Z", "paired", 13),
+                    missing_counter_time,
+                    counter(paired + 20_000, 18, Some(5)),
+                ],
+            );
+            write_rows(
+                &root
+                    .join("rollout-2026-05-02T18-00-10-00000000-0000-4000-8000-000000000003.jsonl"),
+                &[
+                    context("2026-05-02T18:00:00Z"),
+                    response("2026-05-02T18:00:10Z", "standalone", 9),
+                    serde_json::json!({"type":"event_msg","timestamp":"2026-05-02T18:00:11Z",
+                        "payload":{"type":"task_complete"}}),
+                ],
+            );
+            scan(&[exact_window("prime", paired, paired + 90_000)]);
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(paired_path)
+                .unwrap();
+            writeln!(file, "{}", context("2026-05-02T18:01:00Z")).unwrap();
+            writeln!(file, "{}", counter(paired + 75_000, 28, None)).unwrap();
+            drop(file);
+            for phase in ["append", "warm"] {
+                let result = scan(&[
+                    exact_window("paired", paired, paired + 15_000),
+                    exact_window("counter-interval", paired + 30_000, paired + 60_000),
+                    exact_window("after-counter", paired + 75_001, paired + 90_000),
+                    ReportWindow {
+                        name: "all".into(),
+                        since: None,
+                        until: None,
+                    },
+                ]);
+                assert_eq!(result[0].report.total_input, 22, "{phase}");
+                assert!(
+                    !result[0].timed_activity.as_ref().unwrap().incomplete,
+                    "{phase}"
+                );
+                assert_eq!(result[1].report.total_input, 0, "{phase}");
+                assert!(
+                    result[1].timed_activity.as_ref().unwrap().incomplete,
+                    "{phase}"
+                );
+                assert!(
+                    !result[2].timed_activity.as_ref().unwrap().incomplete,
+                    "{phase}"
+                );
+                assert_eq!(result[3].report.total_input, 397, "{phase}");
+            }
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_do_not_assign_hermes_session_counts_to_calls() {
+            let home = tempfile::tempdir().unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let mut env = redirect_cache_home(cache.path());
+            env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let ms = |stamp: &str| {
+                chrono::DateTime::parse_from_rfc3339(stamp)
+                    .unwrap()
+                    .timestamp_millis()
+            };
+            let start = ms("2026-05-02T10:00:00Z");
+            let database = client_scan_root(home.path(), ClientId::Hermes);
+            let dir = database.parent().unwrap();
+            std::fs::create_dir_all(dir.join("logs")).unwrap();
+            let conn = create_hermes_sqlite_db(&database);
+            insert_hermes_session(&conn, "hermes-timed", "claude-sonnet-4", 50, 100, 25, 0.07);
+            conn.execute("UPDATE sessions SET started_at = ?1", [start / 1000])
+                .unwrap();
+            drop(conn);
+            // The log uses machine-local clock strings.
+            let line = |call, instant, input| {
+                use chrono::TimeZone;
+                let local = chrono::Local
+                    .timestamp_millis_opt(instant)
+                    .single()
+                    .unwrap();
+                hermes_api_call_log_line(
+                    "hermes-timed",
+                    call,
+                    &local.format("%Y-%m-%d %H:%M:%S,%3f").to_string(),
+                    input,
+                )
+            };
+            std::fs::write(
+                dir.join("logs/agent.log"),
+                format!(
+                    "{}\n{}\n",
+                    line(1, start, 60),
+                    line(2, start + REPORT_HOUR_MS, 40)
+                ),
+            )
+            .unwrap();
+            let windows = [
+                exact_window("before", start - REPORT_HOUR_MS, start),
+                exact_window("calls", start, start + 2 * REPORT_HOUR_MS),
+                exact_window(
+                    "later",
+                    start + 2 * REPORT_HOUR_MS,
+                    start + 3 * REPORT_HOUR_MS,
+                ),
+                ReportWindow {
+                    name: "calendar".into(),
+                    since: Some("2026-05-02".into()),
+                    until: Some("2026-05-02".into()),
+                },
+            ];
+            let opts = exact_fixture_options(home.path(), "hermes");
+            let rt = runtime();
+            let scan = || {
+                rt.block_on(get_model_reports_v2(opts.clone(), &windows))
+                    .unwrap()
+            };
+            let result = scan();
+            assert!(!result[0].timed_activity.as_ref().unwrap().incomplete);
+            let activity = result[1].timed_activity.as_ref().unwrap();
+            assert_eq!(result[1].report.total_input, 100);
+            assert_eq!(result[1].report.total_messages, 0);
+            assert_eq!(activity.hourly[&start]["hermes"].totals.message_count, 0);
+            assert_eq!(
+                activity.hourly[&(start + REPORT_HOUR_MS)]["hermes"]
+                    .totals
+                    .message_count,
+                0
+            );
+            assert!(activity.incomplete);
+            assert!(
+                result[2].timed_activity.as_ref().unwrap().incomplete,
+                "unknown count lifetime"
+            );
+            assert_eq!(result[3].report.total_messages, 50);
+            assert!((result[3].report.total_cost - 0.07).abs() < 1e-12);
+            std::fs::remove_file(dir.join("logs/agent.log")).unwrap();
+            let residual = scan();
+            assert!(!residual[0].timed_activity.as_ref().unwrap().incomplete);
+            assert!(
+                residual[2].timed_activity.as_ref().unwrap().incomplete,
+                "unknown residual lifetime"
+            );
+            assert!(residual[2].report.entries.is_empty());
+            assert_eq!(residual[3].report.total_messages, 50);
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_keep_openclaw_archive_provenance_on_warm_reads() {
+            use crate::sessions::openclaw::test_fixtures::{
+                create_agent_db, insert_archive, insert_event,
+            };
+            let home = tempfile::tempdir().unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let mut env = redirect_cache_home(cache.path());
+            env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let write = 1_756_548_001_000;
+            let db = home
+                .path()
+                .join(".openclaw/agents/main/agent/openclaw-agent.sqlite");
+            let conn = create_agent_db(&db);
+            let entry = |id, input| {
+                serde_json::json!({"type":"message","id":id,"message":{
+                    "role":"assistant","model":"gpt-5.5","provider":"openai","usage":{"input":input,"output":1,"cost":{"total":0.02}}
+                }})
+            };
+            let mut embedded = entry("embedded", 30);
+            embedded["message"]["timestamp"] = (write - 1000).into();
+            let mut envelope = entry("envelope", 20);
+            envelope["timestamp"] = chrono::DateTime::from_timestamp_millis(write - 2000)
+                .unwrap()
+                .to_rfc3339()
+                .into();
+            let archive = [entry("untimed", 70), embedded, envelope]
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            insert_archive(&conn, "archived", "1", &archive, true);
+            insert_event(
+                &conn,
+                "live",
+                1,
+                &entry("row", 10).to_string(),
+                write + 1000,
+            );
+            drop(conn);
+            let windows = [
+                exact_window("before-write", write - 3000, write),
+                exact_window("after-write", write + 1, write + 2000),
+                ReportWindow {
+                    name: "calendar".into(),
+                    since: None,
+                    until: None,
+                },
+            ];
+            let opts = exact_fixture_options(home.path(), "openclaw");
+            let rt = runtime();
+            for phase in ["cold", "warm"] {
+                let result = rt
+                    .block_on(get_model_reports_v2(opts.clone(), &windows))
+                    .unwrap();
+                assert_eq!(result[0].report.total_input, 50, "{phase}");
+                assert!(
+                    result[0].timed_activity.as_ref().unwrap().incomplete,
+                    "{phase}"
+                );
+                assert_eq!(result[1].report.total_input, 10, "{phase}");
+                assert!(
+                    !result[1].timed_activity.as_ref().unwrap().incomplete,
+                    "{phase}"
+                );
+                assert_eq!(result[2].report.total_input, 130, "{phase}");
+                assert_eq!(result[2].report.total_messages, 4, "{phase}");
+                assert!(
+                    (result[2].report.total_cost - 0.08).abs() < 1e-12,
+                    "{phase}"
+                );
+            }
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_keep_droid_reply_groups_in_one_bucket() {
+            use std::io::Write;
+            let home = tempfile::tempdir().unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let mut env = redirect_cache_home(cache.path());
+            env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let start = chrono::DateTime::parse_from_rfc3339("2026-05-02T15:42:00Z")
+                .unwrap()
+                .timestamp_millis();
+            let dir = client_scan_root(home.path(), ClientId::Droid);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("example.settings.json"),
+                r#"{"model":"gpt-5.5","tokenUsage":{"inputTokens":102500,"outputTokens":10250}}"#,
+            )
+            .unwrap();
+            let mut log = std::fs::File::create(dir.join("example.jsonl")).unwrap();
+            for index in 0..1025 {
+                let ts = if index == 0 {
+                    start + REPORT_HOUR_MS - 1
+                } else {
+                    start + REPORT_HOUR_MS
+                };
+                writeln!(
+                    log,
+                    "{}",
+                    serde_json::json!({"type":"message","timestamp":ts,
+                    "message":{"role":"assistant","modelId":"gpt-5.5","content":"test"}})
+                )
+                .unwrap();
+            }
+            drop(log);
+            let windows = [
+                exact_window("across-hour", start, start + 2 * REPORT_HOUR_MS),
+                exact_window("cutoff", start + REPORT_HOUR_MS, start + 2 * REPORT_HOUR_MS),
+                exact_window(
+                    "one-bucket",
+                    start + REPORT_HOUR_MS - 1,
+                    start + 2 * REPORT_HOUR_MS - 1,
+                ),
+                ReportWindow {
+                    name: "calendar".into(),
+                    since: None,
+                    until: None,
+                },
+            ];
+            let opts = exact_fixture_options(home.path(), "droid");
+            let rt = runtime();
+            for phase in ["cold", "warm"] {
+                let result = rt
+                    .block_on(get_model_reports_v2(opts.clone(), &windows))
+                    .unwrap();
+                for report in &result[..2] {
+                    let activity = report.timed_activity.as_ref().unwrap();
+                    assert!(activity.incomplete, "{phase}");
+                    assert_eq!(report.report.total_messages, 1023, "{phase}");
+                    assert_eq!(
+                        activity.hourly.values().next().unwrap()["droid"]
+                            .totals
+                            .message_count,
+                        1023,
+                        "{phase}"
+                    );
+                    assert_eq!(report.report.total_output, 10230, "{phase}");
+                }
+                assert!(
+                    !result[2].timed_activity.as_ref().unwrap().incomplete,
+                    "{phase}"
+                );
+                for report in &result[2..] {
+                    assert_eq!(report.report.total_messages, 1025, "{phase}");
+                    assert_eq!(report.report.total_input, 102500, "{phase}");
+                    assert_eq!(report.report.total_output, 10250, "{phase}");
+                }
+            }
+        }
+
         #[test]
         #[serial]
         fn timestamp_windows_report_partial_for_hermes_session_activity_after_its_start_day() {
@@ -37407,9 +37880,14 @@ mod tests {
                     until: Some(format!("@{}", start + 120_000)),
                 },
                 ReportWindow {
-                    name: "all".into(),
-                    since: None,
-                    until: None,
+                    name: "previous-day".into(),
+                    since: Some("2026-05-01".into()),
+                    until: Some("2026-05-01".into()),
+                },
+                ReportWindow {
+                    name: "completion-day".into(),
+                    since: Some("2026-05-02".into()),
+                    until: Some("2026-05-02".into()),
                 },
             ];
             let rt = runtime();
@@ -37417,11 +37895,14 @@ mod tests {
                 let result = rt
                     .block_on(get_model_reports_v2(opts.clone(), windows))
                     .unwrap();
-                assert_eq!(result[0].report.total_input, 0);
-                assert_eq!(
-                    result[0].timed_activity.as_ref().unwrap().active_time_ms,
-                    60_000
-                );
+                assert_eq!(result[0].report.total_input, 100);
+                let activity = result[0].timed_activity.as_ref().unwrap();
+                assert_eq!(activity.hourly[&start]["codex"].totals.tokens.input, 100);
+                assert_eq!(activity.active_time_ms, 60_000);
+                if windows.len() > 1 {
+                    assert_eq!(result[1].report.total_input, 100);
+                    assert_eq!(result[2].report.total_input, 0);
+                }
             }
         }
 
