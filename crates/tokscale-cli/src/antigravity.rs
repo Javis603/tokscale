@@ -472,7 +472,6 @@ fn sync_antigravity_cache_impl_with_deadline(
     } else {
         None
     };
-    let now = SystemTime::now();
     let mut next_manifest = AntigravityManifest {
         version: ANTIGRAVITY_MANIFEST_VERSION,
         synced_at: Some(chrono::Utc::now().to_rfc3339()),
@@ -504,7 +503,7 @@ fn sync_antigravity_cache_impl_with_deadline(
             if let (Some(previous), Some(database), Some(stamp)) =
                 (previous, &desktop_database, &stamp)
             {
-                if can_reuse_desktop_export(previous, summary, stamp, now)
+                if can_reuse_desktop_export(previous, summary, stamp)
                     && desktop_database_stamp(database).as_ref() == Some(stamp)
                 {
                     next_manifest.sessions.push(previous.clone());
@@ -531,7 +530,7 @@ fn sync_antigravity_cache_impl_with_deadline(
                             })
                             .map(|database| DesktopRpcCache {
                                 database,
-                                fetched_at: now,
+                                fetched_at: SystemTime::now(),
                             })
                     } else {
                         None
@@ -1172,13 +1171,12 @@ fn can_reuse_desktop_export(
     previous: &ManifestSessionEntry,
     summary: &TrajectorySummary,
     database: &DesktopDatabaseStamp,
-    now: SystemTime,
 ) -> bool {
     let Some(cached) = &previous.desktop_rpc_cache else {
         return false;
     };
     cached.database == *database
-        && now
+        && SystemTime::now()
             .duration_since(cached.fetched_at)
             .is_ok_and(|elapsed| elapsed < DESKTOP_RPC_RECHECK_INTERVAL)
         && previous.connection_fingerprint == summary.connection_fingerprint
@@ -5923,9 +5921,11 @@ mod tests {
         let active = Arc::new(AtomicBool::new(false));
         let unavailable = Arc::new(AtomicBool::new(false));
         let input = Arc::new(AtomicU64::new(10));
+        let first_export_response = Arc::new(std::sync::OnceLock::new());
         let rpc_active = active.clone();
         let rpc_unavailable = unavailable.clone();
         let rpc_input = input.clone();
+        let rpc_first_response = first_export_response.clone();
         let (port, seen) = serve_rpc_requests(move |method, request| match method {
             "GetAllCascadeTrajectories" => {
                 let summaries: Vec<Value> = [changed_id, idle_id].iter().map(|id| {
@@ -5944,6 +5944,7 @@ mod tests {
             }
             "GetCascadeTrajectoryGeneratorMetadata" => {
                 let tokens = if request["cascadeId"] == changed_id {
+                    rpc_first_response.get_or_init(SystemTime::now);
                     if rpc_unavailable.load(Ordering::SeqCst) {
                         return Some((503, r#"{"message":"unavailable"}"#.to_string()));
                     }
@@ -5976,6 +5977,17 @@ mod tests {
             );
         };
         sync(2);
+        let manifest = load_antigravity_manifest().unwrap();
+        let fetched_at = manifest
+            .sessions
+            .iter()
+            .find(|entry| entry.session_id == changed_id)
+            .unwrap()
+            .desktop_rpc_cache
+            .as_ref()
+            .unwrap()
+            .fetched_at;
+        assert!(fetched_at >= *first_export_response.get().unwrap());
         sync(0);
 
         // Usage may change without a summary revision. The local DB and live
