@@ -1114,7 +1114,7 @@ pub struct ModelReportV2 {
 #[serde(rename_all = "camelCase")]
 pub struct TimedReportActivity {
     /// Hour-long intervals anchored at the timestamp window's inclusive start.
-    pub hourly_tokens: BTreeMap<i64, BTreeMap<String, TokenBreakdown>>,
+    pub hourly: BTreeMap<i64, BTreeMap<String, HourlyClientUsage>>,
     pub active_time_ms: i64,
     pub incomplete: bool,
 }
@@ -7255,7 +7255,6 @@ fn model_report_token_totals(entries: &[ModelUsage]) -> (i64, i64, i64, i64) {
 /// at a time, so each message is dropped as soon as it is counted.
 struct ModelReportSink<'a> {
     options: &'a ReportOptions,
-    hourly: Option<&'a mut RecentHourlyTokens>,
     fold: ModelUsageFold,
     undated_tokens: TokenBreakdown,
 }
@@ -7264,7 +7263,6 @@ impl<'a> ModelReportSink<'a> {
     fn new(options: &'a ReportOptions) -> Self {
         Self {
             options,
-            hourly: None,
             fold: ModelUsageFold::new(&options.group_by, options.worktree_rollup),
             undated_tokens: TokenBreakdown::default(),
         }
@@ -7288,9 +7286,6 @@ impl MessageSink for ModelReportSink<'_> {
         if claude_desktop::is_undated_balance(&message) {
             self.undated_tokens.add_assign_saturating(&message.tokens);
         }
-        if let Some(hourly) = &mut self.hourly {
-            hourly.add(&message);
-        }
         self.fold.add(&message);
     }
 }
@@ -7301,13 +7296,6 @@ pub async fn get_model_report(options: ReportOptions) -> Result<ModelReport, Str
 
 /// Generate model totals together with undated usage and Desktop coverage.
 pub async fn get_model_report_v2(options: ReportOptions) -> Result<ModelReportV2, String> {
-    get_model_report_with_hourly(options, None).await
-}
-
-pub async fn get_model_report_with_hourly(
-    options: ReportOptions,
-    hourly: Option<&mut RecentHourlyTokens>,
-) -> Result<ModelReportV2, String> {
     let start = Instant::now();
 
     let home_dir = get_home_dir_string(&options.home_dir)?;
@@ -7327,7 +7315,6 @@ pub async fn get_model_report_with_hourly(
         GroupBy::Session | GroupBy::ClientSession | GroupBy::ClientWorkspaceSession
     );
     let mut sink = ModelReportSink::new(&options);
-    sink.hourly = hourly;
     let mut sessions = Vec::new();
     let recovery_active = recovery::applicable(&home_dir);
     let price_window = PricingWindow::for_model_report(&options, recovery_active);
@@ -7571,14 +7558,6 @@ pub async fn get_model_reports_v2(
     options: ReportOptions,
     windows: &[ReportWindow],
 ) -> Result<Vec<ModelReportV2>, String> {
-    get_model_reports_with_hourly(options, windows, None).await
-}
-
-pub async fn get_model_reports_with_hourly(
-    options: ReportOptions,
-    windows: &[ReportWindow],
-    hourly: Option<&mut RecentHourlyTokens>,
-) -> Result<Vec<ModelReportV2>, String> {
     let start = Instant::now();
     if windows.is_empty() {
         return Ok(Vec::new());
@@ -7654,34 +7633,6 @@ pub async fn get_model_reports_with_hourly(
         price_window.as_ref(),
     );
 
-    if let Some(hourly) = hourly {
-        for message in &messages {
-            if window_options
-                .iter()
-                .zip(&timestamps)
-                .any(|(window, bounds)| {
-                    bounds.is_none()
-                        && date_passes_report_filter(
-                            &message.date,
-                            None,
-                            window.since.as_deref(),
-                            window.until.as_deref(),
-                        )
-                })
-            {
-                hourly.add(message);
-            } else if let Some(timestamp) = exact_accounting_timestamp(message) {
-                if timestamps
-                    .iter()
-                    .flatten()
-                    .any(|bounds| bounds.contains(&timestamp))
-                {
-                    hourly.add_at(message, timestamp);
-                }
-            }
-        }
-    }
-
     let mut labeler = WorkspaceLabeler::default();
     let mut reports = Vec::with_capacity(windows.len());
     for (index, (window, bounds)) in window_options.iter().zip(&timestamps).enumerate() {
@@ -7723,19 +7674,19 @@ pub async fn get_model_reports_with_hourly(
             Vec::new()
         };
         let timed_activity = bounds.as_ref().map(|bounds| {
-            let mut hours = BTreeMap::<i64, BTreeMap<String, TokenBreakdown>>::new();
+            let mut hourly = BTreeMap::<i64, BTreeMap<String, HourlyClientUsage>>::new();
             for message in &filtered {
                 let hour =
                     bounds.start + (message.timestamp - bounds.start) / 3_600_000 * 3_600_000;
-                let by_client = hours.entry(hour).or_default();
-                if let Some(total) = by_client.get_mut(message.client.as_str()) {
-                    total.add_assign_saturating(&message.tokens);
-                } else {
-                    by_client.insert(message.client.to_string(), message.tokens.clone());
-                }
+                hourly
+                    .entry(hour)
+                    .or_default()
+                    .entry(message.client.to_string())
+                    .or_default()
+                    .add(message);
             }
             TimedReportActivity {
-                hourly_tokens: hours,
+                hourly,
                 active_time_ms: active_time_ms.unwrap_or_default(),
                 incomplete,
             }
@@ -7896,7 +7847,7 @@ struct HourAggregator {
 
 /// Per-hour accounting shared by the standalone report and its grouped output
 /// from model scans.
-#[derive(Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HourlyTotals {
     #[serde(flatten)]
@@ -7927,80 +7878,33 @@ fn usage_hour(msg: &UnifiedMessage, zone: &bucket_tz::BucketTimezone) -> Option<
     Some(format!("{} 00:00", msg.date))
 }
 
-#[derive(Default, serde::Serialize)]
-struct RecentHourlyClient {
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct HourlyClientUsage {
     #[serde(flatten)]
     totals: HourlyTotals,
-    models: BTreeMap<String, RecentHourlyModel>,
+    models: BTreeMap<String, HourlyModelUsage>,
 }
 
-#[derive(Default, serde::Serialize)]
-struct RecentHourlyModel {
+#[derive(Debug, Clone, Default, serde::Serialize)]
+struct HourlyModelUsage {
     #[serde(flatten)]
     totals: HourlyTotals,
     unpriced: TokenBreakdown,
 }
 
-/// Usage by report-local hour, client and model, using the standalone hourly report's keys.
-#[derive(serde::Serialize)]
-#[serde(transparent)]
-pub struct RecentHourlyTokens {
-    counts: BTreeMap<String, BTreeMap<String, RecentHourlyClient>>,
-    #[serde(skip)]
-    recent_hours: std::ops::RangeInclusive<String>,
-    #[serde(skip)]
-    zone: bucket_tz::BucketTimezone,
-}
-
-impl RecentHourlyTokens {
-    pub fn new(settings: &scanner::ScannerSettings, now: chrono::DateTime<chrono::Utc>) -> Self {
-        let zone = bucket_tz::BucketTimezone::from_scanner_settings(settings);
-        let local_now = match &zone {
-            BucketTimezone::Local => now.with_timezone(&chrono::Local).naive_local(),
-            BucketTimezone::Pinned(tz) => now.with_timezone(tz).naive_local(),
-        };
-        // Hourly uses wall-clock labels: both occurrences of a repeated hour share a key.
-        let first = local_now - chrono::Duration::hours(23);
-        let recent_hours = first.format("%Y-%m-%d %H:00").to_string()
-            ..=local_now.format("%Y-%m-%d %H:00").to_string();
-        Self {
-            counts: BTreeMap::new(),
-            recent_hours,
-            zone,
-        }
-    }
-
-    fn add(&mut self, msg: &UnifiedMessage) {
-        if let Some(hour) = usage_hour(msg, &self.zone) {
-            self.add_for_hour(msg, hour);
-        }
-    }
-
-    fn add_at(&mut self, msg: &UnifiedMessage, timestamp: i64) {
-        if let Some(hour) = self.zone.hour_key(timestamp) {
-            self.add_for_hour(msg, hour);
-        }
-    }
-
-    fn add_for_hour(&mut self, msg: &UnifiedMessage, hour: String) {
-        if self.recent_hours.contains(&hour) {
-            let client = self
-                .counts
-                .entry(hour)
-                .or_default()
-                .entry(msg.client.to_string())
-                .or_default();
-            client.totals.add(msg);
-            let model = model_name_for_grouping(&msg.client, &msg.provider_id, &msg.model_id);
-            let usage = client.models.entry(model).or_default();
-            usage.totals.add(msg);
-            if !matches!(
-                msg.estimate_status,
-                sessions::EstimateStatus::Authoritative | sessions::EstimateStatus::CurrentEstimate
-            ) && !msg.has_authoritative_cost()
-            {
-                usage.unpriced.add_assign_saturating(&msg.tokens);
-            }
+impl HourlyClientUsage {
+    fn add(&mut self, message: &UnifiedMessage) {
+        self.totals.add(message);
+        let model =
+            model_name_for_grouping(&message.client, &message.provider_id, &message.model_id);
+        let usage = self.models.entry(model).or_default();
+        usage.totals.add(message);
+        if !matches!(
+            message.estimate_status,
+            sessions::EstimateStatus::Authoritative | sessions::EstimateStatus::CurrentEstimate
+        ) && !message.has_authoritative_cost()
+        {
+            usage.unpriced.add_assign_saturating(&message.tokens);
         }
     }
 }
@@ -13460,117 +13364,6 @@ mod tests {
         assert_eq!(legacy.entries[0].cost, 0.75);
         assert_eq!(legacy.total_cost, 0.75);
         assert_eq!(legacy.processing_time_ms, 42);
-    }
-
-    #[test]
-    fn recent_hourly_tokens_use_report_hours_across_midnight() {
-        // 00:45 in Kathmandu. The oldest included local hour starts at 01:00 yesterday.
-        let now = "2026-12-02T19:00:00Z"
-            .parse::<chrono::DateTime<chrono::Utc>>()
-            .unwrap();
-        let settings = crate::ScannerSettings {
-            bucket_timezone: Some("Asia/Kathmandu".into()),
-            ..Default::default()
-        };
-        let mut hourly = super::RecentHourlyTokens::new(&settings, now);
-        let mut messages = Vec::new();
-        for (minutes_ago, client) in [
-            (0, "codex"),
-            (30, "codex"),
-            (45, "claude"),
-            (1425, "codex"),
-            (1426, "codex"),
-        ] {
-            let timestamp = (now - chrono::Duration::minutes(minutes_ago)).timestamp_millis();
-            let mut message = UnifiedMessage::new(
-                client,
-                "m",
-                "p",
-                "s",
-                timestamp,
-                TokenBreakdown {
-                    input: 10,
-                    reasoning: 2,
-                    ..Default::default()
-                },
-                0.0,
-            );
-            if minutes_ago == 0 {
-                message.cost = 0.25;
-                message.estimate_status = sessions::EstimateStatus::CurrentEstimate;
-                message.message_count = 3;
-                message.is_turn_start = true;
-            }
-            hourly.add(&message);
-            messages.push(message);
-        }
-        assert_eq!(hourly.counts.len(), 2);
-        let hour = "2026-12-03 00:00";
-        let current = &hourly.counts[hour];
-        assert_eq!(current["codex"].totals.tokens.input, 20);
-        assert_eq!(current["claude"].totals.tokens.reasoning, 2);
-        assert_eq!(
-            hourly.counts["2026-12-02 01:00"]["codex"]
-                .totals
-                .tokens
-                .input,
-            10
-        );
-        let model = &current["codex"].models["m"];
-        assert_eq!(model.totals.tokens.input, 20);
-        assert_eq!(model.unpriced.input, 10);
-        assert_eq!(model.totals.cost, 0.25);
-        assert_eq!(model.totals.message_count, 4);
-        assert_eq!(model.totals.turn_count, 1);
-
-        let standalone = super::aggregate_hourly_usage_entries(
-            messages,
-            super::BucketTimezone::from_scanner_settings(&settings),
-        );
-        let standalone = standalone.iter().find(|entry| entry.hour == hour).unwrap();
-        assert_eq!(
-            standalone.input,
-            current
-                .values()
-                .map(|client| client.totals.tokens.input)
-                .sum::<i64>()
-        );
-        assert_eq!(
-            standalone.message_count,
-            current
-                .values()
-                .map(|client| client.totals.message_count)
-                .sum::<i32>()
-        );
-        assert_eq!(
-            standalone.turn_count,
-            current
-                .values()
-                .map(|client| client.totals.turn_count)
-                .sum::<i32>()
-        );
-        assert_eq!(
-            standalone.cost,
-            current
-                .values()
-                .map(|client| client.totals.cost)
-                .sum::<f64>()
-        );
-    }
-
-    #[test]
-    fn recent_hours_follow_the_wall_clock_over_dst_changes() {
-        let settings = crate::ScannerSettings {
-            bucket_timezone: Some("America/New_York".into()),
-            ..Default::default()
-        };
-        for (noon, first) in [
-            ("2026-11-01T17:00:00Z", "2026-10-31 13:00"),
-            ("2026-03-08T16:00:00Z", "2026-03-07 13:00"),
-        ] {
-            let hourly = super::RecentHourlyTokens::new(&settings, noon.parse().unwrap());
-            assert_eq!(hourly.recent_hours.start(), first);
-        }
     }
 
     #[test]
@@ -36728,17 +36521,20 @@ mod tests {
                 assert_eq!(timed.report.sessions.len(), 1);
                 assert_eq!(timed.report.workspaces.len(), 1);
                 let activity = timed.timed_activity.as_ref().unwrap();
-                assert_eq!(activity.hourly_tokens[&start]["claude"].total(), 10);
+                assert_eq!(activity.hourly[&start]["claude"].totals.tokens.total(), 10);
                 assert_eq!(
-                    activity.hourly_tokens[&(start + 23 * 3_600_000)]["claude"].total(),
+                    activity.hourly[&(start + 23 * 3_600_000)]["claude"]
+                        .totals
+                        .tokens
+                        .total(),
                     40
                 );
                 assert_eq!(
                     activity
-                        .hourly_tokens
+                        .hourly
                         .values()
                         .flat_map(|hour| hour.values())
-                        .map(TokenBreakdown::total)
+                        .map(|client| client.totals.tokens.total())
                         .sum::<i64>(),
                     100
                 );

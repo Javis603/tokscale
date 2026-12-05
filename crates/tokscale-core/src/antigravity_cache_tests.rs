@@ -199,7 +199,7 @@ fn timestamp_windows_borrow_recorded_time_from_antigravity_duplicate() {
         assert_eq!(reports[0].report.total_messages, 1, "{phase}");
         assert_eq!(timed.active_time_ms, 3000, "{phase}");
         assert_eq!(
-            timed.hourly_tokens[&event]["antigravity-cli"].input, 100,
+            timed.hourly[&event]["antigravity-cli"].totals.tokens.input, 100,
             "{phase}"
         );
         assert!(!timed.incomplete, "{phase}");

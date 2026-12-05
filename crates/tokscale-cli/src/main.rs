@@ -97,10 +97,6 @@ struct Cli {
     )]
     windows: Vec<String>,
 
-    /// Include recent usage by hour, client and model with --today or --window.
-    #[arg(long, requires = "json")]
-    include_hourly: bool,
-
     #[arg(
         long,
         value_name = "PATH",
@@ -841,7 +837,6 @@ fn main() -> Result<()> {
             let clients = build_client_filter(clients, &cli.home);
             if json || light || hide_zero || !can_use_tui {
                 run_models_report(
-                    false,
                     json,
                     cli.home.clone(),
                     bucket_timezone.as_deref(),
@@ -1200,7 +1195,6 @@ fn main() -> Result<()> {
                     cli.home.clone(),
                     bucket_timezone.as_deref(),
                     clients,
-                    cli.include_hourly,
                     report_windows,
                     group_by,
                     worktree_rollup,
@@ -1208,7 +1202,6 @@ fn main() -> Result<()> {
                 )
             } else if cli.json {
                 run_models_report(
-                    cli.include_hourly,
                     cli.json,
                     cli.home.clone(),
                     bucket_timezone.as_deref(),
@@ -1224,7 +1217,6 @@ fn main() -> Result<()> {
                 )
             } else if cli.light || cli.hide_zero || !can_use_tui {
                 run_models_report(
-                    false,
                     false,
                     cli.home.clone(),
                     bucket_timezone.as_deref(),
@@ -2765,12 +2757,6 @@ fn model_report_diagnostics(
 
 /// `--window` values for the default model report, validated at the boundary.
 fn parse_report_windows(cli: &Cli) -> Result<Vec<tokscale_core::ReportWindow>> {
-    if cli.include_hourly && (cli.command.is_some() || (!cli.date.today && cli.windows.is_empty()))
-    {
-        anyhow::bail!(
-            "--include-hourly requires a default JSON model report with --today or --window"
-        );
-    }
     if cli.windows.is_empty() {
         return Ok(Vec::new());
     }
@@ -2852,14 +2838,6 @@ impl serde::Serialize for WindowedModelReports {
 }
 
 #[derive(serde::Serialize)]
-struct WithHourly<T> {
-    #[serde(flatten)]
-    report: T,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    hourly: Option<tokscale_core::RecentHourlyTokens>,
-}
-
-#[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WindowedModelReportJson {
     schema_version: u32,
@@ -2868,12 +2846,10 @@ struct WindowedModelReportJson {
 
 /// Several date windows from one scan. Each window's report is exactly what
 /// `--json --since SINCE --until UNTIL` prints for the same options.
-#[allow(clippy::too_many_arguments)]
 fn run_windowed_models_report(
     home_dir: Option<String>,
     bucket_timezone: Option<&str>,
     clients: Option<Vec<String>>,
-    include_hourly: bool,
     windows: Vec<tokscale_core::ReportWindow>,
     group_by: tokscale_core::GroupBy,
     worktree_rollup: tokscale_core::WorktreeRollup,
@@ -2889,15 +2865,10 @@ fn run_windowed_models_report(
         bucket_timezone,
     );
     let rt = Runtime::new()?;
-    let options = context.report_options_with_rollup(group_by.clone(), worktree_rollup);
-    let mut hourly = include_hourly.then(|| {
-        tokscale_core::RecentHourlyTokens::new(&options.scanner_settings, chrono::Utc::now())
-    });
     let reports = rt
-        .block_on(tokscale_core::get_model_reports_with_hourly(
-            options,
+        .block_on(tokscale_core::get_model_reports_v2(
+            context.report_options_with_rollup(group_by.clone(), worktree_rollup),
             &windows,
-            hourly.as_mut(),
         ))
         .map_err(|e| anyhow::anyhow!(e))?;
     context.stop_spinner();
@@ -2934,19 +2905,12 @@ fn run_windowed_models_report(
         schema_version: 1,
         windows: WindowedModelReports(output),
     };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&WithHourly {
-            report: output,
-            hourly
-        })?
-    );
+    println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_models_report(
-    include_hourly: bool,
     json: bool,
     home_dir: Option<String>,
     bucket_timezone: Option<&str>,
@@ -2971,15 +2935,13 @@ fn run_models_report(
         bucket_timezone,
     );
     let rt = Runtime::new()?;
-    let options = context.report_options_with_rollup(group_by.clone(), worktree_rollup);
-    let mut hourly = include_hourly.then(|| {
-        tokscale_core::RecentHourlyTokens::new(&options.scanner_settings, chrono::Utc::now())
-    });
     let report = rt
-        .block_on(tokscale_core::get_model_report_with_hourly(
-            options,
-            hourly.as_mut(),
-        ))
+        .block_on(async {
+            tokscale_core::get_model_report_v2(
+                context.report_options_with_rollup(group_by.clone(), worktree_rollup),
+            )
+            .await
+        })
         .map_err(|e| anyhow::anyhow!(e))?;
     let tokscale_core::ModelReportV2 {
         mut report,
@@ -3012,13 +2974,7 @@ fn run_models_report(
             context.cursor_setup_warnings,
             diagnostics,
         );
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&WithHourly {
-                report: output,
-                hourly
-            })?
-        );
+        println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
         use comfy_table::{Attribute, Cell, CellAlignment, Color, ContentArrangement, Table};
         emit_client_diagnostics(&diagnostics);

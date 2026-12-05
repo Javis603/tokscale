@@ -295,8 +295,6 @@ tokscale tui
 tokscale graph --output data.json
 
 # Output data as JSON (for scripting/automation)
-tokscale --json --today --include-hourly
-tokscale --json --window allTime:: --include-hourly
 tokscale --json                    # Default models view as JSON
 tokscale models --json             # Models breakdown as JSON
 tokscale monthly --json            # Monthly breakdown as JSON
@@ -305,9 +303,8 @@ tokscale models --json > report.json   # Save to file
 
 Use `--window NAME:SINCE:UNTIL` once per named report. Both dates are inclusive and use `YYYY-MM-DD`. Leave either date empty for an open bound. For example, `--window allTime::` includes all dates and returns its report under `windows.allTime`.
 
-A window can also take two `@epochMillis` bounds, for example `--window rolling24h:@1767225600000:@1767312000000`. The start is inclusive and must be earlier than the exclusive end. Timestamp windows use the normal model, session and workspace report from the same scan, with a `timedActivity` summary. The exact bounds apply to the parser’s accounting timestamps. Use recorded event times for exact windows. Calendar and session totals, undated balances, and file-time fallbacks stay in their regular reports. When unattributable usage can overlap a timestamp window, the report marks `timedActivity.incomplete` even if that usage has only a message count.
+A window can also take two `@epochMillis` bounds, for example `--window rolling24h:@1767225600000:@1767312000000`. The start is inclusive and must be earlier than the exclusive end. Timestamp windows use the normal model, session and workspace report from the same scan, with a `timedActivity` summary. The exact bounds apply to the parser’s accounting timestamps. Use recorded event times for exact windows. Calendar and session totals, undated balances, and file-time fallbacks stay in their regular reports. When unattributable usage can overlap a timestamp window, the report marks `timedActivity.incomplete` even if that usage has only a message count. The `timedActivity.hourly` map uses Unix millisecond keys for one-hour intervals measured from the window start. Each interval reports tokens, cost in USD, messages and turns by client and model. Model entries also include unpriced token components.
 
-With `--today` or `--window`, `--include-hourly` adds a top-level `hourly` object to the default JSON report in the same scan. It is keyed by local hour (`YYYY-MM-DD HH:00` in the report timezone), then by client. Each client and its `models` entries include token counts, cost in USD, `messageCount`, and `turnCount`. Model entries include the token breakdown for usage without complete prices. Only hours within the selected dates and the current hour or preceding 23 hours appear. Overlapping windows count each record once. The accounting and hour assignment follow `tokscale hourly`, including its treatment of missing timestamps and repeated local hours.
 
 ### TUI Features
 
