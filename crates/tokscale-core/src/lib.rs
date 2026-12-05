@@ -36811,6 +36811,78 @@ mod tests {
 
         #[test]
         #[serial]
+        fn timestamp_windows_report_partial_for_hermes_session_activity_after_its_start_day() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let ms = |value: &str| {
+                chrono::DateTime::parse_from_rfc3339(value)
+                    .unwrap()
+                    .timestamp_millis()
+            };
+            let session_start = ms("2026-05-01T10:00:00Z");
+            let start = ms("2026-05-03T00:00:00Z");
+            let last_active = ms("2026-05-03T12:00:00Z");
+
+            let database = client_scan_root(home.path(), ClientId::Hermes);
+            std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+            let conn = create_hermes_sqlite_db(&database);
+            insert_hermes_session(&conn, "ongoing", "claude-sonnet-4", 2, 100, 25, 0.07);
+            conn.execute_batch("CREATE TABLE messages (session_id TEXT, timestamp REAL);")
+                .unwrap();
+            conn.execute(
+                "UPDATE sessions SET started_at = ?1",
+                [session_start / 1000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages VALUES ('ongoing', ?1)",
+                [last_active / 1000],
+            )
+            .unwrap();
+            drop(conn);
+
+            let mut opts = options(
+                home.path(),
+                "UTC",
+                GroupBy::ClientSession,
+                WorktreeRollup::Separate,
+                (None, None, None),
+            );
+            opts.clients = Some(vec!["hermes".into()]);
+            let windows = [
+                ReportWindow {
+                    name: "overlap".into(),
+                    since: Some(format!("@{start}")),
+                    until: Some(format!("@{}", start + 86_400_000)),
+                },
+                ReportWindow {
+                    name: "after-activity".into(),
+                    since: Some(format!("@{}", last_active + 1)),
+                    until: Some(format!("@{}", last_active + 86_400_000)),
+                },
+                ReportWindow {
+                    name: "calendar".into(),
+                    since: Some("2026-05-01".into()),
+                    until: Some("2026-05-01".into()),
+                },
+            ];
+            let result = runtime()
+                .block_on(get_model_reports_v2(opts, &windows))
+                .unwrap();
+            assert_eq!(result[0].report.total_input, 0);
+            assert_eq!(result[0].report.total_cost, 0.0);
+            assert!(result[0].timed_activity.as_ref().unwrap().incomplete);
+            assert!(!result[1].timed_activity.as_ref().unwrap().incomplete);
+            assert_eq!(result[2].report.total_input, 100);
+            assert_eq!(result[2].report.total_output, 25);
+            assert_eq!(result[2].report.total_cost, 0.07);
+            assert_eq!(result[2].report.sessions[0].last_active_ms, last_active);
+        }
+
+        #[test]
+        #[serial]
         fn timestamp_windows_report_partial_crush_message_counts_and_zed_totals() {
             let cache_home = tempfile::TempDir::new().unwrap();
             let home = tempfile::TempDir::new().unwrap();
