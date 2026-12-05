@@ -2350,7 +2350,8 @@ fn parser_version(client: ClientId) -> u32 {
         // so cached Unknown costs cannot be token-priced a second time.
         // v4 also reads credits from the structured messages.jsonl turn summary.
         // v5 retains structured turns billed in credits even without text.
-        ClientId::Kiro => 5,
+        // v6 marks file-time fallbacks for timestamp-bounded reports.
+        ClientId::Kiro => 6,
         // Kimi v2 checks token buckets without an overflowing sum. v2->v3:
         // symbolic usage-record models now resolve from the latest llm.request.
         // v3->v4: non-positive wire timestamps (kimi-cli `timestamp`,
@@ -2389,7 +2390,8 @@ fn parser_version(client: ClientId) -> u32 {
         // generation-1-versus-2 recount proof. A warm pre-v6 entry already
         // holds only survivors and cannot prove the snapshots generation 2
         // dropped.
-        ClientId::Cursor => 6,
+        // v7 marks date-only CSV rows without changing their calendar totals.
+        ClientId::Cursor => 7,
         // Initial Reasonix implementation. The fingerprint samples the
         // append-only stats JSONL source so appended records are reparsed.
         // v1->v2: strip a leading BOM and recover records containing
@@ -7778,7 +7780,7 @@ mod tests {
         assert_eq!(parser_version(ClientId::DevinCli), 8);
         assert_eq!(parser_version(ClientId::Zcode), 3);
         assert_eq!(parser_version(ClientId::OpenCodeReview), 3);
-        assert_eq!(parser_version(ClientId::Kiro), 5);
+        assert_eq!(parser_version(ClientId::Kiro), 6);
     }
 
     #[test]
@@ -10857,7 +10859,7 @@ mod tests {
 
     #[test]
     fn test_cursor_parser_version_retains_rows_needed_for_recount_proofs() {
-        assert_eq!(parser_version(ClientId::Cursor), 6);
+        assert_eq!(parser_version(ClientId::Cursor), 7);
     }
 
     #[test]

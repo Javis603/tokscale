@@ -351,6 +351,20 @@ fn row_to_message(row: &CapyUsageRow) -> Option<UnifiedMessage> {
     Some(message)
 }
 
+pub(crate) fn usage_bucket_bounds(message: &UnifiedMessage) -> Option<(i64, Option<i64>)> {
+    let key = message.dedup_key.as_deref()?.strip_prefix("capy:")?;
+    let (start, end, _, _, _, _) = serde_json::from_str::<(
+        i64,
+        Option<i64>,
+        IgnoredAny,
+        IgnoredAny,
+        IgnoredAny,
+        IgnoredAny,
+    )>(key)
+    .ok()?;
+    Some((start, end))
+}
+
 /// Capy names models `provider/model` (`openai/gpt-5.5`,
 /// `anthropic/claude-opus-5-5`). Tokscale prices by the bare model id and keeps
 /// the provider separately.
@@ -429,6 +443,25 @@ mod tests {
             messages[0].timestamp,
             parse_rfc3339_millis("2026-11-14T12:00:00Z").unwrap()
         );
+        let start = parse_rfc3339_millis("2026-11-14T00:00:00Z").unwrap();
+        let end = start + 24 * HOUR_MS;
+        assert_eq!(usage_bucket_bounds(&messages[0]), Some((start, Some(end))));
+        let dates = crate::ReportOptions {
+            since: Some("2026-11-15".into()),
+            until: Some("2026-11-16".into()),
+            ..Default::default()
+        };
+        let rolling_start = end - 4 * HOUR_MS;
+        assert!(crate::untimed_usage_overlaps(
+            &messages[0],
+            &dates,
+            &(rolling_start..rolling_start + 24 * HOUR_MS)
+        ));
+        assert!(!crate::untimed_usage_overlaps(
+            &messages[0],
+            &dates,
+            &(end..end + 24 * HOUR_MS)
+        ));
         assert_eq!(messages[0].session_id.as_ref(), "capy-no-thread");
     }
 

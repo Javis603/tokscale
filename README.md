@@ -305,7 +305,9 @@ tokscale models --json > report.json   # Save to file
 
 Use `--window NAME:SINCE:UNTIL` once per named report. Both dates are inclusive and use `YYYY-MM-DD`. Leave either date empty for an open bound. For example, `--window allTime::` includes all dates and returns its report under `windows.allTime`.
 
-With `--today` or `--window`, `--include-hourly` adds a top-level `hourly` object to the default JSON report in the same scan. It contains token counts keyed by local hour (`YYYY-MM-DD HH:00` in the report timezone), then by client. Only hours with usage in the selected dates appear, within the current hour and preceding 23 hours. Overlapping windows count each record once. Hour assignment follows `tokscale hourly`, including its treatment of missing timestamps and repeated local hours.
+A window can also take two `@epochMillis` bounds. The start is inclusive and the end is exclusive. Timestamp windows use the normal model, session and workspace report from the same scan, with a `timedActivity` summary. The exact bounds apply to the parser’s accounting timestamps. Calendar aggregates, undated balances and file-time fallbacks such as Kiro turns with no event time are excluded and can make the report incomplete.
+
+With `--today` or `--window`, `--include-hourly` adds a top-level `hourly` object to the default JSON report in the same scan. It is keyed by local hour (`YYYY-MM-DD HH:00` in the report timezone), then by client. Each client and its `models` entries include token counts, cost in USD, `messageCount`, and `turnCount`. Model entries include the token breakdown for usage without complete prices. Only hours within the selected dates and the current hour or preceding 23 hours appear. Overlapping windows count each record once. The accounting and hour assignment follow `tokscale hourly`, including its treatment of missing timestamps and repeated local hours.
 
 ### TUI Features
 

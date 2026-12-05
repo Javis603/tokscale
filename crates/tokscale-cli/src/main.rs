@@ -93,11 +93,11 @@ struct Cli {
         value_name = "NAME:SINCE:UNTIL",
         requires = "json",
         conflicts_with_all = ["today", "yesterday", "week", "month", "since", "until", "year"],
-        help = "Report several date windows from one scan, keyed by NAME (repeatable, --json only). SINCE and UNTIL are inclusive YYYY-MM-DD days; leave either empty for an open bound"
+        help = "Report several windows from one scan, keyed by NAME (repeatable, --json only). SINCE and UNTIL are inclusive YYYY-MM-DD days; leave either empty for an open bound. Two @epochMillis bounds specify a half-open timestamp window"
     )]
     windows: Vec<String>,
 
-    /// Include recent token counts by hour and client with --today or --window.
+    /// Include recent usage by hour, client and model with --today or --window.
     #[arg(long, requires = "json")]
     include_hourly: bool,
 
@@ -2605,6 +2605,8 @@ struct ModelReportJson {
     /// for groupings whose rows carry no workspace.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     workspaces: Vec<WorkspaceMetaJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timed_activity: Option<tokscale_core::TimedReportActivity>,
     total_input: i64,
     total_output: i64,
     total_cache_read: i64,
@@ -2657,6 +2659,7 @@ fn model_report_json(
     ModelReportJson {
         group_by: group_by.to_string(),
         sessions,
+        timed_activity: None,
         workspaces,
         entries: report
             .entries
@@ -2799,6 +2802,15 @@ fn parse_report_window(value: &str) -> Result<tokscale_core::ReportWindow> {
     {
         anyhow::bail!("--window name must be letters, digits, '_' or '-', got '{name}'");
     }
+    if since.starts_with('@') || until.starts_with('@') {
+        let window = tokscale_core::ReportWindow {
+            name: name.to_string(),
+            since: Some(since.to_string()),
+            until: Some(until.to_string()),
+        };
+        window.timestamp_bounds().map_err(anyhow::Error::msg)?;
+        return Ok(window);
+    }
     let day = |bound: &str| -> Result<Option<String>> {
         if bound.is_empty() {
             return Ok(None);
@@ -2901,22 +2913,22 @@ fn run_windowed_models_report(
             mut report,
             undated_tokens,
             claude_desktop_cache,
+            timed_activity,
         } = report;
         if hide_zero {
             retain_nonzero_entries(&mut report.entries);
         }
         let diagnostics = model_report_diagnostics(&context, &report.entries);
-        output.push((
-            window.name,
-            model_report_json(
-                report,
-                undated_tokens,
-                claude_desktop_cache,
-                &group_by,
-                context.cursor_setup_warnings.clone(),
-                diagnostics,
-            ),
-        ));
+        let mut json = model_report_json(
+            report,
+            undated_tokens,
+            claude_desktop_cache,
+            &group_by,
+            context.cursor_setup_warnings.clone(),
+            diagnostics,
+        );
+        json.timed_activity = timed_activity;
+        output.push((window.name, json));
     }
     let output = WindowedModelReportJson {
         schema_version: 1,
@@ -2973,6 +2985,7 @@ fn run_models_report(
         mut report,
         undated_tokens,
         claude_desktop_cache,
+        ..
     } = report;
     if hide_zero {
         retain_nonzero_entries(&mut report.entries);
@@ -3011,7 +3024,10 @@ fn run_models_report(
         emit_client_diagnostics(&diagnostics);
 
         if undated_tokens.total() > 0 {
-            eprintln!("  Claude Desktop: {} tokens included in all-time totals have no known usage date. They are excluded from dated reports and submissions.", undated_tokens.total());
+            eprintln!(
+                "  Claude Desktop: {} tokens included in all-time totals have no known usage date. They are excluded from dated reports and submissions.",
+                undated_tokens.total()
+            );
         }
         if let Some(coverage) = desktop_cache {
             if coverage.decode_errors > 0 {

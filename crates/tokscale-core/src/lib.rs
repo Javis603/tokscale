@@ -1105,6 +1105,17 @@ pub struct ModelReportV2 {
     /// Included in the all-time total, excluded from every dated report.
     pub undated_tokens: TokenBreakdown,
     pub claude_desktop_cache: Option<claude_desktop::Coverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timed_activity: Option<TimedReportActivity>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimedReportActivity {
+    /// Hour-long intervals anchored at the timestamp window's inclusive start.
+    pub hourly_tokens: BTreeMap<i64, BTreeMap<String, TokenBreakdown>>,
+    pub active_time_ms: i64,
+    pub incomplete: bool,
 }
 
 const UNKNOWN_WORKSPACE_LABEL: &str = "Unknown workspace";
@@ -7311,6 +7322,7 @@ pub async fn get_model_report_with_hourly(
     Ok(ModelReportV2 {
         undated_tokens,
         claude_desktop_cache,
+        timed_activity: None,
         report: ModelReport {
             entries,
             sessions,
@@ -7326,11 +7338,11 @@ pub async fn get_model_report_with_hourly(
     })
 }
 
-/// One named date window for [`get_model_reports_v2`].
+/// One named date or timestamp window for [`get_model_reports_v2`].
 ///
 /// Bounds are inclusive `YYYY-MM-DD` day keys in the scan's bucket timezone, and
 /// `None` leaves that side open, exactly like [`ReportOptions::since`] and
-/// [`ReportOptions::until`].
+/// [`ReportOptions::until`]. Two `@epochMillis` bounds select a half-open timestamp interval.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportWindow {
     pub name: String,
@@ -7338,9 +7350,127 @@ pub struct ReportWindow {
     pub until: Option<String>,
 }
 
+impl ReportWindow {
+    /// Timestamp windows require both bounds, expressed as @epochMillis.
+    /// The start is inclusive and the end is exclusive.
+    pub fn timestamp_bounds(&self) -> Result<Option<std::ops::Range<i64>>, String> {
+        let since = self
+            .since
+            .as_deref()
+            .and_then(|bound| bound.strip_prefix('@'));
+        let until = self
+            .until
+            .as_deref()
+            .and_then(|bound| bound.strip_prefix('@'));
+        if since.is_none() && until.is_none() {
+            return Ok(None);
+        }
+        let timestamp = |bound: Option<&str>| {
+            let millis = bound?.parse::<i64>().ok()?;
+            chrono::DateTime::from_timestamp_millis(millis)?;
+            (millis > 0).then_some(millis)
+        };
+        match (timestamp(since), timestamp(until)) {
+            (Some(start), Some(end)) if start < end => Ok(Some(start..end)),
+            _ => Err(format!(
+                "--window '{}' requires two increasing @epochMillis bounds",
+                self.name
+            )),
+        }
+    }
+}
+
+fn has_exact_accounting_timestamp(message: &UnifiedMessage) -> bool {
+    if message.timestamp <= 0
+        || recovery::is_daily(message)
+        || claude_desktop::is_undated_balance(message)
+    {
+        return false;
+    }
+    let key = message.dedup_key.as_deref().unwrap_or_default();
+    match message.client.as_str() {
+        "cursor" => !sessions::cursor::is_day_only_usage(message),
+        "kiro" => sessions::kiro::has_event_timestamp(message),
+        "goose" => key != message.session_id.as_str(),
+        "hermes" => sessions::hermes::message_logged_day(message).is_some(),
+        // The Capy endpoint provides whole buckets, without event timestamps.
+        "capy" => false,
+        _ => true,
+    }
+}
+
+fn message_in_report_window(
+    message: &UnifiedMessage,
+    options: &ReportOptions,
+    timestamps: Option<&std::ops::Range<i64>>,
+) -> bool {
+    match timestamps {
+        Some(bounds) => {
+            bounds.contains(&message.timestamp) && has_exact_accounting_timestamp(message)
+        }
+        None => message_passes_report_filter(message, options),
+    }
+}
+
+fn untimed_usage_overlaps(
+    message: &UnifiedMessage,
+    window: &ReportOptions,
+    bounds: &std::ops::Range<i64>,
+) -> bool {
+    if message.client == "capy" {
+        if let Some((start, Some(end))) = sessions::capy::usage_bucket_bounds(message) {
+            return start < bounds.end && end > bounds.start;
+        }
+    }
+    const HALF_DAY_MS: i64 = 12 * 60 * 60 * 1000;
+    if message.client == "cursor" && sessions::cursor::is_day_only_usage(message) {
+        return message.timestamp - HALF_DAY_MS < bounds.end
+            && message.timestamp + HALF_DAY_MS > bounds.start;
+    }
+    message.timestamp <= 0
+        || claude_desktop::is_undated_balance(message)
+        || date_passes_report_filter(
+            &message.date,
+            None,
+            window.since.as_deref(),
+            window.until.as_deref(),
+        )
+        || (message.timestamp < bounds.end
+            && message
+                .timestamp
+                .saturating_add(message.duration_ms.unwrap_or(0))
+                > bounds.start)
+}
+
+fn timed_report_active_time(messages: &[UnifiedMessage], bounds: &std::ops::Range<i64>) -> i64 {
+    let mut interner = sessionize::SpanInterner::default();
+    let spans = messages
+        .iter()
+        .filter_map(|message| {
+            if message.timestamp >= bounds.end
+                || message
+                    .timestamp
+                    .saturating_add(message.duration_ms.unwrap_or(0).max(0))
+                    < bounds.start
+                || !has_exact_accounting_timestamp(message)
+            {
+                return None;
+            }
+            let mut span = sessionize::SessionSpan::from_message(message, &mut interner);
+            span.start_ts = span.start_ts.max(bounds.start);
+            span.end_ts = span.end_ts.min(bounds.end);
+            Some(span)
+        })
+        .collect::<Vec<_>>();
+    sessionize::sessionize_spans(&spans, &interner, sessionize::DEFAULT_IDLE_GAP_MS)
+        .iter()
+        .map(|interval| interval.active_duration_ms)
+        .sum()
+}
+
 /// The narrowest bounds that contain every window: a side is open when any
 /// window leaves it open.
-fn report_window_union(windows: &[ReportWindow]) -> (Option<String>, Option<String>) {
+fn report_window_union(windows: &[ReportOptions]) -> (Option<String>, Option<String>) {
     let since = windows
         .iter()
         .map(|window| window.since.as_ref())
@@ -7401,7 +7531,31 @@ pub async fn get_model_reports_with_hourly(
     );
     // Estimated prices only matter inside some window. Pricing the union keeps
     // that per-call saving without leaving any window's messages unpriced.
-    let (union_since, union_until) = report_window_union(windows);
+    let zone = BucketTimezone::from_scanner_settings(&options.scanner_settings);
+    let timestamps = windows
+        .iter()
+        .map(ReportWindow::timestamp_bounds)
+        .collect::<Result<Vec<_>, _>>()?;
+    let window_options: Vec<_> = windows
+        .iter()
+        .zip(&timestamps)
+        .map(|(window, timestamps)| {
+            let (since, until) = match timestamps {
+                Some(bounds) => (
+                    Some(zone.day_key(bounds.start)),
+                    Some(zone.day_key(bounds.end - 1)),
+                ),
+                None => (window.since.clone(), window.until.clone()),
+            };
+            ReportOptions {
+                since,
+                until,
+                year: None,
+                ..options.clone()
+            }
+        })
+        .collect();
+    let (union_since, union_until) = report_window_union(&window_options);
     let union = ReportOptions {
         since: union_since,
         until: union_until,
@@ -7427,14 +7581,22 @@ pub async fn get_model_reports_with_hourly(
 
     if let Some(hourly) = hourly {
         for message in &messages {
-            if windows.iter().any(|w| {
-                date_passes_report_filter(
-                    &message.date,
-                    None,
-                    w.since.as_deref(),
-                    w.until.as_deref(),
-                )
-            }) {
+            if window_options
+                .iter()
+                .zip(&timestamps)
+                .any(|(window, bounds)| {
+                    if bounds.is_some() {
+                        message_in_report_window(message, window, bounds.as_ref())
+                    } else {
+                        date_passes_report_filter(
+                            &message.date,
+                            None,
+                            window.since.as_deref(),
+                            window.until.as_deref(),
+                        )
+                    }
+                })
+            {
                 hourly.add(message);
             }
         }
@@ -7442,19 +7604,27 @@ pub async fn get_model_reports_with_hourly(
 
     let mut labeler = WorkspaceLabeler::default();
     let mut reports = Vec::with_capacity(windows.len());
-    for (index, window) in windows.iter().enumerate() {
-        let window_options = ReportOptions {
-            since: window.since.clone(),
-            until: window.until.clone(),
-            year: None,
-            ..options.clone()
-        };
+    for (index, (window, bounds)) in window_options.iter().zip(&timestamps).enumerate() {
+        let matches =
+            |message: &UnifiedMessage| message_in_report_window(message, window, bounds.as_ref());
+        let incomplete = bounds.as_ref().is_some_and(|bounds| {
+            messages.iter().any(|message| {
+                (message.tokens.total() > 0 || message.cost > 0.0)
+                    && !has_exact_accounting_timestamp(message)
+                    && untimed_usage_overlaps(message, window, bounds)
+            })
+        });
+        let active_time_ms = bounds
+            .as_ref()
+            .map(|bounds| timed_report_active_time(&messages, bounds));
         let mut filtered = if index + 1 == windows.len() {
-            filter_messages_for_report(std::mem::take(&mut messages), &window_options)
+            let mut filtered = std::mem::take(&mut messages);
+            filtered.retain(matches);
+            filtered
         } else {
             messages
                 .iter()
-                .filter(|message| message_passes_report_filter(message, &window_options))
+                .filter(|message| matches(message))
                 .cloned()
                 .collect()
         };
@@ -7464,6 +7634,24 @@ pub async fn get_model_reports_with_hourly(
         } else {
             Vec::new()
         };
+        let timed_activity = bounds.as_ref().map(|bounds| {
+            let mut hours = BTreeMap::<i64, BTreeMap<String, TokenBreakdown>>::new();
+            for message in &filtered {
+                let hour =
+                    bounds.start + (message.timestamp - bounds.start) / 3_600_000 * 3_600_000;
+                let by_client = hours.entry(hour).or_default();
+                if let Some(total) = by_client.get_mut(message.client.as_str()) {
+                    total.add_assign_saturating(&message.tokens);
+                } else {
+                    by_client.insert(message.client.to_string(), message.tokens.clone());
+                }
+            }
+            TimedReportActivity {
+                hourly_tokens: hours,
+                active_time_ms: active_time_ms.unwrap_or_default(),
+                incomplete,
+            }
+        });
         let mut fold = ModelUsageFold::with_labeler(
             &options.group_by,
             options.worktree_rollup,
@@ -7486,6 +7674,7 @@ pub async fn get_model_reports_with_hourly(
         let total_cost: f64 = entries.iter().map(|e| e.cost).sum::<f64>() + 0.0;
         reports.push(ModelReportV2 {
             undated_tokens,
+            timed_activity,
             claude_desktop_cache: claude_desktop_cache.clone(),
             report: ModelReport {
                 entries,
@@ -7614,14 +7803,28 @@ pub async fn get_monthly_report(options: ReportOptions) -> Result<MonthlyReport,
 struct HourAggregator {
     clients: HashSet<String>,
     models: HashSet<String>,
-    input: i64,
-    output: i64,
-    cache_read: i64,
-    cache_write: i64,
-    reasoning: i64,
+    totals: HourlyTotals,
+}
+
+/// Per-hour accounting shared by the standalone report and its grouped output
+/// from model scans.
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HourlyTotals {
+    #[serde(flatten)]
+    tokens: TokenBreakdown,
     message_count: i32,
     turn_count: i32,
     cost: f64,
+}
+
+impl HourlyTotals {
+    fn add(&mut self, msg: &UnifiedMessage) {
+        self.tokens.add_assign_saturating(&msg.tokens);
+        self.message_count += msg.message_count.max(0);
+        self.turn_count += i32::from(msg.is_turn_start);
+        self.cost += msg.cost;
+    }
 }
 
 fn usage_hour(msg: &UnifiedMessage, zone: &bucket_tz::BucketTimezone) -> Option<String> {
@@ -7636,11 +7839,25 @@ fn usage_hour(msg: &UnifiedMessage, zone: &bucket_tz::BucketTimezone) -> Option<
     Some(format!("{} 00:00", msg.date))
 }
 
-/// Token counts by report-local hour and client, using the standalone hourly report's keys.
+#[derive(Default, serde::Serialize)]
+struct RecentHourlyClient {
+    #[serde(flatten)]
+    totals: HourlyTotals,
+    models: BTreeMap<String, RecentHourlyModel>,
+}
+
+#[derive(Default, serde::Serialize)]
+struct RecentHourlyModel {
+    #[serde(flatten)]
+    totals: HourlyTotals,
+    unpriced: TokenBreakdown,
+}
+
+/// Usage by report-local hour, client and model, using the standalone hourly report's keys.
 #[derive(serde::Serialize)]
 #[serde(transparent)]
 pub struct RecentHourlyTokens {
-    counts: BTreeMap<String, BTreeMap<String, TokenBreakdown>>,
+    counts: BTreeMap<String, BTreeMap<String, RecentHourlyClient>>,
     #[serde(skip)]
     recent_hours: std::ops::RangeInclusive<String>,
     #[serde(skip)]
@@ -7670,12 +7887,23 @@ impl RecentHourlyTokens {
             return;
         };
         if self.recent_hours.contains(&hour) {
-            self.counts
+            let client = self
+                .counts
                 .entry(hour)
                 .or_default()
                 .entry(msg.client.to_string())
-                .or_default()
-                .add_assign_saturating(&msg.tokens);
+                .or_default();
+            client.totals.add(msg);
+            let model = model_name_for_grouping(&msg.client, &msg.provider_id, &msg.model_id);
+            let usage = client.models.entry(model).or_default();
+            usage.totals.add(msg);
+            if !matches!(
+                msg.estimate_status,
+                sessions::EstimateStatus::Authoritative | sessions::EstimateStatus::CurrentEstimate
+            ) && !msg.has_authoritative_cost()
+            {
+                usage.unpriced.add_assign_saturating(&msg.tokens);
+            }
         }
     }
 }
@@ -7698,16 +7926,7 @@ fn aggregate_hourly_usage_entries(
             &msg.provider_id,
             &msg.model_id,
         ));
-        entry.input = entry.input.saturating_add(msg.tokens.input);
-        entry.output = entry.output.saturating_add(msg.tokens.output);
-        entry.cache_read = entry.cache_read.saturating_add(msg.tokens.cache_read);
-        entry.cache_write = entry.cache_write.saturating_add(msg.tokens.cache_write);
-        entry.reasoning = entry.reasoning.saturating_add(msg.tokens.reasoning);
-        entry.message_count += msg.message_count.max(0);
-        if msg.is_turn_start {
-            entry.turn_count += 1;
-        }
-        entry.cost += msg.cost;
+        entry.totals.add(&msg);
     }
 
     let mut entries: Vec<HourlyUsage> = hour_map
@@ -7724,14 +7943,14 @@ fn aggregate_hourly_usage_entries(
                 models.sort();
                 models
             },
-            input: agg.input,
-            output: agg.output,
-            cache_read: agg.cache_read,
-            cache_write: agg.cache_write,
-            message_count: agg.message_count,
-            turn_count: agg.turn_count,
-            reasoning: agg.reasoning,
-            cost: agg.cost,
+            input: agg.totals.tokens.input,
+            output: agg.totals.tokens.output,
+            cache_read: agg.totals.tokens.cache_read,
+            cache_write: agg.totals.tokens.cache_write,
+            message_count: agg.totals.message_count,
+            turn_count: agg.totals.turn_count,
+            reasoning: agg.totals.tokens.reasoning,
+            cost: agg.totals.cost,
         })
         .collect();
 
@@ -13148,6 +13367,7 @@ mod tests {
             ..Default::default()
         };
         let mut hourly = super::RecentHourlyTokens::new(&settings, now);
+        let mut messages = Vec::new();
         for (minutes_ago, client) in [
             (0, "codex"),
             (30, "codex"),
@@ -13156,7 +13376,7 @@ mod tests {
             (1426, "codex"),
         ] {
             let timestamp = (now - chrono::Duration::minutes(minutes_ago)).timestamp_millis();
-            hourly.add(&UnifiedMessage::new(
+            let mut message = UnifiedMessage::new(
                 client,
                 "m",
                 "p",
@@ -13168,13 +13388,68 @@ mod tests {
                     ..Default::default()
                 },
                 0.0,
-            ));
+            );
+            if minutes_ago == 0 {
+                message.cost = 0.25;
+                message.estimate_status = sessions::EstimateStatus::CurrentEstimate;
+                message.message_count = 3;
+                message.is_turn_start = true;
+            }
+            hourly.add(&message);
+            messages.push(message);
         }
         assert_eq!(hourly.counts.len(), 2);
-        let current = &hourly.counts["2026-12-03 00:00"];
-        assert_eq!(current["codex"].input, 20);
-        assert_eq!(current["claude"].reasoning, 2);
-        assert_eq!(hourly.counts["2026-12-02 01:00"]["codex"].input, 10);
+        let hour = "2026-12-03 00:00";
+        let current = &hourly.counts[hour];
+        assert_eq!(current["codex"].totals.tokens.input, 20);
+        assert_eq!(current["claude"].totals.tokens.reasoning, 2);
+        assert_eq!(
+            hourly.counts["2026-12-02 01:00"]["codex"]
+                .totals
+                .tokens
+                .input,
+            10
+        );
+        let model = &current["codex"].models["m"];
+        assert_eq!(model.totals.tokens.input, 20);
+        assert_eq!(model.unpriced.input, 10);
+        assert_eq!(model.totals.cost, 0.25);
+        assert_eq!(model.totals.message_count, 4);
+        assert_eq!(model.totals.turn_count, 1);
+
+        let standalone = super::aggregate_hourly_usage_entries(
+            messages,
+            super::BucketTimezone::from_scanner_settings(&settings),
+        );
+        let standalone = standalone.iter().find(|entry| entry.hour == hour).unwrap();
+        assert_eq!(
+            standalone.input,
+            current
+                .values()
+                .map(|client| client.totals.tokens.input)
+                .sum::<i64>()
+        );
+        assert_eq!(
+            standalone.message_count,
+            current
+                .values()
+                .map(|client| client.totals.message_count)
+                .sum::<i32>()
+        );
+        assert_eq!(
+            standalone.turn_count,
+            current
+                .values()
+                .map(|client| client.totals.turn_count)
+                .sum::<i32>()
+        );
+        assert_eq!(
+            standalone.cost,
+            current
+                .values()
+                .map(|client| client.totals.cost)
+                .sum::<f64>()
+        );
     }
 
     #[test]
@@ -35652,6 +35927,7 @@ mod tests {
             ModelReportV2 {
                 undated_tokens,
                 claude_desktop_cache,
+                timed_activity: None,
                 report: crate::ModelReport {
                     sessions,
                     workspaces,
@@ -36285,11 +36561,154 @@ mod tests {
         }
 
         #[test]
+        #[serial]
+        fn timestamp_window_is_half_open_over_a_daylight_saving_change() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let source_home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let project = client_scan_root(source_home.path(), ClientId::Claude).join("-tmp-timed");
+            std::fs::create_dir_all(&project).unwrap();
+            let rows = [
+                ("2026-03-07T12:39:59.999Z", "before", 100),
+                ("2026-03-07T12:40:00.000Z", "start", 10),
+                ("2026-03-08T06:55:00.000Z", "before_jump", 20),
+                ("2026-03-08T07:05:00.000Z", "after_jump", 30),
+                ("2026-03-08T12:39:59.999Z", "last", 40),
+                ("2026-03-08T12:40:00.000Z", "end", 200),
+            ];
+            let log = rows
+                .into_iter()
+                .map(|(time, id, tokens)| claude_line(time, id, "claude-sonnet-4-5", tokens, 0))
+                .collect::<String>();
+            std::fs::write(project.join("session.jsonl"), log).unwrap();
+            let ms = |timestamp| {
+                chrono::DateTime::parse_from_rfc3339(timestamp)
+                    .unwrap()
+                    .timestamp_millis()
+            };
+            let start = ms(rows[1].0);
+            let end = ms(rows[5].0);
+            assert_eq!(end - start, 86_400_000);
+            let rolling = ReportWindow {
+                name: "last24h".to_owned(),
+                since: Some(format!("@{start}")),
+                until: Some(format!("@{end}")),
+            };
+            let calendar = ReportWindow {
+                name: "today".to_owned(),
+                since: Some("2026-03-08".to_owned()),
+                until: Some("2026-03-08".to_owned()),
+            };
+            let opts = options(
+                source_home.path(),
+                "America/New_York",
+                GroupBy::ClientWorkspaceSession,
+                WorktreeRollup::Separate,
+                (None, None, None),
+            );
+            let rt = runtime();
+            for windows in [
+                [rolling.clone(), calendar.clone()],
+                [calendar.clone(), rolling.clone()],
+            ] {
+                let reports = rt
+                    .block_on(get_model_reports_v2(opts.clone(), &windows))
+                    .unwrap();
+                let timed = &reports[usize::from(windows[0].name != "last24h")];
+                let today = &reports[usize::from(windows[0].name != "today")];
+                assert_eq!(timed.report.total_input, 100);
+                assert_eq!(timed.report.total_messages, 4);
+                assert_eq!(timed.report.sessions.len(), 1);
+                assert_eq!(timed.report.workspaces.len(), 1);
+                let activity = timed.timed_activity.as_ref().unwrap();
+                assert_eq!(activity.hourly_tokens[&start]["claude"].total(), 10);
+                assert_eq!(
+                    activity.hourly_tokens[&(start + 23 * 3_600_000)]["claude"].total(),
+                    40
+                );
+                assert_eq!(
+                    activity
+                        .hourly_tokens
+                        .values()
+                        .flat_map(|hour| hour.values())
+                        .map(TokenBreakdown::total)
+                        .sum::<i64>(),
+                    100
+                );
+                assert_eq!(today.report.total_input, 290);
+                assert!(today.timed_activity.is_none());
+            }
+        }
+
+        #[test]
+        fn timestamp_window_clips_active_spans_at_both_edges() {
+            let start = 1_772_887_200_000;
+            let end = start + 86_400_000;
+            let make = |timestamp, duration| {
+                let mut message = UnifiedMessage::new(
+                    "claude",
+                    "claude-sonnet-4-5",
+                    "anthropic",
+                    "session",
+                    timestamp,
+                    TokenBreakdown::default(),
+                    0.0,
+                );
+                message.duration_ms = Some(duration);
+                message
+            };
+            let messages = [
+                make(start - 60_000, 90_000),
+                make(end - 60_000, 300_000),
+                make(end, 300_000),
+            ];
+            assert_eq!(
+                super::super::timed_report_active_time(&messages, &(start..end)),
+                90_000
+            );
+        }
+
+        #[test]
+        fn timestamp_windows_skip_kiro_calendar_aggregates() {
+            let start = 1_772_887_200_000;
+            let mut message = UnifiedMessage::new(
+                "kiro",
+                "auto",
+                "aws",
+                "session",
+                start,
+                TokenBreakdown {
+                    input: 100,
+                    ..TokenBreakdown::default()
+                },
+                0.0,
+            );
+            message.dedup_key = Some("session:ide-session".into());
+            let options = ReportOptions::default();
+            let bounds = start..start + 86_400_000;
+            assert!(super::super::message_in_report_window(
+                &message, &options, None
+            ));
+            assert!(!super::super::message_in_report_window(
+                &message,
+                &options,
+                Some(&bounds)
+            ));
+            message.dedup_key = Some("session:ide:0".into());
+            assert!(super::super::message_in_report_window(
+                &message,
+                &options,
+                Some(&bounds)
+            ));
+        }
+
+        #[test]
         fn report_window_union_opens_a_side_any_window_leaves_open() {
-            let window = |since: Option<&str>, until: Option<&str>| ReportWindow {
-                name: String::new(),
+            let window = |since: Option<&str>, until: Option<&str>| ReportOptions {
                 since: since.map(str::to_string),
                 until: until.map(str::to_string),
+                ..ReportOptions::default()
             };
             assert_eq!(
                 report_window_union(&[
