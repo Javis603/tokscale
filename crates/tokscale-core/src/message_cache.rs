@@ -2600,7 +2600,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v1->v2: include native ChatGPT subscription threads and use their cumulative totals.
         ClientId::Zed => 3,
         ClientId::Trae => 1,
-        ClientId::Warp => 1,
+        // v1->v2: record that account and workspace rows are sync snapshots.
+        ClientId::Warp => 2,
         ClientId::Gjc => 1,
         // v2 preserves file-time fallback provenance for timestamp windows.
         ClientId::CommandCode => 2,

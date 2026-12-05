@@ -7472,23 +7472,35 @@ fn untimed_usage_overlaps(
         return message.timestamp - HALF_DAY_MS < bounds.end
             && message.timestamp + HALF_DAY_MS > bounds.start;
     }
-    if let TimestampEvidence::AccumulatedSince(start) = message.timestamp_evidence {
-        return (start == 0 || start < bounds.end) && message.timestamp >= bounds.start;
-    }
-    let overlaps_write = matches!(
-        message.timestamp_evidence,
-        TimestampEvidence::PossibleUntil(latest)
-            if message.timestamp < bounds.end && latest >= bounds.start
-    );
-    message.timestamp <= 0
-        || claude_desktop::is_undated_balance(message)
-        || overlaps_write
-        || date_passes_report_filter(
+    let calendar_overlaps = || {
+        date_passes_report_filter(
             &message.date,
             None,
             window.since.as_deref(),
             window.until.as_deref(),
         )
+    };
+    match message.timestamp_evidence {
+        TimestampEvidence::AccumulatedSince(start) => {
+            return (start == 0 || start < bounds.end) && message.timestamp >= bounds.start;
+        }
+        TimestampEvidence::PossibleUntil(latest) if latest > 0 && latest >= message.timestamp => {
+            // An Antigravity generation can fall back to the database write
+            // time. Its calendar date can supply coverage before that anchor.
+            let approximate_start = matches!(
+                message.client.as_str(),
+                "antigravity" | "antigravity-cli" | "antigravity-extension"
+            );
+            return latest >= bounds.start
+                && (message.timestamp <= 0
+                    || message.timestamp < bounds.end
+                    || (approximate_start && calendar_overlaps()));
+        }
+        _ => {}
+    }
+    message.timestamp <= 0
+        || claude_desktop::is_undated_balance(message)
+        || calendar_overlaps()
         || (message.timestamp < bounds.end
             && message
                 .timestamp
@@ -36879,6 +36891,140 @@ mod tests {
                     );
                     assert_eq!(result[2].report.total_messages, count, "{client} {phase}");
                     assert_eq!(result[2].report.total_input, input, "{client} {phase}");
+                }
+            }
+        }
+
+        #[test]
+        fn timestamp_windows_keep_coverage_before_an_antigravity_write_anchor() {
+            use crate::{untimed_usage_overlaps, TimestampEvidence};
+
+            let write = 1_777_712_400_000;
+            let mut message = UnifiedMessage::new(
+                "antigravity-cli",
+                "fixture",
+                "antigravity",
+                "session",
+                write,
+                TokenBreakdown::default(),
+                0.0,
+            );
+            message.timestamp_is_inferred = true;
+            message.timestamp_evidence = TimestampEvidence::PossibleUntil(write);
+            let day = message.date.to_string();
+            let options = ReportOptions {
+                since: Some(day.clone()),
+                until: Some(day),
+                ..Default::default()
+            };
+
+            assert!(untimed_usage_overlaps(
+                &message,
+                &options,
+                &(write - 60_000..write - 1)
+            ));
+            assert!(!untimed_usage_overlaps(
+                &message,
+                &options,
+                &(write + 1..write + 60_000)
+            ));
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_use_warp_and_zed_lifetimes_for_coverage() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let day = "2026-05-02";
+            let synced_at = "2026-05-02T09:00:00Z";
+
+            let warp = client_scan_root(home.path(), ClientId::Warp);
+            std::fs::create_dir_all(&warp).unwrap();
+            for (filename, data) in [
+                (
+                    "usage.account.json",
+                    serde_json::json!({
+                        "syncedAt": synced_at,
+                        "usage": {"requestsUsed": 11, "spendCents": 450}
+                    }),
+                ),
+                (
+                    "usage.workspace.json",
+                    serde_json::json!({
+                        "syncedAt": synced_at,
+                        "workspaces": [{"id": "workspace", "name": "Fixture", "requestsUsed": 7}]
+                    }),
+                ),
+            ] {
+                std::fs::write(warp.join(filename), data.to_string()).unwrap();
+            }
+
+            let zed_path = client_scan_root(home.path(), ClientId::Zed);
+            std::fs::create_dir_all(zed_path.parent().unwrap()).unwrap();
+            let zed = create_zed_sqlite_db(&zed_path);
+            insert_zed_thread(&zed, "thread", "claude-sonnet-4-5");
+            zed.execute_batch(
+                "ALTER TABLE threads ADD COLUMN created_at TEXT;
+                 UPDATE threads SET created_at = '2026-05-02T08:00:00Z',
+                                    updated_at = '2026-05-02T09:00:00Z';",
+            )
+            .unwrap();
+            drop(zed);
+
+            let bound = |hour| {
+                let timestamp =
+                    chrono::DateTime::parse_from_rfc3339(&format!("{day}T{hour}:00:00Z"))
+                        .unwrap()
+                        .timestamp_millis();
+                Some(format!("@{timestamp}"))
+            };
+            let mut windows: Vec<_> = [
+                ("before", "06", "07"),
+                ("overlap", "08", "10"),
+                ("after", "12", "13"),
+            ]
+            .into_iter()
+            .map(|(name, start, end)| ReportWindow {
+                name: name.into(),
+                since: bound(start),
+                until: bound(end),
+            })
+            .collect();
+            windows.push(ReportWindow {
+                name: "calendar".into(),
+                since: Some(day.into()),
+                until: Some(day.into()),
+            });
+            let rt = runtime();
+            for (client, messages, input, coverage) in [
+                ("warp", 18, 0, [true, true, false]),
+                ("zed", 1, 42, [false, true, false]),
+            ] {
+                let mut opts = options(
+                    home.path(),
+                    "UTC",
+                    GroupBy::ClientSession,
+                    WorktreeRollup::Separate,
+                    (None, None, None),
+                );
+                opts.clients = Some(vec![client.into()]);
+                for phase in ["cold", "warm"] {
+                    let result = rt
+                        .block_on(get_model_reports_v2(opts.clone(), &windows))
+                        .unwrap();
+                    for (report, incomplete) in result.iter().zip(coverage) {
+                        assert!(report.report.entries.is_empty(), "{client} {phase}");
+                        let activity = report.timed_activity.as_ref().unwrap();
+                        assert!(activity.hourly.is_empty(), "{client} {phase}");
+                        assert_eq!(activity.incomplete, incomplete, "{client} {phase}");
+                    }
+                    assert_eq!(
+                        result[3].report.total_messages, messages,
+                        "{client} {phase}"
+                    );
+                    assert_eq!(result[3].report.total_input, input, "{client} {phase}");
                 }
             }
         }
