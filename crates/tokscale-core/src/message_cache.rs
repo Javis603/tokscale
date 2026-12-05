@@ -329,6 +329,22 @@ pub(crate) enum FingerprintStatus {
 }
 
 impl SourceFingerprint {
+    pub(crate) fn mark_ambiguous_timestamps(&self, messages: &mut [UnifiedMessage]) {
+        // Older file parsers fall back to mtime without recording provenance.
+        // A match is ambiguous unless the parser tracks event timing explicitly.
+        let mtime = (self.modified_ns / 1_000_000) as i64;
+        for message in messages {
+            if message.timestamp == mtime
+                && !matches!(
+                    message.client.as_str(),
+                    "codex" | "gemini" | "commandcode" | "amp" | "aside" | "kiro"
+                )
+            {
+                message.timestamp_is_inferred = true;
+            }
+        }
+    }
+
     pub(crate) fn from_path(path: &Path) -> Option<Self> {
         Self::from_path_with_related(path, std::iter::empty())
     }
@@ -2160,7 +2176,7 @@ fn parser_version(client: ClientId) -> u32 {
         return version;
     }
     match client {
-        ClientId::Aside => 1,
+        ClientId::Aside => 2,
         // v1->v2 (#1285): compressed OpenClaw archives were scanned as plain
         // JSONL and cached as empty. Their bytes do not change when decoding is
         // fixed, so only the parser version can retire those entries.
@@ -2524,11 +2540,11 @@ fn parser_version(client: ClientId) -> u32 {
         // byte-identical before and after, so only this bump discards the v1
         // rows still holding a provider-reported zero.
         // v2->v3: preserve prefixed raw model identities for custom pricing.
-        ClientId::Fx => 3,
+        ClientId::Fx => 4,
         // v1->v2: `amp threads export` payloads carry a per-message
         // `usage.timestamp`. Reparse old rows so those messages move off the
         // synthesized `created + messageId * 1000` time onto their real day.
-        ClientId::Amp => 2,
+        ClientId::Amp => 3,
         // These clients parse independent formats. Repeating
         // version numbers across independent parsers is harmless -- every cache
         // identity is namespaced by `client.as_str()` first, so one client's
@@ -2540,7 +2556,8 @@ fn parser_version(client: ClientId) -> u32 {
         // `define_clients!` fails compilation here until the client is
         // either added to a shared family (its version then derives from
         // the family's driver base) or given an explicit independent arm.
-        ClientId::Gemini => 1,
+        // v2 preserves file-time fallback provenance for timestamp windows.
+        ClientId::Gemini => 2,
         // v1->v2: split the cached prefix out of `promptTokenCount`, and the
         // reasoning out of `candidatesTokenCount` when the recorded total
         // shows it inside. Unchanged transcripts must not replay the old
@@ -2562,7 +2579,8 @@ fn parser_version(client: ClientId) -> u32 {
         ClientId::Trae => 1,
         ClientId::Warp => 1,
         ClientId::Gjc => 1,
-        ClientId::CommandCode => 1,
+        // v2 preserves file-time fallback provenance for timestamp windows.
+        ClientId::CommandCode => 2,
         // v1->v2: reads the 1-hour cache-write bucket into `cache_write_1h`.
         ClientId::Augment => 2,
         // v1->v2: reads the 1-hour cache-write bucket into `cache_write_1h`.
@@ -2707,8 +2725,8 @@ pub(crate) struct CachedSourceEntry {
     pub messages: Vec<UnifiedMessage>,
     /// Namespace-specific indices that have to survive with the message vector.
     ///
-    /// For Codex these identify fallback-timestamp messages. For Claude they
-    /// identify messages retained after the live transcript stopped containing
+    /// For Codex and ordinary file parsers these identify fallback-timestamp
+    /// messages. For Claude they identify messages retained after the live transcript stopped containing
     /// them, plus a trailing [`CLAUDE_RETENTION_PROVENANCE_MARKER`]. Claude
     /// never used this vector before retention provenance, so the second
     /// interpretation preserves the existing bincode layout and avoids a
@@ -2872,6 +2890,7 @@ impl From<LegacyUnifiedMessageV7> for UnifiedMessage {
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
             machine_label: None,
+            timestamp_is_inferred: false,
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
             billing_identity: crate::sessions::BillingIdentity::Unknown,
@@ -2969,6 +2988,7 @@ impl From<LegacyUnifiedMessageV8> for UnifiedMessage {
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
             machine_label: None,
+            timestamp_is_inferred: false,
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
             billing_identity: crate::sessions::BillingIdentity::Unknown,
@@ -3064,6 +3084,7 @@ impl From<LegacyUnifiedMessageV9> for UnifiedMessage {
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
             machine_label: None,
+            timestamp_is_inferred: false,
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
             billing_identity: crate::sessions::BillingIdentity::Unknown,
@@ -3234,6 +3255,7 @@ impl From<LegacyUnifiedMessageV10> for UnifiedMessage {
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
             machine_label: None,
+            timestamp_is_inferred: false,
             billing_identity: crate::sessions::BillingIdentity::Unknown,
             pricing_model_id: None,
             estimate_status: crate::sessions::EstimateStatus::Unpriced,
@@ -4741,7 +4763,7 @@ fn validate_shard_entries(
     identity: CacheIdentity,
     path: &Path,
 ) -> ShardReadStatus {
-    let (entries, migrated) = match status {
+    let (mut entries, migrated) = match status {
         ShardReadStatus::Loaded(entries) => (entries, false),
         ShardReadStatus::Migrated(entries) => (entries, true),
         status => return status,
@@ -4777,6 +4799,18 @@ fn validate_shard_entries(
                 "Claude retained-history index is out of bounds for {}",
                 entry.path.to_path_buf().display()
             ));
+        }
+    }
+    for entry in &mut entries {
+        if !entry.is_claude_namespace() {
+            for index in &entry.fallback_timestamp_indices {
+                if let Some(message) = entry.messages.get_mut(*index) {
+                    message.timestamp_is_inferred = true;
+                }
+            }
+            entry
+                .fingerprint
+                .mark_ambiguous_timestamps(&mut entry.messages);
         }
     }
     if migrated {
@@ -8319,7 +8353,7 @@ mod tests {
             assert!(cache.get(current_identity, source.path()).is_none());
             assert_eq!(SourceFingerprint::from_path(source.path()).unwrap(), fingerprint);
 
-            let rebuilt = match client {
+            let mut rebuilt = match client {
                 ClientId::PrimeAgent => crate::sessions::prime_agent::parse_prime_agent_file(source.path()),
                 ClientId::Reasonix => crate::sessions::reasonix::parse_reasonix_file(source.path()),
                 _ => unreachable!(),
@@ -8340,6 +8374,10 @@ mod tests {
             let warm = SourceMessageCache::load();
             let cached = warm.get(current_identity, source.path()).unwrap();
             assert_eq!(cached.parser_version, expected_current_version);
+            // The Prime fixture supplies no event timestamp, so the cache
+            // recognizes its file-time fallback even though this parser does
+            // not expose provenance.
+            rebuilt[0].timestamp_is_inferred = client == ClientId::PrimeAgent;
             assert_eq!(cached.messages, rebuilt);
         }
     }
@@ -11481,7 +11519,7 @@ mod tests {
             SourceFingerprint::check_fx_path_samples_only(&usage_path, Some(&legacy)),
             Some(FingerprintStatus::Changed(_))
         ));
-        assert_eq!(parser_version(ClientId::Fx), 3);
+        assert_eq!(parser_version(ClientId::Fx), 4);
     }
 
     #[test]
@@ -11490,8 +11528,9 @@ mod tests {
         // before and after the parser stopped stamping its absence as a
         // provider-reported $0.00, so the fingerprint keeps matching and only
         // this bump discards the v1 rows still holding the authoritative zero.
-        // Generation 3 also rebuilds v2 rows missing the prefixed raw model key.
-        assert_eq!(parser_version(ClientId::Fx), 3);
+        // Generation 3 rebuilds v2 rows missing the prefixed raw model key.
+        // Generation 4 records that FX snapshots lack exact event timing.
+        assert_eq!(parser_version(ClientId::Fx), 4);
     }
 
     #[test]

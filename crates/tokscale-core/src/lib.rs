@@ -2413,6 +2413,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         for index in fallback_timestamp_indices {
             if let Some(message) = messages.get_mut(*index) {
                 message.set_timestamp(fallback_timestamp);
+                message.timestamp_is_inferred = true;
             }
         }
         refresh_and_price_sieved(&mut messages, pricing, price_window);
@@ -2755,6 +2756,16 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 }
             }
         }
+        let inferred_indices = if matches!(history, HistoryRetention::LiveFileOnly) {
+            fingerprint.mark_ambiguous_timestamps(&mut messages);
+            messages
+                .iter()
+                .enumerate()
+                .filter_map(|(index, message)| message.timestamp_is_inferred.then_some(index))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let cache_entry = if messages.is_empty() || !cacheable {
             None
         } else {
@@ -2764,7 +2775,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     path,
                     fingerprint,
                     messages.clone(),
-                    Vec::new(),
+                    inferred_indices,
                     None,
                 ),
                 HistoryRetention::RetainObserved { .. } => {
@@ -7368,7 +7379,7 @@ impl ReportWindow {
         let timestamp = |bound: Option<&str>| {
             let millis = bound?.parse::<i64>().ok()?;
             chrono::DateTime::from_timestamp_millis(millis)?;
-            (millis > 0).then_some(millis)
+            Some(millis)
         };
         match (timestamp(since), timestamp(until)) {
             (Some(start), Some(end)) if start < end => Ok(Some(start..end)),
@@ -7382,6 +7393,7 @@ impl ReportWindow {
 
 fn has_exact_accounting_timestamp(message: &UnifiedMessage) -> bool {
     if message.timestamp <= 0
+        || message.timestamp_is_inferred
         || recovery::is_daily(message)
         || claude_desktop::is_undated_balance(message)
     {
@@ -7443,28 +7455,33 @@ fn untimed_usage_overlaps(
 }
 
 fn timed_report_active_time(messages: &[UnifiedMessage], bounds: &std::ops::Range<i64>) -> i64 {
+    let gap = sessionize::DEFAULT_IDLE_GAP_MS;
     let mut interner = sessionize::SpanInterner::default();
+    // An event just outside the window can meet an event inside it under
+    // the idle-gap rule. Keep that context before clipping merged intervals.
     let spans = messages
         .iter()
         .filter_map(|message| {
-            if message.timestamp >= bounds.end
+            if message.timestamp >= bounds.end.saturating_add(gap)
                 || message
                     .timestamp
                     .saturating_add(message.duration_ms.unwrap_or(0).max(0))
-                    < bounds.start
+                    < bounds.start.saturating_sub(gap)
                 || !has_exact_accounting_timestamp(message)
             {
                 return None;
             }
-            let mut span = sessionize::SessionSpan::from_message(message, &mut interner);
-            span.start_ts = span.start_ts.max(bounds.start);
-            span.end_ts = span.end_ts.min(bounds.end);
-            Some(span)
+            Some(sessionize::SessionSpan::from_message(
+                message,
+                &mut interner,
+            ))
         })
         .collect::<Vec<_>>();
-    sessionize::sessionize_spans(&spans, &interner, sessionize::DEFAULT_IDLE_GAP_MS)
+    sessionize::sessionize_spans(&spans, &interner, gap)
         .iter()
-        .map(|interval| interval.active_duration_ms)
+        .map(|interval| {
+            (interval.end_ts.min(bounds.end) - interval.start_ts.max(bounds.start)).max(0)
+        })
         .sum()
 }
 
@@ -11384,6 +11401,7 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         hermes_last_active_ms: None,
         claude_entry_uuid: Default::default(),
         machine_label: None,
+        timestamp_is_inferred: false,
     }
 }
 
@@ -36642,6 +36660,68 @@ mod tests {
         }
 
         #[test]
+        #[serial]
+        fn timestamp_windows_keep_gemini_file_time_out_after_a_cache_hit() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let source_home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let chats = source_home.path().join(".gemini/tmp/project/chats");
+            std::fs::create_dir_all(&chats).unwrap();
+            let file = chats.join("session.jsonl");
+            std::fs::write(
+                &file,
+                concat!(
+                    "{\"type\":\"init\",\"model\":\"gemini-2.5-pro\",\"session_id\":\"fixture\"}\n",
+                    "{\"type\":\"gemini\",\"timestamp\":\"2026-05-02T00:00:00Z\",\"tokens\":{\"input\":30}}\n",
+                    "{\"type\":\"gemini\",\"tokens\":{\"input\":70}}\n"
+                ),
+            ).unwrap();
+            let start = chrono::DateTime::parse_from_rfc3339("2026-05-02T00:00:00Z")
+                .unwrap()
+                .timestamp_millis();
+            let file_time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(start as u64);
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(file_time))
+                .unwrap();
+            let mut opts = options(
+                source_home.path(),
+                "UTC",
+                GroupBy::ClientSession,
+                WorktreeRollup::Separate,
+                (None, None, None),
+            );
+            opts.clients = Some(vec!["gemini".to_string()]);
+            let windows = [
+                ReportWindow {
+                    name: "timed".into(),
+                    since: Some(format!("@{start}")),
+                    until: Some(format!("@{}", start + 86_400_000)),
+                },
+                ReportWindow {
+                    name: "today".into(),
+                    since: Some("2026-05-02".into()),
+                    until: Some("2026-05-02".into()),
+                },
+            ];
+            let rt = runtime();
+            for phase in ["cold", "warm"] {
+                let result = rt
+                    .block_on(get_model_reports_v2(opts.clone(), &windows))
+                    .unwrap();
+                assert_eq!(result[0].report.total_input, 30, "{phase}");
+                assert!(
+                    result[0].timed_activity.as_ref().unwrap().incomplete,
+                    "{phase}"
+                );
+                assert_eq!(result[1].report.total_input, 100, "{phase}");
+            }
+        }
+
+        #[test]
         fn timestamp_window_clips_active_spans_at_both_edges() {
             let start = 1_772_887_200_000;
             let end = start + 86_400_000;
@@ -36666,6 +36746,33 @@ mod tests {
             assert_eq!(
                 super::super::timed_report_active_time(&messages, &(start..end)),
                 90_000
+            );
+        }
+
+        #[test]
+        fn timestamp_window_keeps_continuous_activity_across_both_boundaries() {
+            let start = 1_772_887_200_000;
+            let end = start + 86_400_000;
+            let point = |timestamp| {
+                UnifiedMessage::new(
+                    "claude",
+                    "claude-sonnet-4-5",
+                    "anthropic",
+                    "session",
+                    timestamp,
+                    TokenBreakdown::default(),
+                    0.0,
+                )
+            };
+            let messages = [
+                point(start - 60_000),
+                point(start + 60_000),
+                point(end - 60_000),
+                point(end + 60_000),
+            ];
+            assert_eq!(
+                super::super::timed_report_active_time(&messages, &(start..end)),
+                120_000
             );
         }
 

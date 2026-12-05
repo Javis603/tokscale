@@ -159,6 +159,10 @@ pub struct UnifiedMessage {
     pub workspace_key: Option<SharedStr>,
     pub workspace_label: Option<SharedStr>,
     pub timestamp: i64,
+    /// The timestamp is a source fallback usable for calendar reports only.
+    /// File caches persist the matching row index beside their messages.
+    #[serde(skip)]
+    pub timestamp_is_inferred: bool,
     pub date: SharedStr,
     pub tokens: TokenBreakdown,
     /// Qoder Gemini prompt before its cache split. Kept in source caches so
@@ -590,6 +594,7 @@ impl UnifiedMessage {
             copilot_context: None,
             hermes_last_active_ms: None,
             machine_label: None,
+            timestamp_is_inferred: false,
             claude_entry_uuid: ClaudeEntryUuid::Unknown,
             billing_identity: BillingIdentity::Unknown,
             pricing_model_id: None,

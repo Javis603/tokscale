@@ -999,6 +999,7 @@ mod tests {
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
             machine_label: None,
+            timestamp_is_inferred: false,
         }
     }
 
@@ -1678,6 +1679,7 @@ mod tests {
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
             machine_label: None,
+            timestamp_is_inferred: false,
             duration_ms: None,
             performance_timing: None,
         }

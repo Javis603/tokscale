@@ -364,6 +364,7 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
             machine_label: None,
+            timestamp_is_inferred: true,
         });
     }
 
@@ -419,6 +420,7 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
                 hermes_last_active_ms: None,
                 claude_entry_uuid: Default::default(),
                 machine_label: None,
+                timestamp_is_inferred: true,
             });
         }
     }

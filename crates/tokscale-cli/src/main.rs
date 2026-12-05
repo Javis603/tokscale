@@ -10368,6 +10368,34 @@ mod tests {
     }
 
     #[test]
+    fn report_windows_parse_half_open_epoch_millis() {
+        let windows = report_windows_for(&[
+            "tokscale",
+            "--json",
+            "--window",
+            "epoch:@-1000:@0",
+            "--window",
+            "day:@1767225600000:@1767312000000",
+        ])
+        .unwrap();
+        assert_eq!(windows[0].timestamp_bounds().unwrap(), Some(-1000..0));
+        assert_eq!(
+            windows[1].timestamp_bounds().unwrap(),
+            Some(1767225600000..1767312000000)
+        );
+        for value in [
+            "mixed:2026-01-01:@1767312000000",
+            "open:@1767225600000:",
+            "empty:@0:@0",
+        ] {
+            assert!(
+                report_windows_for(&["tokscale", "--json", "--window", value]).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn report_windows_reject_malformed_or_ambiguous_values() {
         for value in [
             "today",

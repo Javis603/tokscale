@@ -40,6 +40,7 @@ impl From<TimingMessage> for UnifiedMessage {
             workspace_key: message.workspace_key.map(Into::into),
             workspace_label: message.workspace_label.map(Into::into),
             machine_label: None,
+            timestamp_is_inferred: false,
             timestamp: message.timestamp,
             date: message.date.into(),
             tokens: message.tokens,
@@ -136,6 +137,7 @@ impl From<BillingMessage> for UnifiedMessage {
             workspace_key: message.workspace_key.map(Into::into),
             workspace_label: message.workspace_label.map(Into::into),
             machine_label: None,
+            timestamp_is_inferred: false,
             timestamp: message.timestamp,
             date: message.date.into(),
             tokens: message.tokens,
@@ -312,7 +314,13 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("legacy.bin");
             std::fs::write(&path, bytes).unwrap();
-            let identity = CacheIdentity::for_client(client);
+            // These released Amp fixtures predate the event-timing provenance
+            // generation. Test decoding at their original parser version.
+            let identity = if client == ClientId::Amp {
+                CacheIdentity::for_client_at_version(client, 2)
+            } else {
+                CacheIdentity::for_client(client)
+            };
             let status = read_shard(&path, identity);
             let ShardReadStatus::Migrated(entries) = status else {
                 panic!("{} generation {generation} must migrate", client.as_str());
