@@ -36709,6 +36709,96 @@ mod tests {
 
         #[test]
         #[serial]
+        fn timestamp_windows_recover_claude_timing_from_another_transcript() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let ms = |timestamp| {
+                chrono::DateTime::parse_from_rfc3339(timestamp)
+                    .unwrap()
+                    .timestamp_millis()
+            };
+            let project = client_scan_root(home.path(), ClientId::Claude).join("timed");
+            std::fs::create_dir_all(&project).unwrap();
+            let first_path = project.join("a-session.jsonl");
+            let first = r#"{"type":"assistant","requestId":"req_copy","message":{"id":"msg_copy","model":"claude-sonnet-4-5","usage":{"input_tokens":40,"output_tokens":1,"iterations":[{"type":"advisor_message","model":"claude-opus-4-5","input_tokens":7}]}}}"#;
+            std::fs::write(&first_path, format!("{first}\n")).unwrap();
+            let file_time = ms("2026-07-04T12:00:00Z");
+            std::fs::File::options()
+                .write(true)
+                .open(&first_path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_millis(file_time as u64),
+                ))
+                .unwrap();
+
+            let start = ms("2026-07-02T12:00:00Z");
+            let prompt = r#"{"type":"user","timestamp":"2026-07-02T12:00:00Z","message":{"content":"Hello"}}"#;
+            let response = claude_line("2026-07-02T12:00:02Z", "copy", "claude-sonnet-4-5", 40, 8);
+            std::fs::write(
+                project.join("b-session.jsonl"),
+                format!("{prompt}\n{response}"),
+            )
+            .unwrap();
+
+            let windows = [
+                ReportWindow {
+                    name: "event".into(),
+                    since: Some(format!("@{start}")),
+                    until: Some(format!("@{}", start + 1500)),
+                },
+                ReportWindow {
+                    name: "calendar-winner".into(),
+                    since: Some("2026-07-04".into()),
+                    until: Some("2026-07-04".into()),
+                },
+                ReportWindow {
+                    name: "calendar-copy".into(),
+                    since: Some("2026-07-02".into()),
+                    until: Some("2026-07-02".into()),
+                },
+            ];
+            let mut opts = options(
+                home.path(),
+                "UTC",
+                GroupBy::ClientSession,
+                WorktreeRollup::Separate,
+                (None, None, None),
+            );
+            opts.clients = Some(vec!["claude".into()]);
+            let rt = runtime();
+            for phase in ["cold", "warm"] {
+                let result = rt
+                    .block_on(get_model_reports_v2(opts.clone(), &windows))
+                    .unwrap();
+                for index in [0, 1] {
+                    assert_eq!(result[index].report.total_input, 47, "{phase}");
+                    assert_eq!(result[index].report.total_output, 8, "{phase}");
+                    assert_eq!(result[index].report.total_messages, 1, "{phase}");
+                    assert_eq!(
+                        result[index].report.sessions[0].session_id, "a-session",
+                        "{phase}"
+                    );
+                }
+                assert_eq!(
+                    result[0].report.sessions[0].first_active_ms, start,
+                    "{phase}"
+                );
+                assert_eq!(
+                    result[1].report.sessions[0].first_active_ms, file_time,
+                    "{phase}"
+                );
+                let activity = result[0].timed_activity.as_ref().unwrap();
+                assert_eq!(activity.active_time_ms, 1500, "{phase}");
+                assert!(!activity.incomplete, "{phase}");
+                assert!(result[2].report.entries.is_empty(), "{phase}");
+            }
+        }
+
+        #[test]
+        #[serial]
         fn timestamp_windows_use_goose_ledger_and_recovered_claude_stream_times() {
             let cache_home = tempfile::TempDir::new().unwrap();
             let home = tempfile::TempDir::new().unwrap();

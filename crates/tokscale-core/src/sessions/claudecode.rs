@@ -1386,10 +1386,17 @@ pub(crate) fn reconcile_advisor_metadata(messages: &mut [UnifiedMessage]) -> Vec
             }
             // Earlier streaming copies may have emitted this advisor before
             // the parent had a recorded time.
-            if messages[index].timestamp_is_inferred {
+            if messages[index].event_timestamp().is_none() {
                 if let Some(timestamp) = messages[parent_index].event_timestamp() {
-                    messages[index].set_timestamp(timestamp);
-                    messages[index].timestamp_is_inferred = false;
+                    if let super::TimestampEvidence::RecordedCopy(_) =
+                        messages[parent_index].timestamp_evidence
+                    {
+                        messages[index].timestamp_evidence =
+                            super::TimestampEvidence::RecordedCopy(timestamp);
+                    } else {
+                        messages[index].set_timestamp(timestamp);
+                        messages[index].timestamp_is_inferred = false;
+                    }
                     row_changed = true;
                 }
             }
@@ -1671,6 +1678,13 @@ pub(crate) fn merge_message_completeness(
         .max(candidate.tokens.cache_write_1h)
         .min(existing.tokens.cache_write);
     existing.tokens.reasoning = existing.tokens.reasoning.max(candidate.tokens.reasoning);
+    // Copies share a stable response key even when their counters differ.
+    // Recover the event time while leaving the selected calendar row in place.
+    if existing.event_timestamp().is_none() {
+        if let Some(timestamp) = candidate.event_timestamp() {
+            existing.timestamp_evidence = super::TimestampEvidence::RecordedCopy(timestamp);
+        }
+    }
     existing.duration_ms = match (existing.duration_ms, candidate.duration_ms) {
         (Some(left), Some(right)) => Some(left.max(right)),
         (None, right) => right,
