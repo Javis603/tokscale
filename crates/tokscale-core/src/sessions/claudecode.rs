@@ -1296,7 +1296,7 @@ fn parse_claude_lines(
         provider_confidences.push(provider_confidence);
     }
 
-    reconcile_advisor_billing(&mut messages);
+    reconcile_advisor_metadata(&mut messages);
     for message in messages.iter_mut().skip(fresh_from) {
         if message.claude_entry_uuid == crate::sessions::ClaudeEntryUuid::Unknown {
             message.claude_entry_uuid = crate::sessions::ClaudeEntryUuid::Absent;
@@ -1363,8 +1363,8 @@ fn parse_claude_lines(
 /// Reconcile supplementary advisor rows after parents have finished merging.
 /// Stable keys preserve this relationship across streaming, retained history,
 /// checkpoint resumes, and cross-file deduplication. Return changed rows so a
-/// caller holding estimated costs can reprice them against the final channel.
-pub(crate) fn reconcile_advisor_billing(messages: &mut [UnifiedMessage]) -> Vec<usize> {
+/// caller can reprice them or invalidate a checkpoint holding the old metadata.
+pub(crate) fn reconcile_advisor_metadata(messages: &mut [UnifiedMessage]) -> Vec<usize> {
     let parents = claude_dedup_index(messages);
     let mut changed = Vec::new();
     for index in 0..messages.len() {
@@ -1379,8 +1379,21 @@ pub(crate) fn reconcile_advisor_billing(messages: &mut [UnifiedMessage]) -> Vec<
         if let Some(parent_index) =
             parent_index.filter(|&parent_index| messages[parent_index].message_count > 0)
         {
+            let mut row_changed = false;
             if messages[index].billing_identity != messages[parent_index].billing_identity {
                 messages[index].billing_identity = messages[parent_index].billing_identity.clone();
+                row_changed = true;
+            }
+            // Earlier streaming copies may have emitted this advisor before
+            // the parent had a recorded time.
+            if messages[index].timestamp_is_inferred {
+                if let Some(timestamp) = messages[parent_index].event_timestamp() {
+                    messages[index].set_timestamp(timestamp);
+                    messages[index].timestamp_is_inferred = false;
+                    row_changed = true;
+                }
+            }
+            if row_changed {
                 changed.push(index);
             }
         }
@@ -1598,8 +1611,12 @@ fn merge_claude_duplicate(
     // total. The invariant is restored once per file after duplicate assembly.
     t.cache_write_1h = t.cache_write_1h.max(usage.cache_write_1h_raw());
 
-    if let Some(timestamp_ms) = parsed_timestamp {
-        if timestamp_ms >= existing.timestamp {
+    if let Some(timestamp_ms) = parsed_timestamp.filter(|&timestamp| timestamp > 0) {
+        if existing.timestamp_is_inferred {
+            // Replace the file-time anchor with the first recorded timestamp.
+            existing.set_timestamp(timestamp_ms);
+            existing.timestamp_is_inferred = false;
+        } else if timestamp_ms >= existing.timestamp {
             let new_duration = timestamp_ms.saturating_sub(existing.timestamp);
             if new_duration > 0 {
                 // Duplicates can arrive out of order (e.g. late-processed
@@ -4707,7 +4724,7 @@ mod advisor_usage_tests {
             let original = advisor.clone();
             let mut messages = vec![parent, advisor];
             messages[0].dedup_key = Some("msg:req".into());
-            assert!(reconcile_advisor_billing(&mut messages).is_empty());
+            assert!(reconcile_advisor_metadata(&mut messages).is_empty());
             assert_eq!(messages[1], original);
         }
     }

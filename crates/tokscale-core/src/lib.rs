@@ -2322,7 +2322,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         let is_claude = cached.is_claude_namespace();
         let mut messages = cached.messages;
         if is_claude {
-            sessions::claudecode::reconcile_advisor_billing(&mut messages);
+            sessions::claudecode::reconcile_advisor_metadata(&mut messages);
         }
         apply_pricing_to_messages(&mut messages, pricing);
         messages
@@ -2771,7 +2771,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     );
                 }
                 if identity == message_cache::CacheIdentity::for_client(ClientId::Claude) {
-                    let changed = sessions::claudecode::reconcile_advisor_billing(&mut messages);
+                    let changed = sessions::claudecode::reconcile_advisor_metadata(&mut messages);
                     // Retained tail rows are outside the parser checkpoint.
                     // Only a changed live prefix requires a fresh full parse.
                     if changed.iter().any(|&index| index < live_message_count) {
@@ -4194,7 +4194,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             apply_pricing_if_available(message, pricing);
         }
     }
-    for index in sessions::claudecode::reconcile_advisor_billing(&mut claude_messages) {
+    for index in sessions::claudecode::reconcile_advisor_metadata(&mut claude_messages) {
         apply_pricing_if_available(&mut claude_messages[index], pricing);
     }
     claude_turns.resolve_legacy_rows(scan_result.get(ClientId::Claude), &claude_home);
@@ -7431,11 +7431,9 @@ fn exact_accounting_timestamp(message: &UnifiedMessage) -> Option<i64> {
         return None;
     }
     let timestamp = message.event_timestamp()?;
-    let key = message.dedup_key.as_deref().unwrap_or_default();
     let exact = match message.client.as_str() {
         "cursor" => !sessions::cursor::is_day_only_usage(message),
         "kiro" => sessions::kiro::has_event_timestamp(message),
-        "goose" => key != message.session_id.as_str(),
         "hermes" => sessions::hermes::message_logged_day(message).is_some(),
         // The Capy endpoint provides whole buckets, without event timestamps.
         "capy" => false,
@@ -9456,7 +9454,7 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     if include_all || clients.iter().any(|client| client == "claude") {
         claude_desktop::read(Path::new(&home_dir)).merge_into(&mut claude_messages);
     }
-    sessions::claudecode::reconcile_advisor_billing(&mut claude_messages);
+    sessions::claudecode::reconcile_advisor_metadata(&mut claude_messages);
     claude_turns.resolve_legacy_rows(scan_result.get(ClientId::Claude), &claude_home);
     let claude_msgs: Vec<_> = claude_messages.iter().map(unified_to_parsed).collect();
     // Advisor calls and undated Desktop balances add usage, not extra replies.
@@ -36706,6 +36704,95 @@ mod tests {
                     ))
                     .unwrap();
                 assert_eq!(reports[0].report.total_input, 100, "{phase}");
+            }
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_use_goose_ledger_and_recovered_claude_stream_times() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+
+            let database = client_scan_root(home.path(), ClientId::Goose);
+            std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+            let conn = rusqlite::Connection::open(database).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, model_config_json TEXT, provider_name TEXT,
+                    created_at TEXT, updated_at TEXT, total_tokens INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                    accumulated_total_tokens INTEGER, accumulated_input_tokens INTEGER, accumulated_output_tokens INTEGER);
+                 CREATE TABLE usage_ledger (
+                    id INTEGER PRIMARY KEY, session_id TEXT, created_timestamp INTEGER, model TEXT,
+                    input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER, cost_source TEXT);
+                 INSERT INTO sessions VALUES
+                    ('goose-session', '{\"model_name\":\"claude-sonnet-4-5\"}', 'anthropic',
+                     '2026-07-01T12:00:00Z', '2026-07-02 12:30:00', 100, 100, 0, 100, 100, 0);
+                 INSERT INTO usage_ledger VALUES
+                    (1, 'goose-session', 1782993600, 'claude-sonnet-4-5', 30, 0, 30, 'estimated');",
+            ).unwrap();
+            drop(conn);
+
+            let project = client_scan_root(home.path(), ClientId::Claude).join("timed");
+            std::fs::create_dir_all(&project).unwrap();
+            let completion = "2026-07-02T12:00:00Z";
+            let first = r#"{"type":"assistant","requestId":"req_stream","message":{"id":"msg_stream","model":"claude-sonnet-4-5","usage":{"input_tokens":40,"output_tokens":1,"iterations":[{"type":"advisor_message","model":"claude-opus-4-5","input_tokens":7}]}}}"#;
+            let recorded = claude_line(completion, "stream", "claude-sonnet-4-5", 40, 5);
+            let later = claude_line("2026-07-02T12:01:00Z", "stream", "claude-sonnet-4-5", 40, 8);
+            std::fs::write(
+                project.join("session.jsonl"),
+                format!("{first}\n{recorded}{later}"),
+            )
+            .unwrap();
+
+            let day = 86_400_000;
+            let creation = 1_782_907_200_000_i64;
+            let event = creation + day;
+            let windows = [
+                ("before-session", creation - day, creation),
+                ("recorded-events", event, event + 1),
+                ("later", event + day, event + day * 2),
+            ]
+            .map(|(name, start, end)| ReportWindow {
+                name: name.into(),
+                since: Some(format!("@{start}")),
+                until: Some(format!("@{end}")),
+            });
+            let mut opts = options(
+                home.path(),
+                "UTC",
+                GroupBy::ClientSession,
+                WorktreeRollup::Separate,
+                (None, None, None),
+            );
+            opts.clients = Some(vec!["claude".into(), "goose".into()]);
+            let rt = runtime();
+            for phase in ["cold", "warm"] {
+                let result = rt
+                    .block_on(get_model_reports_v2(opts.clone(), &windows))
+                    .unwrap();
+                assert!(
+                    !result[0].timed_activity.as_ref().unwrap().incomplete,
+                    "{phase}"
+                );
+                assert_eq!(
+                    result[1].report.total_input, 77,
+                    "{phase}: 30 Goose + 40 Claude + 7 advisor"
+                );
+                assert_eq!(
+                    result[1].report.total_output, 8,
+                    "{phase}: streaming maximum"
+                );
+                assert!(
+                    result[1].timed_activity.as_ref().unwrap().incomplete,
+                    "{phase}"
+                );
+                assert_eq!(result[2].report.total_input, 0, "{phase}");
+                assert!(
+                    !result[2].timed_activity.as_ref().unwrap().incomplete,
+                    "{phase}"
+                );
             }
         }
 

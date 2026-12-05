@@ -13,7 +13,7 @@
 use super::utils::{
     open_readonly_sqlite_snapshot, resolved_provider, sqlite_for_each_row_on, timestamp_secs_to_ms,
 };
-use super::UnifiedMessage;
+use super::{TimestampEvidence, UnifiedMessage};
 use crate::TokenBreakdown;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -57,7 +57,16 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         return Vec::new();
     };
 
-    let query = r#"
+    let has_updated_at = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'updated_at')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    let updated_at_column = if has_updated_at { "updated_at" } else { "NULL" };
+    let query = format!(
+        r#"
         SELECT
             id,
             model_config_json,
@@ -68,11 +77,13 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             output_tokens,
             accumulated_total_tokens,
             accumulated_input_tokens,
-            accumulated_output_tokens
+            accumulated_output_tokens,
+            {updated_at_column}
         FROM sessions
         WHERE model_config_json IS NOT NULL
           AND TRIM(model_config_json) != ''
-    "#;
+    "#,
+    );
     let ledger_query = r#"
         SELECT l.id, l.session_id, l.created_timestamp, l.model,
                l.input_tokens, l.output_tokens, l.total_tokens,
@@ -156,7 +167,7 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
 
     let subtract_ledger = ledger_scan.prepared();
 
-    sqlite_for_each_row_on(&conn, db_path, query, Some("Goose session"), &mut |row| {
+    sqlite_for_each_row_on(&conn, db_path, &query, Some("Goose session"), &mut |row| {
         let session_id: String = row.get(0)?;
         let model_config_json: Option<String> = row.get(1)?;
         let provider_name: Option<String> = row.get(2)?;
@@ -167,6 +178,7 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         let accumulated_total_tokens: Option<i64> = row.get(7)?;
         let accumulated_input_tokens: Option<i64> = row.get(8)?;
         let accumulated_output_tokens: Option<i64> = row.get(9)?;
+        let updated_at = row.get::<_, Option<String>>(10).ok().flatten();
 
         let Some(model_config) = model_config_json.as_ref() else {
             return Ok(());
@@ -243,6 +255,17 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             billing_provider.as_deref(),
             super::BillingIdentityOrigin::ExplicitRecord,
         );
+        // Goose updates this timestamp with the usage counters. Allow for
+        // SQLite's whole-second resolution when bounding the residual.
+        let latest = updated_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| value.len() > 10)
+            .map(|value| parse_created_at(value) as i64)
+            .filter(|&timestamp| timestamp > 0 && timestamp >= msg.timestamp)
+            .map_or(i64::MAX, |timestamp| timestamp.saturating_add(999));
+        msg.timestamp_is_inferred = true;
+        msg.timestamp_evidence = TimestampEvidence::PossibleUntil(latest);
         msg.dedup_key = Some(session_id);
         messages.push(msg);
         Ok(())
@@ -484,6 +507,11 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].dedup_key.as_deref(), Some("session-1"));
         assert_eq!(messages[0].timestamp, 1_782_909_296_000);
+        assert_eq!(messages[0].event_timestamp(), None);
+        assert_eq!(
+            messages[0].timestamp_evidence,
+            TimestampEvidence::PossibleUntil(i64::MAX)
+        );
         assert_eq!(
             (messages[0].tokens.input, messages[0].tokens.output),
             (200, 100)

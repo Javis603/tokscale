@@ -2731,7 +2731,8 @@ struct CacheShardKey {
 /// No generation marker is a real message index; the serialized layout is unchanged.
 // Generation 4 preserves record-over-session billing evidence when streamed
 // tool-result duplicates arrive in either order.
-const CLAUDE_RETAINED_PARSE_GENERATION: u32 = 4;
+// Generation 5 recovers event times from later streaming copies.
+const CLAUDE_RETAINED_PARSE_GENERATION: u32 = 5;
 const CLAUDE_RETENTION_PROVENANCE_MARKER: usize =
     usize::MAX - (CLAUDE_RETAINED_PARSE_GENERATION as usize - 1);
 
