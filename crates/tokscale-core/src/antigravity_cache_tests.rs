@@ -138,6 +138,165 @@ fn antigravity_db_cache_persists_before_family_dedup_and_matches_cold_scan() {
 
 #[test]
 #[serial_test::serial]
+fn timestamp_windows_borrow_recorded_time_from_antigravity_duplicate() {
+    let home = tempfile::TempDir::new().unwrap();
+    let mut env = cache_env(home.path());
+    env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+    let event_seconds = 1_781_502_653_i64;
+    let event = event_seconds * 1000;
+    let (_, cli) = database(home.path(), "antigravity-cli", "primary");
+    let usage = [number(2, 100), number(9, 20), blob(11, b"shared-response")].concat();
+    let inferred = blob(
+        1,
+        &[blob(4, &usage), blob(19, b"gemini-3-flash-a")].concat(),
+    );
+    cli.execute("UPDATE gen_metadata SET data = ?1", [&inferred])
+        .unwrap();
+    let created = blob(2, &number(1, event_seconds as u64 - 86_400));
+    cli.execute("UPDATE trajectory_metadata_blob SET data = ?1", [&created])
+        .unwrap();
+    drop(cli);
+    let (_, extension) = database(home.path(), "antigravity", "secondary");
+    drop(extension);
+
+    let opts = ReportOptions {
+        home_dir: Some(home.path().to_string_lossy().into_owned()),
+        clients: Some(vec![
+            "antigravity-cli".into(),
+            "antigravity-extension".into(),
+        ]),
+        group_by: GroupBy::ClientSession,
+        scanner_settings: scanner::ScannerSettings {
+            bucket_timezone: Some("UTC".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let calendar =
+        BucketTimezone::from_scanner_settings(&opts.scanner_settings).day_key(event - 86_400_000);
+    let windows = [
+        ReportWindow {
+            name: "timed".into(),
+            since: Some(format!("@{event}")),
+            until: Some(format!("@{}", event + 60_000)),
+        },
+        ReportWindow {
+            name: "original-day".into(),
+            since: Some(calendar.clone()),
+            until: Some(calendar),
+        },
+    ];
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for phase in ["cold", "warm"] {
+        let reports = runtime
+            .block_on(get_model_reports_v2(opts.clone(), &windows))
+            .unwrap();
+        let timed = reports[0].timed_activity.as_ref().unwrap();
+        assert_eq!(reports[0].report.total_input, 100, "{phase}");
+        assert_eq!(reports[0].report.total_messages, 1, "{phase}");
+        assert_eq!(timed.active_time_ms, 3000, "{phase}");
+        assert_eq!(
+            timed.hourly_tokens[&event]["antigravity-cli"].input, 100,
+            "{phase}"
+        );
+        assert!(!timed.incomplete, "{phase}");
+        assert_eq!(reports[1].report.total_input, 100, "{phase}");
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn timestamp_windows_keep_antigravity_db_fallbacks_out_on_warm_reads() {
+    let home = tempfile::TempDir::new().unwrap();
+    let mut env = cache_env(home.path());
+    env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+    let event_seconds = 1_781_502_653_i64;
+    let start = event_seconds * 1_000 - 60_000;
+    let created = blob(2, &number(1, event_seconds as u64 - 172_800));
+    let mut paths = Vec::new();
+    for (client, surface) in [
+        (ClientId::AntigravityCli, "antigravity-cli"),
+        (ClientId::AntigravityExtension, "antigravity"),
+    ] {
+        let (path, conn) = database(home.path(), surface, "fixture");
+        insert(&conn, 0, surface, 100);
+        let usage = [
+            number(2, 500),
+            blob(11, format!("{surface}-fallback").as_bytes()),
+        ]
+        .concat();
+        let row = blob(
+            1,
+            &[blob(4, &usage), blob(19, b"gemini-3-flash-a")].concat(),
+        );
+        conn.execute("INSERT INTO gen_metadata VALUES (1, ?1)", [row])
+            .unwrap();
+        conn.execute("UPDATE trajectory_metadata_blob SET data = ?1", [&created])
+            .unwrap();
+        drop(conn);
+        let source_write =
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(event_seconds as u64);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(source_write))
+            .unwrap();
+        paths.push((CacheIdentity::for_client(client), path));
+    }
+    let opts = ReportOptions {
+        home_dir: Some(home.path().to_string_lossy().into_owned()),
+        clients: Some(vec![
+            "antigravity-cli".into(),
+            "antigravity-extension".into(),
+        ]),
+        scanner_settings: scanner::ScannerSettings {
+            bucket_timezone: Some("UTC".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let windows = [
+        ReportWindow {
+            name: "timed".into(),
+            since: Some(format!("@{start}")),
+            until: Some(format!("@{}", start + 86_400_000)),
+        },
+        ReportWindow {
+            name: "all".into(),
+            since: None,
+            until: None,
+        },
+    ];
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for phase in ["cold", "warm"] {
+        let reports = runtime
+            .block_on(get_model_reports_v2(opts.clone(), &windows))
+            .unwrap();
+        assert_eq!(reports[0].report.total_input, 200, "{phase}");
+        assert!(
+            reports[0].timed_activity.as_ref().unwrap().incomplete,
+            "{phase}"
+        );
+        assert_eq!(reports[1].report.total_input, 1200, "{phase}");
+        let cache = SourceMessageCache::load();
+        for (identity, path) in &paths {
+            let cached = cache.get(*identity, path).unwrap();
+            assert_eq!(cached.fallback_timestamp_indices, vec![1], "{phase}");
+            assert!(!cached.messages[0].timestamp_is_inferred);
+            assert!(cached.messages[1].timestamp_is_inferred);
+        }
+    }
+}
+
+#[test]
+#[serial_test::serial]
 fn antigravity_db_cache_wal_updates_replace_old_rows_and_match_cold_scan() {
     let home = tempfile::TempDir::new().unwrap();
     let _env = cache_env(home.path());

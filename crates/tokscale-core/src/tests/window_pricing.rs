@@ -847,6 +847,61 @@ async fn recovery_archive_and_daily_floors_are_consistent_across_windows_and_cat
 
 #[tokio::test]
 #[serial_test::serial]
+async fn timestamp_window_prices_a_tencent_winner_after_borrowing_time() {
+    let cache_home = tempfile::TempDir::new().unwrap();
+    let home = tempfile::TempDir::new().unwrap();
+    let _cache_env = redirect_cache_home(cache_home.path());
+    let mut network = paths::test_env::EnvGuard::capture(&["TOKSCALE_PRICING_CACHE_ONLY"]);
+    network.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+    install_catalog(1.0);
+    let mut copy = serde_json::json!({
+        "type": "message", "role": "assistant", "status": "completed",
+        "id": "reply", "sessionId": "shared", "cwd": "fixture",
+        "providerData": { "messageId": "shared", "model": "gpt-5.4" },
+        "message": { "usage": { "input_tokens": 1024 } }
+    });
+    let inferred = copy.to_string();
+    copy["timestamp"] = DAY_MS.into();
+    let recorded = copy.to_string();
+    let windows = [crate::ReportWindow {
+        name: "timed".into(),
+        since: Some(format!("@{DAY_MS}")),
+        until: Some(format!("@{}", DAY_MS + 60_000)),
+    }];
+    for client in ["codebuddy", "workbuddy"] {
+        let first = write(
+            home.path(),
+            &format!(".{client}/projects/fixture/a.jsonl"),
+            &inferred,
+        );
+        write(
+            home.path(),
+            &format!(".{client}/projects/fixture/b.jsonl"),
+            &recorded,
+        );
+        std::fs::File::options()
+            .write(true)
+            .open(first)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_millis(OLD_MS as u64),
+            ))
+            .unwrap();
+        let selected = options(home.path(), &[client]);
+        for phase in ["cold", "warm"] {
+            let reports = crate::get_model_reports_v2(selected.clone(), &windows)
+                .await
+                .unwrap();
+            let report = &reports[0].report;
+            assert_eq!(report.total_input, 1024, "{client} {phase}");
+            assert_eq!(report.total_messages, 1, "{client} {phase}");
+            assert_eq!(report.total_cost, 1.0, "{client} {phase}");
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn codex_fallback_mtime_repair_precedes_warm_window_pricing() {
     let cache_home = tempfile::TempDir::new().unwrap();
     let home = tempfile::TempDir::new().unwrap();

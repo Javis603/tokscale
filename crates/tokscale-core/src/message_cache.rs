@@ -337,7 +337,28 @@ impl SourceFingerprint {
             if message.timestamp == mtime
                 && !matches!(
                     message.client.as_str(),
-                    "codex" | "gemini" | "commandcode" | "amp" | "aside" | "kiro"
+                    "codex"
+                        | "gemini"
+                        | "commandcode"
+                        | "amp"
+                        | "aside"
+                        | "kiro"
+                        | "antigravity"
+                        | "antigravity-cli"
+                        | "antigravity-extension"
+                        | "droid"
+                        | "workbuddy"
+                        | "codebuddy"
+                        | "reasonix"
+                        | "prime-agent"
+                        | "pi"
+                        | "kimchi"
+                        | "omp"
+                        | "senpi"
+                        | "proma"
+                        | "roocode"
+                        | "kilocode"
+                        | "cline"
                 )
             {
                 message.timestamp_is_inferred = true;
@@ -2415,7 +2436,7 @@ fn parser_version(client: ClientId) -> u32 {
         // v2->v3: damaged providers use delimiter-aware family inference.
         // v3->v4 applies that recovery to every family with version-aware
         // boundaries, rejecting family-name substrings inside ordinary words.
-        ClientId::Reasonix => 4,
+        ClientId::Reasonix => 5,
         // v1->v2: per-model token attribution now comes from
         // session_model_usage instead of crediting the whole session to
         // sessions.model, and dedup keys are namespaced per (session, model).
@@ -2493,7 +2514,7 @@ fn parser_version(client: ClientId) -> u32 {
         // timeline, so cached v8 entries for those sessions are rebuilt.
         // v9->v10: reply counts follow their transcript timestamps rather
         // than the first record per model, fixing date-filtered counts.
-        ClientId::Droid => 10,
+        ClientId::Droid => 11,
         // v1->v2: `compaction/summary` events carry the provider-reported cost
         // of DSH's summarize call and used to fall through unread, so v1
         // entries undercount every session that compacted (#1152). DSH has not
@@ -2726,7 +2747,8 @@ pub(crate) struct CachedSourceEntry {
     /// Namespace-specific indices that have to survive with the message vector.
     ///
     /// For Codex and ordinary file parsers these identify fallback-timestamp
-    /// messages. For Claude they identify messages retained after the live transcript stopped containing
+    /// messages, optionally followed by sparse window timing evidence.
+    /// For Claude they identify messages retained after the live transcript stopped containing
     /// them, plus a trailing [`CLAUDE_RETENTION_PROVENANCE_MARKER`]. Claude
     /// never used this vector before retention provenance, so the second
     /// interpretation preserves the existing bincode layout and avoids a
@@ -2891,6 +2913,7 @@ impl From<LegacyUnifiedMessageV7> for UnifiedMessage {
             claude_entry_uuid: Default::default(),
             machine_label: None,
             timestamp_is_inferred: false,
+            timestamp_evidence: Default::default(),
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
             billing_identity: crate::sessions::BillingIdentity::Unknown,
@@ -2989,6 +3012,7 @@ impl From<LegacyUnifiedMessageV8> for UnifiedMessage {
             claude_entry_uuid: Default::default(),
             machine_label: None,
             timestamp_is_inferred: false,
+            timestamp_evidence: Default::default(),
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
             billing_identity: crate::sessions::BillingIdentity::Unknown,
@@ -3085,6 +3109,7 @@ impl From<LegacyUnifiedMessageV9> for UnifiedMessage {
             claude_entry_uuid: Default::default(),
             machine_label: None,
             timestamp_is_inferred: false,
+            timestamp_evidence: Default::default(),
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
             billing_identity: crate::sessions::BillingIdentity::Unknown,
@@ -3256,6 +3281,7 @@ impl From<LegacyUnifiedMessageV10> for UnifiedMessage {
             claude_entry_uuid: Default::default(),
             machine_label: None,
             timestamp_is_inferred: false,
+            timestamp_evidence: Default::default(),
             billing_identity: crate::sessions::BillingIdentity::Unknown,
             pricing_model_id: None,
             estimate_status: crate::sessions::EstimateStatus::Unpriced,
@@ -3507,6 +3533,72 @@ impl From<LegacyCachedSourceEntryV6> for CachedSourceEntry {
             billing_identity_generation: 0,
         }
     }
+}
+
+// This marker cannot be a row index given the shard size limit. Appending
+// sparse records keeps the bincode layout. Each record is the row index
+// and a signed timestamp split into two machine-independent 32-bit words.
+// Negative values encode the complemented start of cumulative usage.
+const WINDOW_TIMING_MARKER: usize = u32::MAX as usize;
+
+pub(crate) fn encode_timestamp_evidence(messages: &[UnifiedMessage]) -> Vec<usize> {
+    use crate::sessions::TimestampEvidence;
+    let mut indices = Vec::new();
+    let mut timing = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.timestamp_is_inferred {
+            indices.push(index);
+        }
+        let encoded = match message.timestamp_evidence {
+            TimestampEvidence::RecordedCopy(timestamp) => timestamp,
+            TimestampEvidence::AccumulatedSince(start) => !start,
+            // The cached Antigravity DB fingerprint already owns the latest write.
+            _ => continue,
+        } as u64;
+        timing.extend([index, encoded as u32 as usize, (encoded >> 32) as usize]);
+    }
+    if !timing.is_empty() {
+        indices.push(WINDOW_TIMING_MARKER);
+        indices.extend(timing);
+    }
+    indices
+}
+
+fn restore_timestamp_evidence(
+    indices: &[usize],
+    messages: &mut [UnifiedMessage],
+) -> Result<(), &'static str> {
+    use crate::sessions::TimestampEvidence;
+    let mut sections = indices.splitn(2, |&index| index == WINDOW_TIMING_MARKER);
+    for &index in sections.next().unwrap_or_default() {
+        if let Some(message) = messages.get_mut(index) {
+            message.timestamp_is_inferred = true;
+        }
+    }
+    let Some(timing) = sections.next() else {
+        return Ok(());
+    };
+    let (records, remainder) = timing.as_chunks::<3>();
+    if !remainder.is_empty() {
+        return Err("cached window timing record is truncated");
+    }
+    for record in records {
+        let message = messages
+            .get_mut(record[0])
+            .filter(|message| message.timestamp_is_inferred)
+            .ok_or("cached window timing index does not identify a fallback row")?;
+        let low = u32::try_from(record[1]).map_err(|_| "invalid cached window timestamp")?;
+        let high = u32::try_from(record[2]).map_err(|_| "invalid cached window timestamp")?;
+        let encoded = ((u64::from(high) << 32) | u64::from(low)) as i64;
+        message.timestamp_evidence = if encoded < 0 {
+            TimestampEvidence::AccumulatedSince(!encoded)
+        } else if encoded > 0 {
+            TimestampEvidence::RecordedCopy(encoded)
+        } else {
+            return Err("cached window timestamp is missing");
+        };
+    }
+    Ok(())
 }
 
 impl CachedSourceEntry {
@@ -4803,10 +4895,10 @@ fn validate_shard_entries(
     }
     for entry in &mut entries {
         if !entry.is_claude_namespace() {
-            for index in &entry.fallback_timestamp_indices {
-                if let Some(message) = entry.messages.get_mut(*index) {
-                    message.timestamp_is_inferred = true;
-                }
+            if let Err(message) =
+                restore_timestamp_evidence(&entry.fallback_timestamp_indices, &mut entry.messages)
+            {
+                return ShardReadStatus::Invalid(message.into());
             }
             entry
                 .fingerprint
@@ -8068,7 +8160,7 @@ mod tests {
             }
             let cache = SourceMessageCache::load();
             let rebuilt = cache.get(current, &source).unwrap();
-            assert_eq!(rebuilt.parser_version, 5);
+            assert_eq!(rebuilt.parser_version, 6);
             assert_eq!(rebuilt.messages[0].dedup_key, parsed[0].dedup_key);
         }
     }
@@ -8093,8 +8185,8 @@ mod tests {
 
     #[test]
     fn test_lossy_jsonl_parser_versions_invalidate_v3_entries() {
-        assert_eq!(parser_version(ClientId::PrimeAgent), 9);
-        assert_eq!(parser_version(ClientId::Reasonix), 4);
+        assert_eq!(parser_version(ClientId::PrimeAgent), 10);
+        assert_eq!(parser_version(ClientId::Reasonix), 5);
     }
 
     #[test]
@@ -8115,10 +8207,10 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 9,
-                ClientId::Senpi => 6,
-                ClientId::Omp => 4,
-                _ => 3,
+                ClientId::Pi => 10,
+                ClientId::Senpi => 7,
+                ClientId::Omp => 5,
+                _ => 4,
             };
             assert_eq!(
                 current.parser_version,
@@ -8166,10 +8258,10 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 7,
-                ClientId::Senpi => 4,
-                ClientId::Omp => 2,
-                _ => 1,
+                ClientId::Pi => 8,
+                ClientId::Senpi => 5,
+                ClientId::Omp => 3,
+                _ => 2,
             };
             assert_eq!(
                 current.parser_version,
@@ -8217,10 +8309,10 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 8,
-                ClientId::Senpi => 5,
-                ClientId::Omp => 3,
-                _ => 2,
+                ClientId::Pi => 9,
+                ClientId::Senpi => 6,
+                ClientId::Omp => 4,
+                _ => 3,
             };
             assert_eq!(
                 current.parser_version,
@@ -8264,7 +8356,7 @@ mod tests {
         );
         let fingerprint = SourceFingerprint::from_path(source.path()).unwrap();
         let current = CacheIdentity::for_client(ClientId::Omp);
-        assert_eq!(current.parser_version, 8);
+        assert_eq!(current.parser_version, 9);
         let previous = CacheIdentity {
             namespace: current.namespace,
             parser_version: 7,
@@ -8289,21 +8381,21 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn prime_and_reasonix_v3_shards_are_rejected_before_changed_bytes_are_parsed() {
+    fn prime_and_reasonix_rebuild_unchanged_sources_with_timestamp_provenance() {
         for (client, source_bytes, stale_provider, expected_provider, expected_current_version) in [
             (
                 ClientId::PrimeAgent,
                 b"{\"type\":\"session\",\"version\":3,\"id\":\"root\",\"cwd\":\"/tmp/project\"}\n{\"type\":\"message\",\"id\":\"valid\",\"message\":{\"role\":\"assistant\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5\",\"usage\":{\"input\":20,\"output\":8}}}\n".as_slice(),
                 "stale-prime-v3",
                 "anthropic",
-                9,
+                10,
             ),
             (
                 ClientId::Reasonix,
                 b"{\"ts\":\"2026-08-04T09:10:11Z\",\"model\":\"deepseek/chat\",\"prompt\":100,\"completion\":20,\"total\":120}\n".as_slice(),
                 "stale-reasonix-v3",
                 "deepseek",
-                4,
+                5,
             ),
         ] {
             let temp_home = TempDir::new().unwrap();
@@ -8353,7 +8445,7 @@ mod tests {
             assert!(cache.get(current_identity, source.path()).is_none());
             assert_eq!(SourceFingerprint::from_path(source.path()).unwrap(), fingerprint);
 
-            let mut rebuilt = match client {
+            let rebuilt = match client {
                 ClientId::PrimeAgent => crate::sessions::prime_agent::parse_prime_agent_file(source.path()),
                 ClientId::Reasonix => crate::sessions::reasonix::parse_reasonix_file(source.path()),
                 _ => unreachable!(),
@@ -8366,7 +8458,7 @@ mod tests {
                 source.path(),
                 fingerprint,
                 rebuilt.clone(),
-                Vec::new(),
+                encode_timestamp_evidence(&rebuilt),
                 None,
             ));
             cache.save_if_dirty();
@@ -8374,10 +8466,7 @@ mod tests {
             let warm = SourceMessageCache::load();
             let cached = warm.get(current_identity, source.path()).unwrap();
             assert_eq!(cached.parser_version, expected_current_version);
-            // The Prime fixture supplies no event timestamp, so the cache
-            // recognizes its file-time fallback even though this parser does
-            // not expose provenance.
-            rebuilt[0].timestamp_is_inferred = client == ClientId::PrimeAgent;
+            assert_eq!(rebuilt[0].timestamp_is_inferred, client == ClientId::PrimeAgent);
             assert_eq!(cached.messages, rebuilt);
         }
     }
@@ -8547,8 +8636,8 @@ mod tests {
         // Extension logs and JSONL transcripts are append-only and keep their
         // fingerprints forever, so only the family version retires the v2 rows
         // that were cached before either duration source was read.
-        assert_eq!(parser_version(ClientId::CodeBuddy), 3);
-        assert_eq!(parser_version(ClientId::WorkBuddy), 5);
+        assert_eq!(parser_version(ClientId::CodeBuddy), 4);
+        assert_eq!(parser_version(ClientId::WorkBuddy), 6);
     }
 
     #[test]
@@ -8772,7 +8861,7 @@ mod tests {
         // A finished Droid session's settings.json is never rewritten again, so
         // its fingerprint keeps matching and only the version bump discards the
         // v1 lock-timestamp anchor.
-        assert_eq!(parser_version(ClientId::Droid), 10);
+        assert_eq!(parser_version(ClientId::Droid), 11);
     }
 
     #[test]
@@ -9378,8 +9467,8 @@ mod tests {
             let source = home.path().join(format!("{}.db", client.as_str()));
             fs::write(&source, b"unchanged source bytes").unwrap();
             let identity = CacheIdentity::for_client(client);
-            assert_eq!(identity.parser_version, 5);
-            for parser_version in [2, 3, 4] {
+            assert_eq!(identity.parser_version, 6);
+            for parser_version in [2, 3, 4, 5] {
                 let old_identity = CacheIdentity {
                     parser_version,
                     ..identity
@@ -11973,17 +12062,13 @@ mod tests {
         assert_eq!(cached.messages[0].provider_id, "anthropic");
     }
 
-    /// Exact versions after this change, so a later edit cannot silently
-    /// collide a member with the version it is replacing. The shared base
-    /// moved 2 -> 3, so Roo/Kilo Code land on 3 and Cline keeps its own
-    /// offset; Kilo CLI moves by its own offset instead. Cline's offset then
-    /// moved 3 -> 4 when its manifest-inherited billing evidence became
-    /// session-level, so it lands on 7.
+    /// The task-log family generation also retires rows misclassified by
+    /// timestamp equality. Kilo CLI has a separate parser.
     #[test]
     fn test_roo_kilo_family_parser_versions_after_cache_overlap_fix() {
-        assert_eq!(parser_version(ClientId::RooCode), 3);
-        assert_eq!(parser_version(ClientId::KiloCode), 3);
-        assert_eq!(parser_version(ClientId::Cline), 7);
+        assert_eq!(parser_version(ClientId::RooCode), 4);
+        assert_eq!(parser_version(ClientId::KiloCode), 4);
+        assert_eq!(parser_version(ClientId::Cline), 8);
         assert_eq!(parser_version(ClientId::Kilo), 2);
     }
 
@@ -12298,8 +12383,8 @@ mod tests {
     #[test]
     fn test_antigravity_family_bump_moves_the_parser_generation() {
         assert_eq!(parser_version(ClientId::Antigravity), 3);
-        assert_eq!(parser_version(ClientId::AntigravityCli), 5);
-        assert_eq!(parser_version(ClientId::AntigravityExtension), 5);
+        assert_eq!(parser_version(ClientId::AntigravityCli), 6);
+        assert_eq!(parser_version(ClientId::AntigravityExtension), 6);
 
         for stale_version in [1, 2, 3, 4] {
             let stale_generation = parser_generation_for_versions(
@@ -12413,7 +12498,7 @@ mod tests {
                 if client == ClientId::Antigravity {
                     3
                 } else {
-                    5
+                    6
                 }
             );
             let stale_identity = CacheIdentity {

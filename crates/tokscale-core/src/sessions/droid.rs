@@ -865,7 +865,7 @@ pub fn parse_droid_file(path: &Path) -> Vec<UnifiedMessage> {
     let lock_timestamp = parse_lock_timestamp(settings.provider_lock_timestamp.as_deref());
     let timestamp = resolve_usage_timestamp(lock_timestamp, file_modified_timestamp_ms_opt(path));
 
-    vec![UnifiedMessage::new(
+    let mut message = UnifiedMessage::new(
         "droid",
         session_model,
         session_provider,
@@ -878,7 +878,11 @@ pub fn parse_droid_file(path: &Path) -> Vec<UnifiedMessage> {
         billing_provider.as_deref(),
         super::BillingIdentityOrigin::ExplicitSession,
     )
-    .with_pricing_model(&session_pricing_raw)]
+    .with_pricing_model(&session_pricing_raw);
+    message.timestamp_is_inferred = true;
+    message.timestamp_evidence =
+        super::TimestampEvidence::AccumulatedSince(lock_timestamp.unwrap_or(0));
+    vec![message]
 }
 
 fn resolve_turn_identity(

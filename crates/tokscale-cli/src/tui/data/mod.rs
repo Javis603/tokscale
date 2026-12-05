@@ -2136,6 +2136,7 @@ mod tests {
             workspace_label: Some("project".to_string().into()),
             timestamp: 1_700_000_000,
             timestamp_is_inferred: false,
+            timestamp_evidence: Default::default(),
             date: "2023-11-14".to_string().into(),
             tokens: tokscale_core::TokenBreakdown::default(),
             cost: 0.0,

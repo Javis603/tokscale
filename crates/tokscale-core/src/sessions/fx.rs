@@ -365,6 +365,7 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
             claude_entry_uuid: Default::default(),
             machine_label: None,
             timestamp_is_inferred: true,
+            timestamp_evidence: Default::default(),
         });
     }
 
@@ -421,6 +422,7 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
                 claude_entry_uuid: Default::default(),
                 machine_label: None,
                 timestamp_is_inferred: true,
+                timestamp_evidence: Default::default(),
             });
         }
     }

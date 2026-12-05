@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 /// the cache buckets it already contains subtracted out once the row is new
 /// enough to be gross of them (Cline's stay disjoint at every age), and a bare
 /// `apiProtocol` no longer outranks the provider named by the model id.
-pub(crate) const ROO_KILO_TASK_LOG_PARSER_BASE_VERSION: u32 = 3;
+pub(crate) const ROO_KILO_TASK_LOG_PARSER_BASE_VERSION: u32 = 4;
 
 #[derive(Debug, Deserialize)]
 struct UiMessageEntry {

@@ -1000,6 +1000,7 @@ mod tests {
             claude_entry_uuid: Default::default(),
             machine_label: None,
             timestamp_is_inferred: false,
+            timestamp_evidence: Default::default(),
         }
     }
 
@@ -1680,6 +1681,7 @@ mod tests {
             claude_entry_uuid: Default::default(),
             machine_label: None,
             timestamp_is_inferred: false,
+            timestamp_evidence: Default::default(),
             duration_ms: None,
             performance_timing: None,
         }

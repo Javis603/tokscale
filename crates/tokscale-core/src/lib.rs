@@ -39,6 +39,7 @@ pub use sessionize::{
     compute_daily_active_time, compute_daily_active_time_in, compute_time_metrics, sessionize,
     SessionInterval, TimeMetrics, DEFAULT_IDLE_GAP_MS,
 };
+use sessions::TimestampEvidence;
 pub use sessions::{CostSource, SharedStr, UnifiedMessage};
 
 use rayon::prelude::*;
@@ -1387,6 +1388,10 @@ impl<'a> PricingWindow<'a> {
             .then(|| message.date_in_timezone(&self.timezone))
             .flatten();
         self.matches_date(pinned_date.as_deref().unwrap_or(&message.date))
+            || matches!(
+                message.timestamp_evidence,
+                TimestampEvidence::RecordedCopy(timestamp) if self.matches_timestamp(timestamp)
+            )
     }
 
     fn matches_timestamp(&self, timestamp: i64) -> bool {
@@ -2758,11 +2763,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }
         let inferred_indices = if matches!(history, HistoryRetention::LiveFileOnly) {
             fingerprint.mark_ambiguous_timestamps(&mut messages);
-            messages
-                .iter()
-                .enumerate()
-                .filter_map(|(index, message)| message.timestamp_is_inferred.then_some(index))
-                .collect()
+            message_cache::encode_timestamp_evidence(&messages)
         } else {
             Vec::new()
         };
@@ -3143,7 +3144,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                         path,
                         fingerprint_after,
                         messages.clone(),
-                        Vec::new(),
+                        message_cache::encode_timestamp_evidence(&messages),
                         None,
                     )
                     .with_prime_accounting(accounting.clone())
@@ -6134,6 +6135,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
     let deduped_trae_messages = dedupe_latest_trae_messages(trae_messages);
     all_messages.extend(deduped_trae_messages);
 
+    let first_tencent_message = all_messages.len();
     let codebuddy_outcomes: Vec<CachedParseOutcome> = scan_result
         .get(ClientId::CodeBuddy)
         .par_iter()
@@ -6150,14 +6152,20 @@ fn parse_all_messages_streaming<S: MessageSink>(
             outcome
         })
         .collect();
-    let mut codebuddy_seen: HashSet<String> = HashSet::new();
+    let mut codebuddy_seen: HashMap<String, usize> = HashMap::new();
     for outcome in codebuddy_outcomes {
-        all_messages.extend(outcome.messages.into_iter().filter(|message| {
-            message
-                .dedup_key
-                .as_ref()
-                .is_none_or(|key| codebuddy_seen.insert(key.clone()))
-        }));
+        for message in outcome.messages {
+            if let Some(key) = &message.dedup_key {
+                let index = *codebuddy_seen
+                    .entry(key.clone())
+                    .or_insert(all_messages.len());
+                if let Some(existing) = all_messages.get_mut(index) {
+                    existing.borrow_event_timestamp(&message);
+                    continue;
+                }
+            }
+            all_messages.push(message);
+        }
         if let Some(entry) = outcome.cache_entry {
             source_cache.insert(entry);
         }
@@ -6212,6 +6220,21 @@ fn parse_all_messages_streaming<S: MessageSink>(
         workbuddy_detailed_messages,
         workbuddy_fallback_messages,
     ));
+
+    // A warm source read may skip pricing an inferred calendar date before
+    // deduplication learns that the recorded event falls inside the window.
+    if let Some(window) = price_window.filter(|_| pricing.is_some()) {
+        for message in &mut all_messages[first_tencent_message..] {
+            if message.estimate_status == sessions::EstimateStatus::Unpriced
+                && matches!(
+                    message.timestamp_evidence,
+                    TimestampEvidence::RecordedCopy(timestamp) if window.matches_timestamp(timestamp)
+                )
+            {
+                apply_pricing_if_available(message, pricing);
+            }
+        }
+    }
 
     let scope = token_monitor::Scope {
         home_dir,
@@ -6298,7 +6321,7 @@ fn partition_workbuddy_paths(paths: &[PathBuf]) -> (Vec<&PathBuf>, Vec<&PathBuf>
 }
 
 fn merge_workbuddy_messages(
-    detailed_messages: Vec<UnifiedMessage>,
+    mut detailed_messages: Vec<UnifiedMessage>,
     fallback_messages: Vec<UnifiedMessage>,
 ) -> Vec<UnifiedMessage> {
     // The SQLite fallback carries ONE cumulative row per session (dated solely by
@@ -6344,6 +6367,12 @@ fn merge_workbuddy_messages(
             } else {
                 parents[left] = right;
             }
+        }
+    }
+    for index in 0..detailed_messages.len() {
+        let root = sessions::utils::disjoint_set_root(&mut parents, index);
+        if let Ok([winner, copy]) = detailed_messages.get_disjoint_mut([root, index]) {
+            winner.borrow_event_timestamp(copy);
         }
     }
     let mut merged: Vec<_> = detailed_messages
@@ -7391,16 +7420,13 @@ impl ReportWindow {
     }
 }
 
-fn has_exact_accounting_timestamp(message: &UnifiedMessage) -> bool {
-    if message.timestamp <= 0
-        || message.timestamp_is_inferred
-        || recovery::is_daily(message)
-        || claude_desktop::is_undated_balance(message)
-    {
-        return false;
+fn exact_accounting_timestamp(message: &UnifiedMessage) -> Option<i64> {
+    if recovery::is_daily(message) || claude_desktop::is_undated_balance(message) {
+        return None;
     }
+    let timestamp = message.event_timestamp()?;
     let key = message.dedup_key.as_deref().unwrap_or_default();
-    match message.client.as_str() {
+    let exact = match message.client.as_str() {
         "cursor" => !sessions::cursor::is_day_only_usage(message),
         "kiro" => sessions::kiro::has_event_timestamp(message),
         "goose" => key != message.session_id.as_str(),
@@ -7408,7 +7434,8 @@ fn has_exact_accounting_timestamp(message: &UnifiedMessage) -> bool {
         // The Capy endpoint provides whole buckets, without event timestamps.
         "capy" => false,
         _ => true,
-    }
+    };
+    exact.then_some(timestamp)
 }
 
 fn message_in_report_window(
@@ -7418,7 +7445,7 @@ fn message_in_report_window(
 ) -> bool {
     match timestamps {
         Some(bounds) => {
-            bounds.contains(&message.timestamp) && has_exact_accounting_timestamp(message)
+            exact_accounting_timestamp(message).is_some_and(|timestamp| bounds.contains(&timestamp))
         }
         None => message_passes_report_filter(message, options),
     }
@@ -7439,8 +7466,17 @@ fn untimed_usage_overlaps(
         return message.timestamp - HALF_DAY_MS < bounds.end
             && message.timestamp + HALF_DAY_MS > bounds.start;
     }
+    if let TimestampEvidence::AccumulatedSince(start) = message.timestamp_evidence {
+        return (start == 0 || start < bounds.end) && message.timestamp >= bounds.start;
+    }
+    let overlaps_write = matches!(
+        message.timestamp_evidence,
+        TimestampEvidence::PossibleUntil(latest)
+            if message.timestamp < bounds.end && latest >= bounds.start
+    );
     message.timestamp <= 0
         || claude_desktop::is_undated_balance(message)
+        || overlaps_write
         || date_passes_report_filter(
             &message.date,
             None,
@@ -7462,17 +7498,16 @@ fn timed_report_active_time(messages: &[UnifiedMessage], bounds: &std::ops::Rang
     let spans = messages
         .iter()
         .filter_map(|message| {
-            if message.timestamp >= bounds.end.saturating_add(gap)
-                || message
-                    .timestamp
-                    .saturating_add(message.duration_ms.unwrap_or(0).max(0))
+            let timestamp = exact_accounting_timestamp(message)?;
+            if timestamp >= bounds.end.saturating_add(gap)
+                || timestamp.saturating_add(message.duration_ms.unwrap_or(0).max(0))
                     < bounds.start.saturating_sub(gap)
-                || !has_exact_accounting_timestamp(message)
             {
                 return None;
             }
-            Some(sessionize::SessionSpan::from_message(
+            Some(sessionize::SessionSpan::from_message_at(
                 message,
+                timestamp,
                 &mut interner,
             ))
         })
@@ -7581,7 +7616,9 @@ pub async fn get_model_reports_with_hourly(
     };
     // An open-ended window usually needs the full cache, so keep the bulk
     // reader for the combined Today, Month and All Time scan.
-    let price_window = if union.until.is_some() {
+    // A timestamp report needs Codex spans from outside its calendar dates
+    // for activity clipping. The date predicate still limits estimated pricing.
+    let price_window = if union.until.is_some() && timestamps.iter().all(Option::is_none) {
         PricingWindow::for_model_report(&union, recovery::applicable(&home_dir))
     } else {
         PricingWindow::new(&union, &options.scanner_settings)
@@ -7602,19 +7639,24 @@ pub async fn get_model_reports_with_hourly(
                 .iter()
                 .zip(&timestamps)
                 .any(|(window, bounds)| {
-                    if bounds.is_some() {
-                        message_in_report_window(message, window, bounds.as_ref())
-                    } else {
-                        date_passes_report_filter(
+                    bounds.is_none()
+                        && date_passes_report_filter(
                             &message.date,
                             None,
                             window.since.as_deref(),
                             window.until.as_deref(),
                         )
-                    }
                 })
             {
                 hourly.add(message);
+            } else if let Some(timestamp) = exact_accounting_timestamp(message) {
+                if timestamps
+                    .iter()
+                    .flatten()
+                    .any(|bounds| bounds.contains(&timestamp))
+                {
+                    hourly.add_at(message, timestamp);
+                }
             }
         }
     }
@@ -7627,7 +7669,7 @@ pub async fn get_model_reports_with_hourly(
         let incomplete = bounds.as_ref().is_some_and(|bounds| {
             messages.iter().any(|message| {
                 (message.tokens.total() > 0 || message.cost > 0.0)
-                    && !has_exact_accounting_timestamp(message)
+                    && exact_accounting_timestamp(message).is_none()
                     && untimed_usage_overlaps(message, window, bounds)
             })
         });
@@ -7645,6 +7687,14 @@ pub async fn get_model_reports_with_hourly(
                 .cloned()
                 .collect()
         };
+        if bounds.is_some() {
+            for message in &mut filtered {
+                if let TimestampEvidence::RecordedCopy(timestamp) = message.timestamp_evidence {
+                    message.timestamp = timestamp;
+                    message.rebucket_date(&zone);
+                }
+            }
+        }
         resolve_codex_parent_session_ids(&mut filtered);
         let sessions = if session_grouped {
             aggregate_session_metadata(&filtered)
@@ -7900,9 +7950,18 @@ impl RecentHourlyTokens {
     }
 
     fn add(&mut self, msg: &UnifiedMessage) {
-        let Some(hour) = usage_hour(msg, &self.zone) else {
-            return;
-        };
+        if let Some(hour) = usage_hour(msg, &self.zone) {
+            self.add_for_hour(msg, hour);
+        }
+    }
+
+    fn add_at(&mut self, msg: &UnifiedMessage, timestamp: i64) {
+        if let Some(hour) = self.zone.hour_key(timestamp) {
+            self.add_for_hour(msg, hour);
+        }
+    }
+
+    fn add_for_hour(&mut self, msg: &UnifiedMessage, hour: String) {
         if self.recent_hours.contains(&hour) {
             let client = self
                 .counts
@@ -11258,7 +11317,7 @@ fn load_or_parse_antigravity_db_source(
             path,
             fingerprint.unwrap(),
             scan.messages.clone(),
-            Vec::new(),
+            message_cache::encode_timestamp_evidence(&scan.messages),
             None,
         );
         return (scan.messages, Some(entry));
@@ -11292,9 +11351,15 @@ fn antigravity_wal_allows_cache(metadata: std::io::Result<std::fs::Metadata>) ->
 fn refresh_antigravity_cached_messages(
     entry: message_cache::CachedSourceEntry,
 ) -> Vec<UnifiedMessage> {
+    // Only WAL-free snapshots are cached, so the primary DB's write time
+    // describes the cached generation even when a newer read fails.
+    let latest_write = (entry.fingerprint.modified_ns / 1_000_000) as i64;
     let mut messages = entry.messages;
     for message in &mut messages {
         message.refresh_derived_fields();
+        if message.timestamp_is_inferred {
+            message.timestamp_evidence = TimestampEvidence::PossibleUntil(latest_write);
+        }
     }
     messages
 }
@@ -11315,6 +11380,7 @@ fn dedupe_antigravity_family_messages(messages: Vec<UnifiedMessage>) -> Vec<Unif
         {
             if let Some(&idx) = seen_response_ids.get(key) {
                 let existing = &mut unique[idx];
+                existing.borrow_event_timestamp(&message);
                 if existing.duration_ms.is_none_or(|duration| duration <= 0)
                     && message.duration_ms.is_some_and(|duration| duration > 0)
                     && existing.model_id == message.model_id
@@ -11402,6 +11468,7 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         claude_entry_uuid: Default::default(),
         machine_label: None,
         timestamp_is_inferred: false,
+        timestamp_evidence: Default::default(),
     }
 }
 
@@ -36718,6 +36785,225 @@ mod tests {
                     "{phase}"
                 );
                 assert_eq!(result[1].report.total_input, 100, "{phase}");
+            }
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_keep_parser_provenance_on_warm_reads() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let day = "2026-05-02";
+            let event = "2026-05-02T00:01:00Z";
+            let event_ms = chrono::DateTime::parse_from_rfc3339(event)
+                .unwrap()
+                .timestamp_millis();
+            let start = event_ms - 60_000;
+            let write = |client, file: &str, content: &str, mtime| {
+                let root = client_scan_root(home.path(), client);
+                let path = root.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, content).unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_times(std::fs::FileTimes::new().set_modified(
+                        std::time::UNIX_EPOCH + std::time::Duration::from_millis(mtime),
+                    ))
+                    .unwrap();
+            };
+            write(
+                ClientId::Droid,
+                "session.settings.json",
+                &format!(
+                    r#"{{"model":"claude-sonnet-4-5","providerLockTimestamp":"{event}","tokenUsage":{{"inputTokens":1000}}}}"#
+                ),
+                (event_ms - 1_000) as u64,
+            );
+            write(
+                ClientId::Droid,
+                "cross-midnight.settings.json",
+                r#"{"model":"claude-sonnet-4-5","providerLockTimestamp":"2026-05-01T23:00:00Z","tokenUsage":{"inputTokens":250}}"#,
+                event_ms as u64,
+            );
+            write(
+                ClientId::Reasonix,
+                "stats.jsonl",
+                &format!(
+                "{{\"ts\":\"{event}\",\"model\":\"deepseek/chat\",\"prompt\":100,\"total\":100}}\n"
+            ),
+                event_ms as u64,
+            );
+            write(ClientId::PrimeAgent, "session.jsonl", &format!(
+                concat!(
+                    "{{\"type\":\"session\",\"version\":3,\"id\":\"fixture\"}}\n",
+                    "{{\"type\":\"message\",\"id\":\"exact\",\"timestamp\":\"{}\",\"message\":{{\"role\":\"assistant\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5\",\"usage\":{{\"input\":30}}}}}}\n",
+                    "{{\"type\":\"message\",\"id\":\"fallback\",\"message\":{{\"role\":\"assistant\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5\",\"usage\":{{\"input\":70}}}}}}\n"
+                ), event
+            ), event_ms as u64);
+            write(
+                ClientId::Pi,
+                "session.jsonl",
+                &format!(
+                    concat!(
+                        "{{\"type\":\"session\",\"id\":\"pi-fixture\"}}\n",
+                        "{{\"type\":\"message\",\"timestamp\":\"{}\",\"message\":{{\"role\":\"assistant\",\"model\":\"gpt-5\",\"usage\":{{\"input\":55}}}}}}\n"
+                    ),
+                    event
+                ),
+                event_ms as u64,
+            );
+            let mut buddy = serde_json::json!({
+                "type": "message", "role": "assistant", "status": "completed",
+                "sessionId": "duplicate", "id": "reply", "timestamp": event_ms,
+                "providerData": { "messageId": "shared", "model": "gpt-5" },
+                "message": { "usage": { "input_tokens": 60 } }
+            });
+            let recorded_buddy = buddy.to_string();
+            buddy.as_object_mut().unwrap().remove("timestamp");
+            write(
+                ClientId::CodeBuddy,
+                "fixture/duplicate.jsonl",
+                &format!("{recorded_buddy}\n{buddy}\n"),
+                (event_ms + 86_400_000) as u64,
+            );
+            let workbuddy = client_scan_root(home.path(), ClientId::WorkBuddy);
+            std::fs::create_dir_all(&workbuddy).unwrap();
+            let db = rusqlite::Connection::open(workbuddy.join("workbuddy.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE session_usage (session_id TEXT, used INTEGER, updated_at INTEGER);
+                 CREATE TABLE sessions (id TEXT, model TEXT, cwd TEXT);",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session_usage VALUES ('fixture', 420, ?1)",
+                [event_ms],
+            )
+            .unwrap();
+            drop(db);
+
+            let windows = [
+                ReportWindow {
+                    name: "timed".into(),
+                    since: Some(format!("@{start}")),
+                    until: Some(format!("@{}", start + 86_400_000)),
+                },
+                ReportWindow {
+                    name: "day".into(),
+                    since: Some(day.into()),
+                    until: Some(day.into()),
+                },
+                ReportWindow {
+                    name: "previous".into(),
+                    since: Some(format!("@{}", start - 86_400_000)),
+                    until: Some(format!("@{start}")),
+                },
+                ReportWindow {
+                    name: "next-day".into(),
+                    since: Some("2026-05-03".into()),
+                    until: Some("2026-05-03".into()),
+                },
+            ];
+            let rt = runtime();
+            for (client, exact, calendar, partial, previous_partial, next_day) in [
+                ("droid", 0, 1250, true, true, 0),
+                ("workbuddy", 0, 420, true, true, 0),
+                ("reasonix", 100, 100, false, false, 0),
+                ("prime-agent", 30, 100, true, false, 0),
+                ("pi", 55, 55, false, false, 0),
+                ("codebuddy", 60, 0, false, false, 60),
+            ] {
+                let mut opts = options(
+                    home.path(),
+                    "UTC",
+                    GroupBy::ClientSession,
+                    WorktreeRollup::Separate,
+                    (None, None, None),
+                );
+                opts.clients = Some(vec![client.to_string()]);
+                for phase in ["cold", "warm"] {
+                    let result = rt
+                        .block_on(get_model_reports_v2(opts.clone(), &windows))
+                        .unwrap();
+                    assert_eq!(result[0].report.total_input, exact, "{client} {phase}");
+                    assert_eq!(
+                        result[0].timed_activity.as_ref().unwrap().incomplete,
+                        partial,
+                        "{client} {phase}"
+                    );
+                    assert_eq!(result[1].report.total_input, calendar, "{client} {phase}");
+                    assert_eq!(result[2].report.total_input, 0, "{client} {phase}");
+                    assert_eq!(
+                        result[2].timed_activity.as_ref().unwrap().incomplete,
+                        previous_partial,
+                        "{client} {phase}"
+                    );
+                    assert_eq!(result[3].report.total_input, next_day, "{client} {phase}");
+                }
+            }
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_only_codex_report_retains_activity_from_the_previous_day() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let id = "11111111-2222-4333-8444-555555555555";
+            let before = "2026-05-01T23:59:00Z";
+            let after = "2026-05-02T00:01:00Z";
+            let file = client_scan_root(home.path(), ClientId::Codex)
+                .join("2026/05/01")
+                .join(format!("rollout-2026-05-01T23-59-00-{id}.jsonl"));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let lines = codex_rollout(id, before, 100, 20);
+            let completion = codex_rollout(id, after, 100, 20);
+            std::fs::write(
+                &file,
+                format!(
+                    "{}\n{}\n",
+                    lines.lines().take(2).collect::<Vec<_>>().join("\n"),
+                    completion.lines().last().unwrap()
+                ),
+            )
+            .unwrap();
+            let start = chrono::DateTime::parse_from_rfc3339("2026-05-02T00:00:00Z")
+                .unwrap()
+                .timestamp_millis();
+            let mut opts = options(
+                home.path(),
+                "UTC",
+                GroupBy::ClientSession,
+                WorktreeRollup::Separate,
+                (None, None, None),
+            );
+            opts.clients = Some(vec!["codex".into()]);
+            let windows = [
+                ReportWindow {
+                    name: "timed".into(),
+                    since: Some(format!("@{start}")),
+                    until: Some(format!("@{}", start + 120_000)),
+                },
+                ReportWindow {
+                    name: "all".into(),
+                    since: None,
+                    until: None,
+                },
+            ];
+            let rt = runtime();
+            for windows in [&windows[..1], &windows[..]] {
+                let result = rt
+                    .block_on(get_model_reports_v2(opts.clone(), windows))
+                    .unwrap();
+                assert_eq!(result[0].report.total_input, 0);
+                assert_eq!(
+                    result[0].timed_activity.as_ref().unwrap().active_time_ms,
+                    60_000
+                );
             }
         }
 
