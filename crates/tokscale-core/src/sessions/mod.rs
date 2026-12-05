@@ -160,7 +160,8 @@ pub enum TimestampEvidence {
     RecordedCopy(i64),
     /// Cumulative usage ending at the calendar timestamp. Zero means unknown start.
     AccumulatedSince(i64),
-    /// Inferred calendar anchor followed by a database write.
+    /// Possible activity after the inferred anchor, ending at this bound.
+    /// `i64::MAX` represents an unknown end.
     PossibleUntil(i64),
 }
 
