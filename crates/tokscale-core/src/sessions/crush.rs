@@ -101,6 +101,9 @@ pub fn parse_crush_sqlite_in(
                     TokenBreakdown::default(),
                     bucket_cost,
                 );
+                // This timestamp labels a daily aggregate, even when only
+                // message counts are available and the recorded cost is zero.
+                message.timestamp_is_inferred = true;
                 message.message_count = bucket.message_count.max(0);
                 messages.push(message);
             }
@@ -127,6 +130,15 @@ pub fn parse_crush_sqlite_in(
             TokenBreakdown::default(),
             session.cost.max(0.0),
         );
+        message.timestamp_is_inferred = true;
+        message.timestamp_evidence = match normalize_crush_timestamp_ms(session.updated_at) {
+            Some(_) => super::TimestampEvidence::AccumulatedSince(
+                normalize_crush_timestamp_ms(session.created_at)
+                    .unwrap_or(0)
+                    .min(timestamp_ms),
+            ),
+            None => super::TimestampEvidence::PossibleUntil(i64::MAX),
+        };
         message.message_count = 0;
         messages.push(message);
     }

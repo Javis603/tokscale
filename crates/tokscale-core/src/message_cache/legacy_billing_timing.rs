@@ -94,6 +94,7 @@ impl From<TimingEntry> for CachedSourceEntry {
             opencode_incremental: entry.opencode_incremental,
             micode_metadata: None,
             claude_checkpoint: None,
+            claude_timing_known: false,
             billing_identity_generation: 0,
         }
     }
@@ -193,6 +194,7 @@ impl From<BillingEntry> for CachedSourceEntry {
             opencode_incremental: entry.opencode_incremental,
             micode_metadata: None,
             claude_checkpoint: None,
+            claude_timing_known: false,
             billing_identity_generation: entry.billing_identity_generation,
         }
     }

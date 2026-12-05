@@ -164,7 +164,14 @@ fn parse_thread_row(db_path: &Path, row: ZedThreadRow) -> Option<UnifiedMessage>
 
     let subscribed = provider == OPENAI_SUBSCRIBED_PROVIDER;
     let (tokens, message_count) = thread_usage(&thread, subscribed)?;
-    let timestamp = timestamp_ms(&row, &thread)?;
+    let created_at = row.created_at.as_deref().and_then(parse_timestamp_str);
+    let updated_at = parse_timestamp_str(&row.updated_at).or_else(|| {
+        thread
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .and_then(parse_timestamp_str)
+    });
+    let timestamp = created_at.or(updated_at)?;
 
     let mut message = UnifiedMessage::new_with_dedup(
         "zed",
@@ -177,6 +184,16 @@ fn parse_thread_row(db_path: &Path, row: ZedThreadRow) -> Option<UnifiedMessage>
         Some(format!("zed:{}", row.id)),
     )
     .with_billing(Some(provider), billing_origin);
+    message.timestamp_is_inferred = true;
+    message.timestamp_evidence = if created_at.is_some() {
+        // Calendar reports use the thread's creation date. Its total may
+        // include calls through the last update, or later if that is unknown.
+        super::TimestampEvidence::PossibleUntil(
+            updated_at.map_or(i64::MAX, |end| end.max(timestamp)),
+        )
+    } else {
+        super::TimestampEvidence::AccumulatedSince(0)
+    };
     message.message_count = message_count;
     if subscribed {
         message.session_title = thread
@@ -301,19 +318,6 @@ fn usage_field(value: &Value, field: &str) -> i64 {
         .unwrap_or(0);
 
     parsed.max(0)
-}
-
-fn timestamp_ms(row: &ZedThreadRow, thread: &Value) -> Option<i64> {
-    row.created_at
-        .as_deref()
-        .and_then(parse_timestamp_str)
-        .or_else(|| parse_timestamp_str(&row.updated_at))
-        .or_else(|| {
-            thread
-                .get("updated_at")
-                .and_then(Value::as_str)
-                .and_then(parse_timestamp_str)
-        })
 }
 
 fn workspace_key_from_folders(paths: Option<&str>, order: Option<&str>) -> Option<String> {

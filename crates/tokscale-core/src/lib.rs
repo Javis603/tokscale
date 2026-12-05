@@ -1352,6 +1352,7 @@ struct PricingWindow<'a> {
     /// Local reports without recovery may discard historical Codex rows.
     discard_historical_codex: bool,
     preserve_pricing_warning: bool,
+    requires_exact_timing: bool,
 }
 
 impl<'a> PricingWindow<'a> {
@@ -1359,14 +1360,26 @@ impl<'a> PricingWindow<'a> {
         if options.year.is_none() && options.since.is_none() && options.until.is_none() {
             return None;
         }
-        Some(Self {
+        Some(Self::from_bounds(options, settings))
+    }
+
+    fn from_bounds(options: &'a ReportOptions, settings: &scanner::ScannerSettings) -> Self {
+        Self {
             year: options.year.as_deref(),
             since: options.since.as_deref(),
             until: options.until.as_deref(),
             timezone: bucket_tz::BucketTimezone::from_scanner_settings(settings),
             discard_historical_codex: false,
             preserve_pricing_warning: false,
-        })
+            requires_exact_timing: false,
+        }
+    }
+
+    fn for_timestamp_report(options: &'a ReportOptions) -> Self {
+        Self {
+            requires_exact_timing: true,
+            ..Self::from_bounds(options, &options.scanner_settings)
+        }
     }
 
     fn for_model_report(options: &'a ReportOptions, recovery_active: bool) -> Option<Self> {
@@ -1382,6 +1395,9 @@ impl<'a> PricingWindow<'a> {
     }
 
     fn matches(&self, message: &UnifiedMessage) -> bool {
+        if self.year.is_none() && self.since.is_none() && self.until.is_none() {
+            return true;
+        }
         let pinned_date = self
             .timezone
             .is_pinned()
@@ -2629,6 +2645,11 @@ fn parse_all_messages_streaming<S: MessageSink>(
         // retained Claude history may no longer exist in the live file.
         // Ordinary current-generation sources instead report the fresh
         // readable prefix and retire their stale cache on a failed read.
+        let rebuild_timing = price_window.is_some_and(|window| window.requires_exact_timing)
+            && cached
+                .as_ref()
+                .is_some_and(|entry| entry.needs_claude_timing_rebuild());
+        let needs_full_parse = rebuild_retention_provenance || rebuild_timing;
         let preserve_cached_on_failure = cached.as_ref().is_some_and(|entry| {
             entry.billing_identity_generation == 0
                 || matches!(history, HistoryRetention::RetainObserved { .. })
@@ -2663,7 +2684,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 let Some(entry) = cached.take() else {
                     unreachable!("an uncached source always builds a complete fingerprint")
                 };
-                if !rebuild_retention_provenance && !entry.messages.is_empty() {
+                if !needs_full_parse && !entry.messages.is_empty() {
                     let retained_message_keys = entry.retained_message_keys();
                     let mut messages = entry.messages;
                     refresh_and_price_sieved(&mut messages, pricing, price_window);
@@ -2682,10 +2703,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         };
 
         if let Some(entry) = cached.take() {
-            if !rebuild_retention_provenance
-                && entry.fingerprint == fingerprint
-                && !entry.messages.is_empty()
-            {
+            if !needs_full_parse && entry.fingerprint == fingerprint && !entry.messages.is_empty() {
                 let retained_message_keys = entry.retained_message_keys();
                 let mut messages = entry.messages;
                 refresh_and_price_sieved(&mut messages, pricing, price_window);
@@ -2699,10 +2717,11 @@ fn parse_all_messages_streaming<S: MessageSink>(
             cached = Some(entry);
         }
 
-        // An entry that needs its retention provenance rebuilt has to take the
-        // full parse, which is what re-derives it.
+        // Recover live timing and retention evidence before resuming appends.
         let resumed = match (resume, cached.as_ref()) {
-            (Some(resume), Some(entry)) if !rebuild_retention_provenance => {
+            (Some(resume), Some(entry))
+                if !needs_full_parse && !entry.needs_claude_timing_rebuild() =>
+            {
                 resume(path, entry, &fingerprint)
             }
             _ => None,
@@ -7618,7 +7637,9 @@ pub async fn get_model_reports_with_hourly(
     // reader for the combined Today, Month and All Time scan.
     // A timestamp report needs Codex spans from outside its calendar dates
     // for activity clipping. The date predicate still limits estimated pricing.
-    let price_window = if union.until.is_some() && timestamps.iter().all(Option::is_none) {
+    let price_window = if timestamps.iter().any(Option::is_some) {
+        Some(PricingWindow::for_timestamp_report(&union))
+    } else if union.until.is_some() {
         PricingWindow::for_model_report(&union, recovery::applicable(&home_dir))
     } else {
         PricingWindow::new(&union, &options.scanner_settings)
@@ -7668,7 +7689,7 @@ pub async fn get_model_reports_with_hourly(
             |message: &UnifiedMessage| message_in_report_window(message, window, bounds.as_ref());
         let incomplete = bounds.as_ref().is_some_and(|bounds| {
             messages.iter().any(|message| {
-                (message.tokens.total() > 0 || message.cost > 0.0)
+                (message.tokens.total() > 0 || message.cost > 0.0 || message.message_count > 0)
                     && exact_accounting_timestamp(message).is_none()
                     && untimed_usage_overlaps(message, window, bounds)
             })
@@ -11317,7 +11338,7 @@ fn load_or_parse_antigravity_db_source(
             path,
             fingerprint.unwrap(),
             scan.messages.clone(),
-            message_cache::encode_timestamp_evidence(&scan.messages),
+            message_cache::inferred_timestamp_indices(&scan.messages),
             None,
         );
         return (scan.messages, Some(entry));
@@ -36785,6 +36806,120 @@ mod tests {
                     "{phase}"
                 );
                 assert_eq!(result[1].report.total_input, 100, "{phase}");
+            }
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_report_partial_crush_message_counts_and_zed_totals() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let day = "2026-05-01";
+            let time = |s: &str| {
+                chrono::DateTime::parse_from_rfc3339(s)
+                    .unwrap()
+                    .timestamp_millis()
+            };
+            let start = time("2026-05-01T16:00:00Z");
+            let write_end = time("2026-05-02T20:00:00Z");
+
+            let project = home.path().join("workspace");
+            let data = project.join(".crush");
+            std::fs::create_dir_all(&data).unwrap();
+            let crush = rusqlite::Connection::open(data.join("crush.db")).unwrap();
+            crush
+                .execute_batch(
+                    "CREATE TABLE sessions (id TEXT, parent_session_id TEXT, cost REAL,
+                    created_at INTEGER, updated_at INTEGER, message_count INTEGER);
+                 CREATE TABLE messages (session_id TEXT, created_at INTEGER, role TEXT);",
+                )
+                .unwrap();
+            crush
+                .execute(
+                    "INSERT INTO sessions VALUES ('fixture', NULL, 0, ?1, ?2, 2)",
+                    [start - 1000, start + 3000],
+                )
+                .unwrap();
+            for timestamp in [start - 1000, start + 3000] {
+                crush
+                    .execute(
+                        "INSERT INTO messages VALUES ('fixture', ?1, 'assistant')",
+                        [timestamp],
+                    )
+                    .unwrap();
+            }
+            drop(crush);
+            let registry = home.path().join("AppData/Local/crush/projects.json");
+            std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
+            std::fs::write(
+                registry,
+                serde_json::json!({"projects": [{
+                    "path": project, "data_dir": data
+                }]})
+                .to_string(),
+            )
+            .unwrap();
+
+            let zed_dir = home.path().join("zed-fixture");
+            std::fs::create_dir_all(&zed_dir).unwrap();
+            let zed = create_zed_sqlite_db(&zed_dir.join("threads.db"));
+            insert_zed_thread(&zed, "thread", "claude-sonnet-4-5");
+            zed.execute_batch(
+                "ALTER TABLE threads ADD COLUMN created_at TEXT;
+                 UPDATE threads SET created_at = '2026-05-01T08:00:00Z',
+                                    updated_at = '2026-05-02T20:00:00Z';",
+            )
+            .unwrap();
+            drop(zed);
+            let rt = runtime();
+            let windows = [
+                ReportWindow {
+                    name: "overlap".into(),
+                    since: Some(format!("@{start}")),
+                    until: Some(format!("@{}", start + 86_400_000)),
+                },
+                ReportWindow {
+                    name: "after-update".into(),
+                    since: Some(format!("@{}", write_end + 1)),
+                    until: Some(format!("@{}", write_end + 86_400_000)),
+                },
+                ReportWindow {
+                    name: "calendar".into(),
+                    since: Some(day.into()),
+                    until: Some(day.into()),
+                },
+            ];
+            for (client, input, count) in [("crush", 0, 2), ("zed", 42, 1)] {
+                let mut opts = options(
+                    home.path(),
+                    "UTC",
+                    GroupBy::ClientSession,
+                    WorktreeRollup::Separate,
+                    (None, None, None),
+                );
+                opts.clients = Some(vec![client.into()]);
+                opts.scanner_settings
+                    .extra_scan_paths
+                    .insert("zed".into(), vec![zed_dir.clone()]);
+                for phase in ["cold", "warm"] {
+                    let result = rt
+                        .block_on(get_model_reports_v2(opts.clone(), &windows))
+                        .unwrap();
+                    assert_eq!(result[0].report.total_messages, 0, "{client} {phase}");
+                    assert_eq!(result[0].report.total_input, 0, "{client} {phase}");
+                    assert!(
+                        result[0].timed_activity.as_ref().unwrap().incomplete,
+                        "{client} {phase}"
+                    );
+                    assert!(
+                        !result[1].timed_activity.as_ref().unwrap().incomplete,
+                        "{client} {phase}"
+                    );
+                    assert_eq!(result[2].report.total_messages, count, "{client} {phase}");
+                    assert_eq!(result[2].report.total_input, input, "{client} {phase}");
+                }
             }
         }
 

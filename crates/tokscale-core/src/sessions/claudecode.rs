@@ -1138,11 +1138,12 @@ fn parse_claude_lines(
                     let model = canonicalize_claude_model(&raw_model);
 
                     let parsed_timestamp = parse_claude_entry_timestamp(entry.timestamp.as_deref());
-                    if pending_request_start_timestamp_ms.is_none() && parsed_timestamp.is_none() {
+                    let recorded_timestamp =
+                        pending_request_start_timestamp_ms.or(parsed_timestamp);
+                    if recorded_timestamp.is_none() {
                         checkpoint_blocked = true;
                     }
-                    let timestamp = pending_request_start_timestamp_ms
-                        .unwrap_or_else(|| parsed_timestamp.unwrap_or(fallback_timestamp));
+                    let timestamp = recorded_timestamp.unwrap_or(fallback_timestamp);
                     let duration_ms =
                         duration_between_ms(pending_request_start_timestamp_ms, parsed_timestamp);
 
@@ -1179,6 +1180,7 @@ fn parse_claude_lines(
                         0.0,
                         dedup_key,
                     );
+                    unified.timestamp_is_inferred = recorded_timestamp.is_none();
                     unified.billing_identity = billing_identity;
                     unified.preserve_pricing_model(&raw_model);
                     unified.duration_ms = duration_ms;
@@ -1425,6 +1427,7 @@ pub(crate) fn claude_advisor_messages(
                     .as_ref()
                     .map(|key| format!("{key}:advisor:{index}")),
             );
+            advisor.timestamp_is_inferred = parent.timestamp_is_inferred;
             advisor.billing_identity = parent.billing_identity.clone();
             advisor.preserve_pricing_model(model);
             advisor.message_count = 0;
@@ -1856,9 +1859,9 @@ fn extract_claude_tool_result_message(
 
     let provider_choice = claude_provider_choice(&raw_model, provider_hint.as_deref());
     let model = canonicalize_claude_model(&raw_model);
-    let timestamp = parse_claude_entry_timestamp(context.entry.timestamp.as_deref())
-        .or_else(|| extract_claude_timestamp(&value))
-        .unwrap_or(context.fallback_timestamp);
+    let recorded_timestamp = parse_claude_entry_timestamp(context.entry.timestamp.as_deref())
+        .or_else(|| extract_claude_timestamp(&value));
+    let timestamp = recorded_timestamp.unwrap_or(context.fallback_timestamp);
 
     let mut message = UnifiedMessage::new_with_dedup(
         context.client_id,
@@ -1881,6 +1884,7 @@ fn extract_claude_tool_result_message(
     )
     .with_billing(provider_hint.as_deref(), billing_origin)
     .with_pricing_model(&raw_model);
+    message.timestamp_is_inferred = recorded_timestamp.is_none();
     message.message_count = 0;
     message.agent = context
         .sidechain_agent
@@ -2247,35 +2251,36 @@ fn extract_claude_headless_message(
     };
     let provider_id = claude_provider_id(&raw_model, billing_provider);
     let model = canonicalize_claude_model(&raw_model);
-    let timestamp = extract_claude_timestamp(value).unwrap_or(fallback_timestamp);
+    let recorded_timestamp = extract_claude_timestamp(value);
+    let timestamp = recorded_timestamp.unwrap_or(fallback_timestamp);
 
-    Some(
-        UnifiedMessage::new(
-            client_id,
-            model,
-            provider_id,
-            session_id,
-            timestamp,
-            {
-                let cache_write = extract_i64(usage.get("cache_creation_input_tokens"))
+    let mut message = UnifiedMessage::new(
+        client_id,
+        model,
+        provider_id,
+        session_id,
+        timestamp,
+        {
+            let cache_write = extract_i64(usage.get("cache_creation_input_tokens"))
+                .unwrap_or(0)
+                .max(0);
+            TokenBreakdown {
+                input: extract_i64(usage.get("input_tokens")).unwrap_or(0).max(0),
+                output: extract_i64(usage.get("output_tokens")).unwrap_or(0).max(0),
+                cache_read: extract_i64(usage.get("cache_read_input_tokens"))
                     .unwrap_or(0)
-                    .max(0);
-                TokenBreakdown {
-                    input: extract_i64(usage.get("input_tokens")).unwrap_or(0).max(0),
-                    output: extract_i64(usage.get("output_tokens")).unwrap_or(0).max(0),
-                    cache_read: extract_i64(usage.get("cache_read_input_tokens"))
-                        .unwrap_or(0)
-                        .max(0),
-                    cache_write,
-                    cache_write_1h: extract_cache_write_1h(usage).min(cache_write),
-                    reasoning: 0,
-                }
-            },
-            0.0,
-        )
-        .with_billing(billing_provider, billing_origin)
-        .with_pricing_model(&raw_model),
+                    .max(0),
+                cache_write,
+                cache_write_1h: extract_cache_write_1h(usage).min(cache_write),
+                reasoning: 0,
+            }
+        },
+        0.0,
     )
+    .with_billing(billing_provider, billing_origin)
+    .with_pricing_model(&raw_model);
+    message.timestamp_is_inferred = recorded_timestamp.is_none();
+    Some(message)
 }
 
 /// Internal Claude Code system/tool tags that should NOT be counted as human turns.
@@ -2493,7 +2498,7 @@ fn finalize_headless_state(
         return None;
     }
 
-    let message = UnifiedMessage::new(
+    let mut message = UnifiedMessage::new(
         client_id,
         model,
         provider_id,
@@ -2512,6 +2517,7 @@ fn finalize_headless_state(
     .with_billing(billing_provider, billing_origin)
     .with_pricing_model(&raw_model);
 
+    message.timestamp_is_inferred = state.timestamp_ms.is_none();
     *state = ClaudeHeadlessState::default();
     Some(message)
 }
