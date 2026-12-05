@@ -37391,6 +37391,85 @@ mod tests {
         }
 
         #[test]
+        #[serial]
+        fn timestamp_windows_mark_earlier_kiro_snapshot_usage_partial_after_cache_hits() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let write_time = chrono::DateTime::parse_from_rfc3339("2026-07-04T12:00:00Z")
+                .unwrap()
+                .timestamp_millis();
+            let day = 86_400_000;
+            let mut windows = [
+                ("before-write", write_time - 3 * day, write_time - 2 * day),
+                ("after-write", write_time + 1, write_time + day),
+            ]
+            .map(|(name, start, end)| ReportWindow {
+                name: name.into(),
+                since: Some(format!("@{start}")),
+                until: Some(format!("@{end}")),
+            })
+            .to_vec();
+            windows.push(ReportWindow {
+                name: "calendar".into(),
+                since: Some("2026-07-04".into()),
+                until: Some("2026-07-04".into()),
+            });
+
+            let fixtures = [
+                (
+                    "global.chat",
+                    r#"{"chat":[{"role":"human","content":"abcdefgh"},{"role":"bot","content":"ijkl"}]}"#,
+                ),
+                (
+                    "workspace.json",
+                    r#"{"sessionId":"workspace","selectedModel":"auto","history":[{"promptLogs":[{"prompt":"abcdefgh"}],"message":{"role":"assistant","content":"ijkl"}}]}"#,
+                ),
+            ];
+            let rt = runtime();
+            for (name, contents) in fixtures {
+                let home = tempfile::TempDir::new().unwrap();
+                let root = home
+                    .path()
+                    .join(".config/Kiro/User/globalStorage/kiro.kiroagent/workspace");
+                std::fs::create_dir_all(&root).unwrap();
+                let mut file = std::fs::File::create(root.join(name)).unwrap();
+                std::io::Write::write_all(&mut file, contents.as_bytes()).unwrap();
+                file.set_times(std::fs::FileTimes::new().set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_millis(write_time as u64),
+                ))
+                .unwrap();
+                drop(file);
+
+                let mut opts = options(
+                    home.path(),
+                    "UTC",
+                    GroupBy::ClientSession,
+                    WorktreeRollup::Separate,
+                    (None, None, None),
+                );
+                opts.clients = Some(vec!["kiro".into()]);
+                for phase in ["cold", "warm"] {
+                    let result = rt
+                        .block_on(get_model_reports_v2(opts.clone(), &windows))
+                        .unwrap();
+                    assert!(result[0].report.entries.is_empty(), "{name} {phase}");
+                    assert!(
+                        result[0].timed_activity.as_ref().unwrap().incomplete,
+                        "{name} {phase}"
+                    );
+                    assert!(result[1].report.entries.is_empty(), "{name} {phase}");
+                    assert!(
+                        !result[1].timed_activity.as_ref().unwrap().incomplete,
+                        "{name} {phase}"
+                    );
+                    assert_eq!(result[2].report.total_input, 2, "{name} {phase}");
+                    assert_eq!(result[2].report.total_output, 1, "{name} {phase}");
+                }
+            }
+        }
+
+        #[test]
         fn timestamp_windows_skip_kiro_calendar_aggregates() {
             let start = 1_772_887_200_000;
             let mut message = UnifiedMessage::new(

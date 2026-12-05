@@ -22,7 +22,7 @@ use super::utils::{
     back_anchor_timestamp, estimate_tokens, file_modified_timestamp_ms, for_each_json_line,
     session_id_from_path, sqlite_for_each_row,
 };
-use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
+use super::{normalize_workspace_key, workspace_label_from_key, TimestampEvidence, UnifiedMessage};
 use crate::TokenBreakdown;
 use serde::Deserialize;
 use serde_json::Value;
@@ -209,6 +209,15 @@ pub(crate) fn has_event_timestamp(message: &UnifiedMessage) -> bool {
         && !key.ends_with(":workspace-session")
         && !key.ends_with(":globalstorage")
         && !key.contains(":globalstorage:exec:")
+}
+
+fn mark_untimed_snapshot(message: &mut UnifiedMessage) {
+    // A snapshot can include usage before its file was written. It supplies
+    // no trustworthy start, and a missing write time leaves both bounds open.
+    message.timestamp_is_inferred = true;
+    if message.timestamp > 0 {
+        message.timestamp_evidence = TimestampEvidence::AccumulatedSince(0);
+    }
 }
 
 pub fn parse_kiro_file(path: &Path) -> Vec<UnifiedMessage> {
@@ -1220,6 +1229,7 @@ fn parse_kiro_global_storage_file(path: &Path) -> Vec<UnifiedMessage> {
         0.0,
         Some(dedup_key),
     );
+    mark_untimed_snapshot(&mut message);
     message.message_count = 1;
     message.is_turn_start = true;
     message.set_workspace(workspace_key, workspace_label);
@@ -1459,6 +1469,7 @@ fn try_parse_kiro_workspace_session(
         0.0,
         Some(format!("{}:workspace-session", session_id)),
     );
+    mark_untimed_snapshot(&mut message);
     message.message_count = prompt_log_count.max(1);
     message.is_turn_start = true;
     message.set_workspace(workspace_key, workspace_label);
