@@ -36811,6 +36811,98 @@ mod tests {
 
         #[test]
         #[serial]
+        fn timestamp_windows_mark_both_fx_snapshot_shapes_partial_while_the_session_overlaps() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let ms = |value: &str| {
+                chrono::DateTime::parse_from_rfc3339(value)
+                    .unwrap()
+                    .timestamp_millis()
+            };
+            let start = ms("2026-05-02T00:00:00Z");
+            let updated_at = start + 36 * 3_600_000;
+            let root = client_scan_root(home.path(), ClientId::Fx);
+            for (session, usage) in [
+                (
+                    "modeled",
+                    serde_json::json!({"models": [{"model": "gpt-5", "input_tokens": 80}]}),
+                ),
+                (
+                    "total",
+                    serde_json::json!({"models": [], "input_tokens": 20}),
+                ),
+            ] {
+                let path = root.join(session);
+                std::fs::create_dir_all(&path).unwrap();
+                std::fs::write(
+                    path.join("session.json"),
+                    serde_json::json!({
+                        "created_at_ms": start - 3_600_000,
+                        "updated_at_ms": updated_at
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                std::fs::write(
+                    path.join("usage-v2.json"),
+                    serde_json::json!({
+                        "session_id": session,
+                        "snapshot": usage
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            let windows = [
+                ("overlap", start, start + 86_400_000),
+                ("after-update", updated_at + 1, updated_at + 86_400_000),
+                ("before-creation", start - 86_400_000, start - 3_600_000),
+            ]
+            .map(|(name, start, end)| ReportWindow {
+                name: name.into(),
+                since: Some(format!("@{start}")),
+                until: Some(format!("@{end}")),
+            });
+            let calendar = ReportWindow {
+                name: "calendar".into(),
+                since: Some("2026-05-03".into()),
+                until: Some("2026-05-03".into()),
+            };
+            let mut opts = options(
+                home.path(),
+                "UTC",
+                GroupBy::ClientSession,
+                WorktreeRollup::Separate,
+                (None, None, None),
+            );
+            opts.clients = Some(vec!["fx".into()]);
+            let rt = runtime();
+            for phase in ["cold", "warm"] {
+                let reports = rt
+                    .block_on(get_model_reports_v2(opts.clone(), &windows))
+                    .unwrap();
+                for (report, partial) in reports.iter().zip([true, false, false]) {
+                    assert_eq!(report.report.total_input, 0, "{phase}");
+                    assert_eq!(
+                        report.timed_activity.as_ref().unwrap().incomplete,
+                        partial,
+                        "{phase}"
+                    );
+                }
+                let reports = rt
+                    .block_on(get_model_reports_v2(
+                        opts.clone(),
+                        std::slice::from_ref(&calendar),
+                    ))
+                    .unwrap();
+                assert_eq!(reports[0].report.total_input, 100, "{phase}");
+            }
+        }
+
+        #[test]
+        #[serial]
         fn timestamp_windows_report_partial_for_hermes_session_activity_after_its_start_day() {
             let cache_home = tempfile::TempDir::new().unwrap();
             let home = tempfile::TempDir::new().unwrap();

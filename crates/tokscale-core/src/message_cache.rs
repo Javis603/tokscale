@@ -2562,7 +2562,8 @@ fn parser_version(client: ClientId) -> u32 {
         // byte-identical before and after, so only this bump discards the v1
         // rows still holding a provider-reported zero.
         // v2->v3: preserve prefixed raw model identities for custom pricing.
-        ClientId::Fx => 4,
+        // v4->v5: retain the session lifetime for exact-window coverage.
+        ClientId::Fx => 5,
         // v1->v2: `amp threads export` payloads carry a per-message
         // `usage.timestamp`. Reparse old rows so those messages move off the
         // synthesized `created + messageId * 1000` time onto their real day.
@@ -11812,8 +11813,7 @@ mod tests {
         // the first scan. That is why widening the identity needs no
         // parser_version bump: nothing byte-identical parses differently, and
         // every pre-existing entry is already rebuilt exactly once. The counter
-        // below also includes the cost-provenance and raw-model pricing changes;
-        // neither is caused by adding the session sidecar to the fingerprint.
+        // below also includes cost provenance, raw-model pricing, and timing changes.
         let legacy = SourceFingerprint {
             related_files: Vec::new(),
             ..moved
@@ -11822,7 +11822,7 @@ mod tests {
             SourceFingerprint::check_fx_path_samples_only(&usage_path, Some(&legacy)),
             Some(FingerprintStatus::Changed(_))
         ));
-        assert_eq!(parser_version(ClientId::Fx), 4);
+        assert_eq!(parser_version(ClientId::Fx), 5);
     }
 
     #[test]
@@ -11833,7 +11833,8 @@ mod tests {
         // this bump discards the v1 rows still holding the authoritative zero.
         // Generation 3 rebuilds v2 rows missing the prefixed raw model key.
         // Generation 4 records that FX snapshots lack exact event timing.
-        assert_eq!(parser_version(ClientId::Fx), 4);
+        // Generation 5 preserves their possible lifetime for overlap checks.
+        assert_eq!(parser_version(ClientId::Fx), 5);
     }
 
     #[test]
