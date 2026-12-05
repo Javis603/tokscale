@@ -160,17 +160,18 @@ fn parse_sdk_file(path: &Path) -> Vec<UnifiedMessage> {
         if tokens.total() == 0 {
             return;
         }
-        let timestamp = record
+        let event_timestamp = record
             .get("_createdAt")
             .and_then(parse_timestamp_value)
-            .or_else(|| record.get("timestamp").and_then(parse_timestamp_value))
-            .unwrap_or(fallback);
+            .or_else(|| record.get("timestamp").and_then(parse_timestamp_value));
+        let timestamp = event_timestamp.unwrap_or(fallback);
         let session = text(&record, "session_id")
             .or_else(|| text(&record, "sessionId"))
             .unwrap_or_else(|| fallback_session.to_owned());
         let provider = inferred_provider_from_model(&model).unwrap_or("proma");
         let mut message =
             UnifiedMessage::new("proma", &model, provider, session, timestamp, tokens, 0.0);
+        message.timestamp_is_inferred = event_timestamp.is_none();
         if let Some(cwd) = text(&record, "cwd") {
             let key = normalize_workspace_key(&cwd);
             let label = key.as_deref().and_then(workspace_label_from_key);

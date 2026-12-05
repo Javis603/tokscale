@@ -39,6 +39,7 @@ pub use sessionize::{
     compute_daily_active_time, compute_daily_active_time_in, compute_time_metrics, sessionize,
     SessionInterval, TimeMetrics, DEFAULT_IDLE_GAP_MS,
 };
+use sessions::TimestampEvidence;
 pub use sessions::{CostSource, SharedStr, UnifiedMessage};
 
 use rayon::prelude::*;
@@ -1105,6 +1106,17 @@ pub struct ModelReportV2 {
     /// Included in the all-time total, excluded from every dated report.
     pub undated_tokens: TokenBreakdown,
     pub claude_desktop_cache: Option<claude_desktop::Coverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timed_activity: Option<TimedReportActivity>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimedReportActivity {
+    /// Hour-long intervals anchored at the timestamp window's inclusive start.
+    pub hourly: BTreeMap<i64, BTreeMap<String, HourlyClientUsage>>,
+    pub active_time_ms: i64,
+    pub incomplete: bool,
 }
 
 const UNKNOWN_WORKSPACE_LABEL: &str = "Unknown workspace";
@@ -1340,6 +1352,7 @@ struct PricingWindow<'a> {
     /// Local reports without recovery may discard historical Codex rows.
     discard_historical_codex: bool,
     preserve_pricing_warning: bool,
+    requires_exact_timing: bool,
 }
 
 impl<'a> PricingWindow<'a> {
@@ -1347,14 +1360,26 @@ impl<'a> PricingWindow<'a> {
         if options.year.is_none() && options.since.is_none() && options.until.is_none() {
             return None;
         }
-        Some(Self {
+        Some(Self::from_bounds(options, settings))
+    }
+
+    fn from_bounds(options: &'a ReportOptions, settings: &scanner::ScannerSettings) -> Self {
+        Self {
             year: options.year.as_deref(),
             since: options.since.as_deref(),
             until: options.until.as_deref(),
             timezone: bucket_tz::BucketTimezone::from_scanner_settings(settings),
             discard_historical_codex: false,
             preserve_pricing_warning: false,
-        })
+            requires_exact_timing: false,
+        }
+    }
+
+    fn for_timestamp_report(options: &'a ReportOptions) -> Self {
+        Self {
+            requires_exact_timing: true,
+            ..Self::from_bounds(options, &options.scanner_settings)
+        }
     }
 
     fn for_model_report(options: &'a ReportOptions, recovery_active: bool) -> Option<Self> {
@@ -1370,12 +1395,19 @@ impl<'a> PricingWindow<'a> {
     }
 
     fn matches(&self, message: &UnifiedMessage) -> bool {
+        if self.year.is_none() && self.since.is_none() && self.until.is_none() {
+            return true;
+        }
         let pinned_date = self
             .timezone
             .is_pinned()
             .then(|| message.date_in_timezone(&self.timezone))
             .flatten();
         self.matches_date(pinned_date.as_deref().unwrap_or(&message.date))
+            || matches!(
+                message.timestamp_evidence,
+                TimestampEvidence::RecordedCopy(timestamp) if self.matches_timestamp(timestamp)
+            )
     }
 
     fn matches_timestamp(&self, timestamp: i64) -> bool {
@@ -2290,7 +2322,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         let is_claude = cached.is_claude_namespace();
         let mut messages = cached.messages;
         if is_claude {
-            sessions::claudecode::reconcile_advisor_billing(&mut messages);
+            sessions::claudecode::reconcile_advisor_metadata(&mut messages);
         }
         apply_pricing_to_messages(&mut messages, pricing);
         messages
@@ -2402,6 +2434,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         for index in fallback_timestamp_indices {
             if let Some(message) = messages.get_mut(*index) {
                 message.set_timestamp(fallback_timestamp);
+                message.timestamp_is_inferred = true;
             }
         }
         refresh_and_price_sieved(&mut messages, pricing, price_window);
@@ -2612,6 +2645,11 @@ fn parse_all_messages_streaming<S: MessageSink>(
         // retained Claude history may no longer exist in the live file.
         // Ordinary current-generation sources instead report the fresh
         // readable prefix and retire their stale cache on a failed read.
+        let rebuild_timing = price_window.is_some_and(|window| window.requires_exact_timing)
+            && cached
+                .as_ref()
+                .is_some_and(|entry| entry.needs_claude_timing_rebuild());
+        let needs_full_parse = rebuild_retention_provenance || rebuild_timing;
         let preserve_cached_on_failure = cached.as_ref().is_some_and(|entry| {
             entry.billing_identity_generation == 0
                 || matches!(history, HistoryRetention::RetainObserved { .. })
@@ -2646,7 +2684,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 let Some(entry) = cached.take() else {
                     unreachable!("an uncached source always builds a complete fingerprint")
                 };
-                if !rebuild_retention_provenance && !entry.messages.is_empty() {
+                if !needs_full_parse && !entry.messages.is_empty() {
                     let retained_message_keys = entry.retained_message_keys();
                     let mut messages = entry.messages;
                     refresh_and_price_sieved(&mut messages, pricing, price_window);
@@ -2665,10 +2703,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         };
 
         if let Some(entry) = cached.take() {
-            if !rebuild_retention_provenance
-                && entry.fingerprint == fingerprint
-                && !entry.messages.is_empty()
-            {
+            if !needs_full_parse && entry.fingerprint == fingerprint && !entry.messages.is_empty() {
                 let retained_message_keys = entry.retained_message_keys();
                 let mut messages = entry.messages;
                 refresh_and_price_sieved(&mut messages, pricing, price_window);
@@ -2682,10 +2717,11 @@ fn parse_all_messages_streaming<S: MessageSink>(
             cached = Some(entry);
         }
 
-        // An entry that needs its retention provenance rebuilt has to take the
-        // full parse, which is what re-derives it.
+        // Recover live timing and retention evidence before resuming appends.
         let resumed = match (resume, cached.as_ref()) {
-            (Some(resume), Some(entry)) if !rebuild_retention_provenance => {
+            (Some(resume), Some(entry))
+                if !needs_full_parse && !entry.needs_claude_timing_rebuild() =>
+            {
                 resume(path, entry, &fingerprint)
             }
             _ => None,
@@ -2735,7 +2771,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     );
                 }
                 if identity == message_cache::CacheIdentity::for_client(ClientId::Claude) {
-                    let changed = sessions::claudecode::reconcile_advisor_billing(&mut messages);
+                    let changed = sessions::claudecode::reconcile_advisor_metadata(&mut messages);
                     // Retained tail rows are outside the parser checkpoint.
                     // Only a changed live prefix requires a fresh full parse.
                     if changed.iter().any(|&index| index < live_message_count) {
@@ -2744,6 +2780,12 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 }
             }
         }
+        let inferred_indices = if matches!(history, HistoryRetention::LiveFileOnly) {
+            fingerprint.mark_ambiguous_timestamps(&mut messages);
+            message_cache::encode_timestamp_evidence(&messages)
+        } else {
+            Vec::new()
+        };
         let cache_entry = if messages.is_empty() || !cacheable {
             None
         } else {
@@ -2753,7 +2795,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     path,
                     fingerprint,
                     messages.clone(),
-                    Vec::new(),
+                    inferred_indices,
                     None,
                 ),
                 HistoryRetention::RetainObserved { .. } => {
@@ -3121,7 +3163,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                         path,
                         fingerprint_after,
                         messages.clone(),
-                        Vec::new(),
+                        message_cache::encode_timestamp_evidence(&messages),
                         None,
                     )
                     .with_prime_accounting(accounting.clone())
@@ -4152,7 +4194,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             apply_pricing_if_available(message, pricing);
         }
     }
-    for index in sessions::claudecode::reconcile_advisor_billing(&mut claude_messages) {
+    for index in sessions::claudecode::reconcile_advisor_metadata(&mut claude_messages) {
         apply_pricing_if_available(&mut claude_messages[index], pricing);
     }
     claude_turns.resolve_legacy_rows(scan_result.get(ClientId::Claude), &claude_home);
@@ -6112,6 +6154,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
     let deduped_trae_messages = dedupe_latest_trae_messages(trae_messages);
     all_messages.extend(deduped_trae_messages);
 
+    let first_tencent_message = all_messages.len();
     let codebuddy_outcomes: Vec<CachedParseOutcome> = scan_result
         .get(ClientId::CodeBuddy)
         .par_iter()
@@ -6128,14 +6171,20 @@ fn parse_all_messages_streaming<S: MessageSink>(
             outcome
         })
         .collect();
-    let mut codebuddy_seen: HashSet<String> = HashSet::new();
+    let mut codebuddy_seen: HashMap<String, usize> = HashMap::new();
     for outcome in codebuddy_outcomes {
-        all_messages.extend(outcome.messages.into_iter().filter(|message| {
-            message
-                .dedup_key
-                .as_ref()
-                .is_none_or(|key| codebuddy_seen.insert(key.clone()))
-        }));
+        for message in outcome.messages {
+            if let Some(key) = &message.dedup_key {
+                let index = *codebuddy_seen
+                    .entry(key.clone())
+                    .or_insert(all_messages.len());
+                if let Some(existing) = all_messages.get_mut(index) {
+                    existing.borrow_event_timestamp(&message);
+                    continue;
+                }
+            }
+            all_messages.push(message);
+        }
         if let Some(entry) = outcome.cache_entry {
             source_cache.insert(entry);
         }
@@ -6190,6 +6239,21 @@ fn parse_all_messages_streaming<S: MessageSink>(
         workbuddy_detailed_messages,
         workbuddy_fallback_messages,
     ));
+
+    // A warm source read may skip pricing an inferred calendar date before
+    // deduplication learns that the recorded event falls inside the window.
+    if let Some(window) = price_window.filter(|_| pricing.is_some()) {
+        for message in &mut all_messages[first_tencent_message..] {
+            if message.estimate_status == sessions::EstimateStatus::Unpriced
+                && matches!(
+                    message.timestamp_evidence,
+                    TimestampEvidence::RecordedCopy(timestamp) if window.matches_timestamp(timestamp)
+                )
+            {
+                apply_pricing_if_available(message, pricing);
+            }
+        }
+    }
 
     let scope = token_monitor::Scope {
         home_dir,
@@ -6276,7 +6340,7 @@ fn partition_workbuddy_paths(paths: &[PathBuf]) -> (Vec<&PathBuf>, Vec<&PathBuf>
 }
 
 fn merge_workbuddy_messages(
-    detailed_messages: Vec<UnifiedMessage>,
+    mut detailed_messages: Vec<UnifiedMessage>,
     fallback_messages: Vec<UnifiedMessage>,
 ) -> Vec<UnifiedMessage> {
     // The SQLite fallback carries ONE cumulative row per session (dated solely by
@@ -6322,6 +6386,12 @@ fn merge_workbuddy_messages(
             } else {
                 parents[left] = right;
             }
+        }
+    }
+    for index in 0..detailed_messages.len() {
+        let root = sessions::utils::disjoint_set_root(&mut parents, index);
+        if let Ok([winner, copy]) = detailed_messages.get_disjoint_mut([root, index]) {
+            winner.borrow_event_timestamp(copy);
         }
     }
     let mut merged: Vec<_> = detailed_messages
@@ -7298,6 +7368,7 @@ pub async fn get_model_report_v2(options: ReportOptions) -> Result<ModelReportV2
     Ok(ModelReportV2 {
         undated_tokens,
         claude_desktop_cache,
+        timed_activity: None,
         report: ModelReport {
             entries,
             sessions,
@@ -7313,11 +7384,11 @@ pub async fn get_model_report_v2(options: ReportOptions) -> Result<ModelReportV2
     })
 }
 
-/// One named date window for [`get_model_reports_v2`].
+/// One named date or timestamp window for [`get_model_reports_v2`].
 ///
 /// Bounds are inclusive `YYYY-MM-DD` day keys in the scan's bucket timezone, and
 /// `None` leaves that side open, exactly like [`ReportOptions::since`] and
-/// [`ReportOptions::until`].
+/// [`ReportOptions::until`]. Two `@epochMillis` bounds select a half-open timestamp interval.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportWindow {
     pub name: String,
@@ -7325,9 +7396,149 @@ pub struct ReportWindow {
     pub until: Option<String>,
 }
 
+impl ReportWindow {
+    /// Timestamp windows require both bounds, expressed as @epochMillis.
+    /// The start is inclusive and the end is exclusive.
+    pub fn timestamp_bounds(&self) -> Result<Option<std::ops::Range<i64>>, String> {
+        let since = self
+            .since
+            .as_deref()
+            .and_then(|bound| bound.strip_prefix('@'));
+        let until = self
+            .until
+            .as_deref()
+            .and_then(|bound| bound.strip_prefix('@'));
+        if since.is_none() && until.is_none() {
+            return Ok(None);
+        }
+        let timestamp = |bound: Option<&str>| {
+            let millis = bound?.parse::<i64>().ok()?;
+            chrono::DateTime::from_timestamp_millis(millis)?;
+            Some(millis)
+        };
+        match (timestamp(since), timestamp(until)) {
+            (Some(start), Some(end)) if start < end => Ok(Some(start..end)),
+            _ => Err(format!(
+                "--window '{}' requires two increasing @epochMillis bounds",
+                self.name
+            )),
+        }
+    }
+}
+
+fn exact_accounting_timestamp(message: &UnifiedMessage) -> Option<i64> {
+    if recovery::is_daily(message) || claude_desktop::is_undated_balance(message) {
+        return None;
+    }
+    let timestamp = message.event_timestamp()?;
+    let exact = match message.client.as_str() {
+        "cursor" => !sessions::cursor::is_day_only_usage(message),
+        "kiro" => sessions::kiro::has_event_timestamp(message),
+        "hermes" => sessions::hermes::message_logged_day(message).is_some(),
+        // The Capy endpoint provides whole buckets, without event timestamps.
+        "capy" => false,
+        _ => true,
+    };
+    exact.then_some(timestamp)
+}
+
+fn message_in_report_window(
+    message: &UnifiedMessage,
+    options: &ReportOptions,
+    timestamps: Option<&std::ops::Range<i64>>,
+) -> bool {
+    match timestamps {
+        Some(bounds) => {
+            exact_accounting_timestamp(message).is_some_and(|timestamp| bounds.contains(&timestamp))
+        }
+        None => message_passes_report_filter(message, options),
+    }
+}
+
+fn untimed_usage_overlaps(
+    message: &UnifiedMessage,
+    window: &ReportOptions,
+    bounds: &std::ops::Range<i64>,
+) -> bool {
+    if message.client == "capy" {
+        if let Some((start, Some(end))) = sessions::capy::usage_bucket_bounds(message) {
+            return start < bounds.end && end > bounds.start;
+        }
+    }
+    const HALF_DAY_MS: i64 = 12 * 60 * 60 * 1000;
+    if message.client == "cursor" && sessions::cursor::is_day_only_usage(message) {
+        return message.timestamp - HALF_DAY_MS < bounds.end
+            && message.timestamp + HALF_DAY_MS > bounds.start;
+    }
+    let calendar_overlaps = || {
+        date_passes_report_filter(
+            &message.date,
+            None,
+            window.since.as_deref(),
+            window.until.as_deref(),
+        )
+    };
+    match message.timestamp_evidence {
+        TimestampEvidence::AccumulatedSince(start) => {
+            return (start == 0 || start < bounds.end) && message.timestamp >= bounds.start;
+        }
+        TimestampEvidence::PossibleUntil(latest) if latest > 0 && latest >= message.timestamp => {
+            // An Antigravity generation can fall back to the database write
+            // time. Its calendar date can supply coverage before that anchor.
+            let approximate_start = matches!(
+                message.client.as_str(),
+                "antigravity" | "antigravity-cli" | "antigravity-extension"
+            );
+            return latest >= bounds.start
+                && (message.timestamp <= 0
+                    || message.timestamp < bounds.end
+                    || (approximate_start && calendar_overlaps()));
+        }
+        _ => {}
+    }
+    message.timestamp <= 0
+        || claude_desktop::is_undated_balance(message)
+        || calendar_overlaps()
+        || (message.timestamp < bounds.end
+            && message
+                .timestamp
+                .saturating_add(message.duration_ms.unwrap_or(0))
+                > bounds.start)
+}
+
+fn timed_report_active_time(messages: &[UnifiedMessage], bounds: &std::ops::Range<i64>) -> i64 {
+    let gap = sessionize::DEFAULT_IDLE_GAP_MS;
+    let mut interner = sessionize::SpanInterner::default();
+    // An event just outside the window can meet an event inside it under
+    // the idle-gap rule. Keep that context before clipping merged intervals.
+    let spans = messages
+        .iter()
+        .filter_map(|message| {
+            let timestamp = exact_accounting_timestamp(message)?;
+            if timestamp >= bounds.end.saturating_add(gap)
+                || timestamp.saturating_add(message.duration_ms.unwrap_or(0).max(0))
+                    < bounds.start.saturating_sub(gap)
+            {
+                return None;
+            }
+            Some(sessionize::SessionSpan::from_message_at(
+                message,
+                timestamp,
+                &mut interner,
+            ))
+        })
+        .collect::<Vec<_>>();
+    sessionize::sessionize_spans(&spans, &interner, gap)
+        .iter()
+        .map(|interval| {
+            (interval.end_ts.min(bounds.end) - interval.start_ts.max(bounds.start)).max(0)
+        })
+        .sum()
+}
+
 /// The narrowest bounds that contain every window: a side is open when any
 /// window leaves it open.
-fn report_window_union(windows: &[ReportWindow]) -> (Option<String>, Option<String>) {
+fn report_window_union(windows: &[ReportOptions]) -> (Option<String>, Option<String>) {
     let since = windows
         .iter()
         .map(|window| window.since.as_ref())
@@ -7380,7 +7591,31 @@ pub async fn get_model_reports_v2(
     );
     // Estimated prices only matter inside some window. Pricing the union keeps
     // that per-call saving without leaving any window's messages unpriced.
-    let (union_since, union_until) = report_window_union(windows);
+    let zone = BucketTimezone::from_scanner_settings(&options.scanner_settings);
+    let timestamps = windows
+        .iter()
+        .map(ReportWindow::timestamp_bounds)
+        .collect::<Result<Vec<_>, _>>()?;
+    let window_options: Vec<_> = windows
+        .iter()
+        .zip(&timestamps)
+        .map(|(window, timestamps)| {
+            let (since, until) = match timestamps {
+                Some(bounds) => (
+                    Some(zone.day_key(bounds.start)),
+                    Some(zone.day_key(bounds.end - 1)),
+                ),
+                None => (window.since.clone(), window.until.clone()),
+            };
+            ReportOptions {
+                since,
+                until,
+                year: None,
+                ..options.clone()
+            }
+        })
+        .collect();
+    let (union_since, union_until) = report_window_union(&window_options);
     let union = ReportOptions {
         since: union_since,
         until: union_until,
@@ -7389,7 +7624,11 @@ pub async fn get_model_reports_v2(
     };
     // An open-ended window usually needs the full cache, so keep the bulk
     // reader for the combined Today, Month and All Time scan.
-    let price_window = if union.until.is_some() {
+    // A timestamp report needs Codex spans from outside its calendar dates
+    // for activity clipping. The date predicate still limits estimated pricing.
+    let price_window = if timestamps.iter().any(Option::is_some) {
+        Some(PricingWindow::for_timestamp_report(&union))
+    } else if union.until.is_some() {
         PricingWindow::for_model_report(&union, recovery::applicable(&home_dir))
     } else {
         PricingWindow::new(&union, &options.scanner_settings)
@@ -7406,28 +7645,62 @@ pub async fn get_model_reports_v2(
 
     let mut labeler = WorkspaceLabeler::default();
     let mut reports = Vec::with_capacity(windows.len());
-    for (index, window) in windows.iter().enumerate() {
-        let window_options = ReportOptions {
-            since: window.since.clone(),
-            until: window.until.clone(),
-            year: None,
-            ..options.clone()
-        };
+    for (index, (window, bounds)) in window_options.iter().zip(&timestamps).enumerate() {
+        let matches =
+            |message: &UnifiedMessage| message_in_report_window(message, window, bounds.as_ref());
+        let incomplete = bounds.as_ref().is_some_and(|bounds| {
+            messages.iter().any(|message| {
+                (message.tokens.total() > 0 || message.cost > 0.0 || message.message_count > 0)
+                    && exact_accounting_timestamp(message).is_none()
+                    && untimed_usage_overlaps(message, window, bounds)
+            })
+        });
+        let active_time_ms = bounds
+            .as_ref()
+            .map(|bounds| timed_report_active_time(&messages, bounds));
         let mut filtered = if index + 1 == windows.len() {
-            filter_messages_for_report(std::mem::take(&mut messages), &window_options)
+            let mut filtered = std::mem::take(&mut messages);
+            filtered.retain(matches);
+            filtered
         } else {
             messages
                 .iter()
-                .filter(|message| message_passes_report_filter(message, &window_options))
+                .filter(|message| matches(message))
                 .cloned()
                 .collect()
         };
+        if bounds.is_some() {
+            for message in &mut filtered {
+                if let TimestampEvidence::RecordedCopy(timestamp) = message.timestamp_evidence {
+                    message.timestamp = timestamp;
+                    message.rebucket_date(&zone);
+                }
+            }
+        }
         resolve_codex_parent_session_ids(&mut filtered);
         let sessions = if session_grouped {
             aggregate_session_metadata(&filtered)
         } else {
             Vec::new()
         };
+        let timed_activity = bounds.as_ref().map(|bounds| {
+            let mut hourly = BTreeMap::<i64, BTreeMap<String, HourlyClientUsage>>::new();
+            for message in &filtered {
+                let hour =
+                    bounds.start + (message.timestamp - bounds.start) / 3_600_000 * 3_600_000;
+                hourly
+                    .entry(hour)
+                    .or_default()
+                    .entry(message.client.to_string())
+                    .or_default()
+                    .add(message);
+            }
+            TimedReportActivity {
+                hourly,
+                active_time_ms: active_time_ms.unwrap_or_default(),
+                incomplete,
+            }
+        });
         let mut fold = ModelUsageFold::with_labeler(
             &options.group_by,
             options.worktree_rollup,
@@ -7450,6 +7723,7 @@ pub async fn get_model_reports_v2(
         let total_cost: f64 = entries.iter().map(|e| e.cost).sum::<f64>() + 0.0;
         reports.push(ModelReportV2 {
             undated_tokens,
+            timed_activity,
             claude_desktop_cache: claude_desktop_cache.clone(),
             report: ModelReport {
                 entries,
@@ -7578,14 +7852,71 @@ pub async fn get_monthly_report(options: ReportOptions) -> Result<MonthlyReport,
 struct HourAggregator {
     clients: HashSet<String>,
     models: HashSet<String>,
-    input: i64,
-    output: i64,
-    cache_read: i64,
-    cache_write: i64,
-    reasoning: i64,
+    totals: HourlyTotals,
+}
+
+/// Per-hour accounting shared by the standalone report and its grouped output
+/// from model scans.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HourlyTotals {
+    #[serde(flatten)]
+    tokens: TokenBreakdown,
     message_count: i32,
     turn_count: i32,
     cost: f64,
+}
+
+impl HourlyTotals {
+    fn add(&mut self, msg: &UnifiedMessage) {
+        self.tokens.add_assign_saturating(&msg.tokens);
+        self.message_count += msg.message_count.max(0);
+        self.turn_count += i32::from(msg.is_turn_start);
+        self.cost += msg.cost;
+    }
+}
+
+fn usage_hour(msg: &UnifiedMessage, zone: &bucket_tz::BucketTimezone) -> Option<String> {
+    if recovery::is_daily(msg) || claude_desktop::is_undated_balance(msg) {
+        return None;
+    }
+    if msg.timestamp > 0 {
+        if let Some(hour) = zone.hour_key(msg.timestamp) {
+            return Some(hour);
+        }
+    }
+    Some(format!("{} 00:00", msg.date))
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct HourlyClientUsage {
+    #[serde(flatten)]
+    totals: HourlyTotals,
+    models: BTreeMap<String, HourlyModelUsage>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+struct HourlyModelUsage {
+    #[serde(flatten)]
+    totals: HourlyTotals,
+    unpriced: TokenBreakdown,
+}
+
+impl HourlyClientUsage {
+    fn add(&mut self, message: &UnifiedMessage) {
+        self.totals.add(message);
+        let model =
+            model_name_for_grouping(&message.client, &message.provider_id, &message.model_id);
+        let usage = self.models.entry(model).or_default();
+        usage.totals.add(message);
+        if !matches!(
+            message.estimate_status,
+            sessions::EstimateStatus::Authoritative | sessions::EstimateStatus::CurrentEstimate
+        ) && !message.has_authoritative_cost()
+        {
+            usage.unpriced.add_assign_saturating(&message.tokens);
+        }
+    }
 }
 
 fn aggregate_hourly_usage_entries(
@@ -7595,15 +7926,8 @@ fn aggregate_hourly_usage_entries(
     let mut hour_map: HashMap<String, HourAggregator> = HashMap::new();
 
     for msg in messages {
-        if recovery::is_daily(&msg) || claude_desktop::is_undated_balance(&msg) {
+        let Some(hour_key) = usage_hour(&msg, &bucket_timezone) else {
             continue;
-        }
-        let hour_key = if msg.timestamp > 0 {
-            bucket_timezone
-                .hour_key(msg.timestamp)
-                .unwrap_or_else(|| format!("{} 00:00", msg.date))
-        } else {
-            format!("{} 00:00", msg.date)
         };
 
         let entry = hour_map.entry(hour_key).or_default();
@@ -7613,16 +7937,7 @@ fn aggregate_hourly_usage_entries(
             &msg.provider_id,
             &msg.model_id,
         ));
-        entry.input = entry.input.saturating_add(msg.tokens.input);
-        entry.output = entry.output.saturating_add(msg.tokens.output);
-        entry.cache_read = entry.cache_read.saturating_add(msg.tokens.cache_read);
-        entry.cache_write = entry.cache_write.saturating_add(msg.tokens.cache_write);
-        entry.reasoning = entry.reasoning.saturating_add(msg.tokens.reasoning);
-        entry.message_count += msg.message_count.max(0);
-        if msg.is_turn_start {
-            entry.turn_count += 1;
-        }
-        entry.cost += msg.cost;
+        entry.totals.add(&msg);
     }
 
     let mut entries: Vec<HourlyUsage> = hour_map
@@ -7639,14 +7954,14 @@ fn aggregate_hourly_usage_entries(
                 models.sort();
                 models
             },
-            input: agg.input,
-            output: agg.output,
-            cache_read: agg.cache_read,
-            cache_write: agg.cache_write,
-            message_count: agg.message_count,
-            turn_count: agg.turn_count,
-            reasoning: agg.reasoning,
-            cost: agg.cost,
+            input: agg.totals.tokens.input,
+            output: agg.totals.tokens.output,
+            cache_read: agg.totals.tokens.cache_read,
+            cache_write: agg.totals.tokens.cache_write,
+            message_count: agg.totals.message_count,
+            turn_count: agg.totals.turn_count,
+            reasoning: agg.totals.tokens.reasoning,
+            cost: agg.totals.cost,
         })
         .collect();
 
@@ -9139,7 +9454,7 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     if include_all || clients.iter().any(|client| client == "claude") {
         claude_desktop::read(Path::new(&home_dir)).merge_into(&mut claude_messages);
     }
-    sessions::claudecode::reconcile_advisor_billing(&mut claude_messages);
+    sessions::claudecode::reconcile_advisor_metadata(&mut claude_messages);
     claude_turns.resolve_legacy_rows(scan_result.get(ClientId::Claude), &claude_home);
     let claude_msgs: Vec<_> = claude_messages.iter().map(unified_to_parsed).collect();
     // Advisor calls and undated Desktop balances add usage, not extra replies.
@@ -10937,7 +11252,7 @@ fn load_or_parse_antigravity_db_source(
             path,
             fingerprint.unwrap(),
             scan.messages.clone(),
-            Vec::new(),
+            message_cache::inferred_timestamp_indices(&scan.messages),
             None,
         );
         return (scan.messages, Some(entry));
@@ -10971,9 +11286,15 @@ fn antigravity_wal_allows_cache(metadata: std::io::Result<std::fs::Metadata>) ->
 fn refresh_antigravity_cached_messages(
     entry: message_cache::CachedSourceEntry,
 ) -> Vec<UnifiedMessage> {
+    // Only WAL-free snapshots are cached, so the primary DB's write time
+    // describes the cached generation even when a newer read fails.
+    let latest_write = (entry.fingerprint.modified_ns / 1_000_000) as i64;
     let mut messages = entry.messages;
     for message in &mut messages {
         message.refresh_derived_fields();
+        if message.timestamp_is_inferred {
+            message.timestamp_evidence = TimestampEvidence::PossibleUntil(latest_write);
+        }
     }
     messages
 }
@@ -10994,6 +11315,7 @@ fn dedupe_antigravity_family_messages(messages: Vec<UnifiedMessage>) -> Vec<Unif
         {
             if let Some(&idx) = seen_response_ids.get(key) {
                 let existing = &mut unique[idx];
+                existing.borrow_event_timestamp(&message);
                 if existing.duration_ms.is_none_or(|duration| duration <= 0)
                     && message.duration_ms.is_some_and(|duration| duration > 0)
                     && existing.model_id == message.model_id
@@ -11080,6 +11402,8 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         hermes_last_active_ms: None,
         claude_entry_uuid: Default::default(),
         machine_label: None,
+        timestamp_is_inferred: false,
+        timestamp_evidence: Default::default(),
     }
 }
 
@@ -35512,6 +35836,7 @@ mod tests {
             ModelReportV2 {
                 undated_tokens,
                 claude_desktop_cache,
+                timed_activity: None,
                 report: crate::ModelReport {
                     sessions,
                     workspaces,
@@ -36145,11 +36470,1135 @@ mod tests {
         }
 
         #[test]
+        #[serial]
+        fn timestamp_window_is_half_open_over_a_daylight_saving_change() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let source_home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let project = client_scan_root(source_home.path(), ClientId::Claude).join("-tmp-timed");
+            std::fs::create_dir_all(&project).unwrap();
+            let rows = [
+                ("2026-03-07T12:39:59.999Z", "before", 100),
+                ("2026-03-07T12:40:00.000Z", "start", 10),
+                ("2026-03-08T06:55:00.000Z", "before_jump", 20),
+                ("2026-03-08T07:05:00.000Z", "after_jump", 30),
+                ("2026-03-08T12:39:59.999Z", "last", 40),
+                ("2026-03-08T12:40:00.000Z", "end", 200),
+            ];
+            let log = rows
+                .into_iter()
+                .map(|(time, id, tokens)| claude_line(time, id, "claude-sonnet-4-5", tokens, 0))
+                .collect::<String>();
+            std::fs::write(project.join("session.jsonl"), log).unwrap();
+            let ms = |timestamp| {
+                chrono::DateTime::parse_from_rfc3339(timestamp)
+                    .unwrap()
+                    .timestamp_millis()
+            };
+            let start = ms(rows[1].0);
+            let end = ms(rows[5].0);
+            assert_eq!(end - start, 86_400_000);
+            let rolling = ReportWindow {
+                name: "last24h".to_owned(),
+                since: Some(format!("@{start}")),
+                until: Some(format!("@{end}")),
+            };
+            let calendar = ReportWindow {
+                name: "today".to_owned(),
+                since: Some("2026-03-08".to_owned()),
+                until: Some("2026-03-08".to_owned()),
+            };
+            let opts = options(
+                source_home.path(),
+                "America/New_York",
+                GroupBy::ClientWorkspaceSession,
+                WorktreeRollup::Separate,
+                (None, None, None),
+            );
+            let rt = runtime();
+            for windows in [
+                [rolling.clone(), calendar.clone()],
+                [calendar.clone(), rolling.clone()],
+            ] {
+                let reports = rt
+                    .block_on(get_model_reports_v2(opts.clone(), &windows))
+                    .unwrap();
+                let timed = &reports[usize::from(windows[0].name != "last24h")];
+                let today = &reports[usize::from(windows[0].name != "today")];
+                assert_eq!(timed.report.total_input, 100);
+                assert_eq!(timed.report.total_messages, 4);
+                assert_eq!(timed.report.sessions.len(), 1);
+                assert_eq!(timed.report.workspaces.len(), 1);
+                let activity = timed.timed_activity.as_ref().unwrap();
+                assert_eq!(activity.hourly[&start]["claude"].totals.tokens.total(), 10);
+                assert_eq!(
+                    activity.hourly[&(start + 23 * 3_600_000)]["claude"]
+                        .totals
+                        .tokens
+                        .total(),
+                    40
+                );
+                assert_eq!(
+                    activity
+                        .hourly
+                        .values()
+                        .flat_map(|hour| hour.values())
+                        .map(|client| client.totals.tokens.total())
+                        .sum::<i64>(),
+                    100
+                );
+                assert_eq!(today.report.total_input, 290);
+                assert!(today.timed_activity.is_none());
+            }
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_keep_gemini_file_time_out_after_a_cache_hit() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let source_home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let chats = source_home.path().join(".gemini/tmp/project/chats");
+            std::fs::create_dir_all(&chats).unwrap();
+            let file = chats.join("session.jsonl");
+            std::fs::write(
+                &file,
+                concat!(
+                    "{\"type\":\"init\",\"model\":\"gemini-2.5-pro\",\"session_id\":\"fixture\"}\n",
+                    "{\"type\":\"gemini\",\"timestamp\":\"2026-05-02T00:00:00Z\",\"tokens\":{\"input\":30}}\n",
+                    "{\"type\":\"gemini\",\"tokens\":{\"input\":70}}\n"
+                ),
+            ).unwrap();
+            let start = chrono::DateTime::parse_from_rfc3339("2026-05-02T00:00:00Z")
+                .unwrap()
+                .timestamp_millis();
+            let file_time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(start as u64);
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(file_time))
+                .unwrap();
+            let mut opts = options(
+                source_home.path(),
+                "UTC",
+                GroupBy::ClientSession,
+                WorktreeRollup::Separate,
+                (None, None, None),
+            );
+            opts.clients = Some(vec!["gemini".to_string()]);
+            let windows = [
+                ReportWindow {
+                    name: "timed".into(),
+                    since: Some(format!("@{start}")),
+                    until: Some(format!("@{}", start + 86_400_000)),
+                },
+                ReportWindow {
+                    name: "today".into(),
+                    since: Some("2026-05-02".into()),
+                    until: Some("2026-05-02".into()),
+                },
+            ];
+            let rt = runtime();
+            for phase in ["cold", "warm"] {
+                let result = rt
+                    .block_on(get_model_reports_v2(opts.clone(), &windows))
+                    .unwrap();
+                assert_eq!(result[0].report.total_input, 30, "{phase}");
+                assert!(
+                    result[0].timed_activity.as_ref().unwrap().incomplete,
+                    "{phase}"
+                );
+                assert_eq!(result[1].report.total_input, 100, "{phase}");
+            }
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_mark_both_fx_snapshot_shapes_partial_while_the_session_overlaps() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let ms = |value: &str| {
+                chrono::DateTime::parse_from_rfc3339(value)
+                    .unwrap()
+                    .timestamp_millis()
+            };
+            let start = ms("2026-05-02T00:00:00Z");
+            let updated_at = start + 36 * 3_600_000;
+            let root = client_scan_root(home.path(), ClientId::Fx);
+            for (session, usage) in [
+                (
+                    "modeled",
+                    serde_json::json!({"models": [{"model": "gpt-5", "input_tokens": 80}]}),
+                ),
+                (
+                    "total",
+                    serde_json::json!({"models": [], "input_tokens": 20}),
+                ),
+            ] {
+                let path = root.join(session);
+                std::fs::create_dir_all(&path).unwrap();
+                std::fs::write(
+                    path.join("session.json"),
+                    serde_json::json!({
+                        "created_at_ms": start - 3_600_000,
+                        "updated_at_ms": updated_at
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                std::fs::write(
+                    path.join("usage-v2.json"),
+                    serde_json::json!({
+                        "session_id": session,
+                        "snapshot": usage
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            let windows = [
+                ("overlap", start, start + 86_400_000),
+                ("after-update", updated_at + 1, updated_at + 86_400_000),
+                ("before-creation", start - 86_400_000, start - 3_600_000),
+            ]
+            .map(|(name, start, end)| ReportWindow {
+                name: name.into(),
+                since: Some(format!("@{start}")),
+                until: Some(format!("@{end}")),
+            });
+            let calendar = ReportWindow {
+                name: "calendar".into(),
+                since: Some("2026-05-03".into()),
+                until: Some("2026-05-03".into()),
+            };
+            let mut opts = options(
+                home.path(),
+                "UTC",
+                GroupBy::ClientSession,
+                WorktreeRollup::Separate,
+                (None, None, None),
+            );
+            opts.clients = Some(vec!["fx".into()]);
+            let rt = runtime();
+            for phase in ["cold", "warm"] {
+                let reports = rt
+                    .block_on(get_model_reports_v2(opts.clone(), &windows))
+                    .unwrap();
+                for (report, partial) in reports.iter().zip([true, false, false]) {
+                    assert_eq!(report.report.total_input, 0, "{phase}");
+                    assert_eq!(
+                        report.timed_activity.as_ref().unwrap().incomplete,
+                        partial,
+                        "{phase}"
+                    );
+                }
+                let reports = rt
+                    .block_on(get_model_reports_v2(
+                        opts.clone(),
+                        std::slice::from_ref(&calendar),
+                    ))
+                    .unwrap();
+                assert_eq!(reports[0].report.total_input, 100, "{phase}");
+            }
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_recover_claude_timing_from_another_transcript() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let ms = |timestamp| {
+                chrono::DateTime::parse_from_rfc3339(timestamp)
+                    .unwrap()
+                    .timestamp_millis()
+            };
+            let project = client_scan_root(home.path(), ClientId::Claude).join("timed");
+            std::fs::create_dir_all(&project).unwrap();
+            let first_path = project.join("a-session.jsonl");
+            let first = r#"{"type":"assistant","requestId":"req_copy","message":{"id":"msg_copy","model":"claude-sonnet-4-5","usage":{"input_tokens":40,"output_tokens":1,"iterations":[{"type":"advisor_message","model":"claude-opus-4-5","input_tokens":7}]}}}"#;
+            std::fs::write(&first_path, format!("{first}\n")).unwrap();
+            let file_time = ms("2026-07-04T12:00:00Z");
+            std::fs::File::options()
+                .write(true)
+                .open(&first_path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_millis(file_time as u64),
+                ))
+                .unwrap();
+
+            let start = ms("2026-07-02T12:00:00Z");
+            let prompt = r#"{"type":"user","timestamp":"2026-07-02T12:00:00Z","message":{"content":"Hello"}}"#;
+            let response = claude_line("2026-07-02T12:00:02Z", "copy", "claude-sonnet-4-5", 40, 8);
+            std::fs::write(
+                project.join("b-session.jsonl"),
+                format!("{prompt}\n{response}"),
+            )
+            .unwrap();
+
+            let windows = [
+                ReportWindow {
+                    name: "event".into(),
+                    since: Some(format!("@{start}")),
+                    until: Some(format!("@{}", start + 1500)),
+                },
+                ReportWindow {
+                    name: "calendar-winner".into(),
+                    since: Some("2026-07-04".into()),
+                    until: Some("2026-07-04".into()),
+                },
+                ReportWindow {
+                    name: "calendar-copy".into(),
+                    since: Some("2026-07-02".into()),
+                    until: Some("2026-07-02".into()),
+                },
+            ];
+            let mut opts = options(
+                home.path(),
+                "UTC",
+                GroupBy::ClientSession,
+                WorktreeRollup::Separate,
+                (None, None, None),
+            );
+            opts.clients = Some(vec!["claude".into()]);
+            let rt = runtime();
+            for phase in ["cold", "warm"] {
+                let result = rt
+                    .block_on(get_model_reports_v2(opts.clone(), &windows))
+                    .unwrap();
+                for index in [0, 1] {
+                    assert_eq!(result[index].report.total_input, 47, "{phase}");
+                    assert_eq!(result[index].report.total_output, 8, "{phase}");
+                    assert_eq!(result[index].report.total_messages, 1, "{phase}");
+                    assert_eq!(
+                        result[index].report.sessions[0].session_id, "a-session",
+                        "{phase}"
+                    );
+                }
+                assert_eq!(
+                    result[0].report.sessions[0].first_active_ms, start,
+                    "{phase}"
+                );
+                assert_eq!(
+                    result[1].report.sessions[0].first_active_ms, file_time,
+                    "{phase}"
+                );
+                let activity = result[0].timed_activity.as_ref().unwrap();
+                assert_eq!(activity.active_time_ms, 1500, "{phase}");
+                assert!(!activity.incomplete, "{phase}");
+                assert!(result[2].report.entries.is_empty(), "{phase}");
+            }
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_use_goose_ledger_and_recovered_claude_stream_times() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+
+            let database = client_scan_root(home.path(), ClientId::Goose);
+            std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+            let conn = rusqlite::Connection::open(database).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, model_config_json TEXT, provider_name TEXT,
+                    created_at TEXT, updated_at TEXT, total_tokens INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                    accumulated_total_tokens INTEGER, accumulated_input_tokens INTEGER, accumulated_output_tokens INTEGER);
+                 CREATE TABLE usage_ledger (
+                    id INTEGER PRIMARY KEY, session_id TEXT, created_timestamp INTEGER, model TEXT,
+                    input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER, cost_source TEXT);
+                 INSERT INTO sessions VALUES
+                    ('goose-session', '{\"model_name\":\"claude-sonnet-4-5\"}', 'anthropic',
+                     '2026-07-01T12:00:00Z', '2026-07-02 12:30:00', 100, 100, 0, 100, 100, 0);
+                 INSERT INTO usage_ledger VALUES
+                    (1, 'goose-session', 1782993600, 'claude-sonnet-4-5', 30, 0, 30, 'estimated');",
+            ).unwrap();
+            drop(conn);
+
+            let project = client_scan_root(home.path(), ClientId::Claude).join("timed");
+            std::fs::create_dir_all(&project).unwrap();
+            let completion = "2026-07-02T12:00:00Z";
+            let first = r#"{"type":"assistant","requestId":"req_stream","message":{"id":"msg_stream","model":"claude-sonnet-4-5","usage":{"input_tokens":40,"output_tokens":1,"iterations":[{"type":"advisor_message","model":"claude-opus-4-5","input_tokens":7}]}}}"#;
+            let recorded = claude_line(completion, "stream", "claude-sonnet-4-5", 40, 5);
+            let later = claude_line("2026-07-02T12:01:00Z", "stream", "claude-sonnet-4-5", 40, 8);
+            std::fs::write(
+                project.join("session.jsonl"),
+                format!("{first}\n{recorded}{later}"),
+            )
+            .unwrap();
+
+            let day = 86_400_000;
+            let creation = 1_782_907_200_000_i64;
+            let event = creation + day;
+            let windows = [
+                ("before-session", creation - day, creation),
+                ("recorded-events", event, event + 1),
+                ("later", event + day, event + day * 2),
+            ]
+            .map(|(name, start, end)| ReportWindow {
+                name: name.into(),
+                since: Some(format!("@{start}")),
+                until: Some(format!("@{end}")),
+            });
+            let mut opts = options(
+                home.path(),
+                "UTC",
+                GroupBy::ClientSession,
+                WorktreeRollup::Separate,
+                (None, None, None),
+            );
+            opts.clients = Some(vec!["claude".into(), "goose".into()]);
+            let rt = runtime();
+            for phase in ["cold", "warm"] {
+                let result = rt
+                    .block_on(get_model_reports_v2(opts.clone(), &windows))
+                    .unwrap();
+                assert!(
+                    !result[0].timed_activity.as_ref().unwrap().incomplete,
+                    "{phase}"
+                );
+                assert_eq!(
+                    result[1].report.total_input, 77,
+                    "{phase}: 30 Goose + 40 Claude + 7 advisor"
+                );
+                assert_eq!(
+                    result[1].report.total_output, 8,
+                    "{phase}: streaming maximum"
+                );
+                assert!(
+                    result[1].timed_activity.as_ref().unwrap().incomplete,
+                    "{phase}"
+                );
+                assert_eq!(result[2].report.total_input, 0, "{phase}");
+                assert!(
+                    !result[2].timed_activity.as_ref().unwrap().incomplete,
+                    "{phase}"
+                );
+            }
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_report_partial_for_hermes_session_activity_after_its_start_day() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let ms = |value: &str| {
+                chrono::DateTime::parse_from_rfc3339(value)
+                    .unwrap()
+                    .timestamp_millis()
+            };
+            let session_start = ms("2026-05-01T10:00:00Z");
+            let start = ms("2026-05-03T00:00:00Z");
+            let last_active = ms("2026-05-03T12:00:00Z");
+
+            let database = client_scan_root(home.path(), ClientId::Hermes);
+            std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+            let conn = create_hermes_sqlite_db(&database);
+            insert_hermes_session(&conn, "ongoing", "claude-sonnet-4", 2, 100, 25, 0.07);
+            conn.execute_batch("CREATE TABLE messages (session_id TEXT, timestamp REAL);")
+                .unwrap();
+            conn.execute(
+                "UPDATE sessions SET started_at = ?1",
+                [session_start / 1000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages VALUES ('ongoing', ?1)",
+                [last_active / 1000],
+            )
+            .unwrap();
+            drop(conn);
+
+            let mut opts = options(
+                home.path(),
+                "UTC",
+                GroupBy::ClientSession,
+                WorktreeRollup::Separate,
+                (None, None, None),
+            );
+            opts.clients = Some(vec!["hermes".into()]);
+            let windows = [
+                ReportWindow {
+                    name: "overlap".into(),
+                    since: Some(format!("@{start}")),
+                    until: Some(format!("@{}", start + 86_400_000)),
+                },
+                ReportWindow {
+                    name: "after-activity".into(),
+                    since: Some(format!("@{}", last_active + 1)),
+                    until: Some(format!("@{}", last_active + 86_400_000)),
+                },
+                ReportWindow {
+                    name: "calendar".into(),
+                    since: Some("2026-05-01".into()),
+                    until: Some("2026-05-01".into()),
+                },
+            ];
+            let result = runtime()
+                .block_on(get_model_reports_v2(opts, &windows))
+                .unwrap();
+            assert_eq!(result[0].report.total_input, 0);
+            assert_eq!(result[0].report.total_cost, 0.0);
+            assert!(result[0].timed_activity.as_ref().unwrap().incomplete);
+            assert!(!result[1].timed_activity.as_ref().unwrap().incomplete);
+            assert_eq!(result[2].report.total_input, 100);
+            assert_eq!(result[2].report.total_output, 25);
+            assert_eq!(result[2].report.total_cost, 0.07);
+            assert_eq!(result[2].report.sessions[0].last_active_ms, last_active);
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_report_partial_crush_message_counts_and_zed_totals() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let day = "2026-05-01";
+            let time = |s: &str| {
+                chrono::DateTime::parse_from_rfc3339(s)
+                    .unwrap()
+                    .timestamp_millis()
+            };
+            let start = time("2026-05-01T16:00:00Z");
+            let write_end = time("2026-05-02T20:00:00Z");
+
+            let project = home.path().join("workspace");
+            let data = project.join(".crush");
+            std::fs::create_dir_all(&data).unwrap();
+            let crush = rusqlite::Connection::open(data.join("crush.db")).unwrap();
+            crush
+                .execute_batch(
+                    "CREATE TABLE sessions (id TEXT, parent_session_id TEXT, cost REAL,
+                    created_at INTEGER, updated_at INTEGER, message_count INTEGER);
+                 CREATE TABLE messages (session_id TEXT, created_at INTEGER, role TEXT);",
+                )
+                .unwrap();
+            crush
+                .execute(
+                    "INSERT INTO sessions VALUES ('fixture', NULL, 0, ?1, ?2, 2)",
+                    [start - 1000, start + 3000],
+                )
+                .unwrap();
+            for timestamp in [start - 1000, start + 3000] {
+                crush
+                    .execute(
+                        "INSERT INTO messages VALUES ('fixture', ?1, 'assistant')",
+                        [timestamp],
+                    )
+                    .unwrap();
+            }
+            drop(crush);
+            let registry = home.path().join("AppData/Local/crush/projects.json");
+            std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
+            std::fs::write(
+                registry,
+                serde_json::json!({"projects": [{
+                    "path": project, "data_dir": data
+                }]})
+                .to_string(),
+            )
+            .unwrap();
+
+            let zed_dir = home.path().join("zed-fixture");
+            std::fs::create_dir_all(&zed_dir).unwrap();
+            let zed = create_zed_sqlite_db(&zed_dir.join("threads.db"));
+            insert_zed_thread(&zed, "thread", "claude-sonnet-4-5");
+            zed.execute_batch(
+                "ALTER TABLE threads ADD COLUMN created_at TEXT;
+                 UPDATE threads SET created_at = '2026-05-01T08:00:00Z',
+                                    updated_at = '2026-05-02T20:00:00Z';",
+            )
+            .unwrap();
+            drop(zed);
+            let rt = runtime();
+            let windows = [
+                ReportWindow {
+                    name: "overlap".into(),
+                    since: Some(format!("@{start}")),
+                    until: Some(format!("@{}", start + 86_400_000)),
+                },
+                ReportWindow {
+                    name: "after-update".into(),
+                    since: Some(format!("@{}", write_end + 1)),
+                    until: Some(format!("@{}", write_end + 86_400_000)),
+                },
+                ReportWindow {
+                    name: "calendar".into(),
+                    since: Some(day.into()),
+                    until: Some(day.into()),
+                },
+            ];
+            for (client, input, count) in [("crush", 0, 2), ("zed", 42, 1)] {
+                let mut opts = options(
+                    home.path(),
+                    "UTC",
+                    GroupBy::ClientSession,
+                    WorktreeRollup::Separate,
+                    (None, None, None),
+                );
+                opts.clients = Some(vec![client.into()]);
+                opts.scanner_settings
+                    .extra_scan_paths
+                    .insert("zed".into(), vec![zed_dir.clone()]);
+                for phase in ["cold", "warm"] {
+                    let result = rt
+                        .block_on(get_model_reports_v2(opts.clone(), &windows))
+                        .unwrap();
+                    assert_eq!(result[0].report.total_messages, 0, "{client} {phase}");
+                    assert_eq!(result[0].report.total_input, 0, "{client} {phase}");
+                    assert!(
+                        result[0].timed_activity.as_ref().unwrap().incomplete,
+                        "{client} {phase}"
+                    );
+                    assert!(
+                        !result[1].timed_activity.as_ref().unwrap().incomplete,
+                        "{client} {phase}"
+                    );
+                    assert_eq!(result[2].report.total_messages, count, "{client} {phase}");
+                    assert_eq!(result[2].report.total_input, input, "{client} {phase}");
+                }
+            }
+        }
+
+        #[test]
+        fn timestamp_windows_keep_coverage_before_an_antigravity_write_anchor() {
+            use crate::{untimed_usage_overlaps, TimestampEvidence};
+
+            let write = 1_777_712_400_000;
+            let mut message = UnifiedMessage::new(
+                "antigravity-cli",
+                "fixture",
+                "antigravity",
+                "session",
+                write,
+                TokenBreakdown::default(),
+                0.0,
+            );
+            message.timestamp_is_inferred = true;
+            message.timestamp_evidence = TimestampEvidence::PossibleUntil(write);
+            let day = message.date.to_string();
+            let options = ReportOptions {
+                since: Some(day.clone()),
+                until: Some(day),
+                ..Default::default()
+            };
+
+            assert!(untimed_usage_overlaps(
+                &message,
+                &options,
+                &(write - 60_000..write - 1)
+            ));
+            assert!(!untimed_usage_overlaps(
+                &message,
+                &options,
+                &(write + 1..write + 60_000)
+            ));
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_use_warp_and_zed_lifetimes_for_coverage() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let day = "2026-05-02";
+            let synced_at = "2026-05-02T09:00:00Z";
+
+            let warp = client_scan_root(home.path(), ClientId::Warp);
+            std::fs::create_dir_all(&warp).unwrap();
+            for (filename, data) in [
+                (
+                    "usage.account.json",
+                    serde_json::json!({
+                        "syncedAt": synced_at,
+                        "usage": {"requestsUsed": 11, "spendCents": 450}
+                    }),
+                ),
+                (
+                    "usage.workspace.json",
+                    serde_json::json!({
+                        "syncedAt": synced_at,
+                        "workspaces": [{"id": "workspace", "name": "Fixture", "requestsUsed": 7}]
+                    }),
+                ),
+            ] {
+                std::fs::write(warp.join(filename), data.to_string()).unwrap();
+            }
+
+            let zed_path = client_scan_root(home.path(), ClientId::Zed);
+            std::fs::create_dir_all(zed_path.parent().unwrap()).unwrap();
+            let zed = create_zed_sqlite_db(&zed_path);
+            insert_zed_thread(&zed, "thread", "claude-sonnet-4-5");
+            zed.execute_batch(
+                "ALTER TABLE threads ADD COLUMN created_at TEXT;
+                 UPDATE threads SET created_at = '2026-05-02T08:00:00Z',
+                                    updated_at = '2026-05-02T09:00:00Z';",
+            )
+            .unwrap();
+            drop(zed);
+
+            let bound = |hour| {
+                let timestamp =
+                    chrono::DateTime::parse_from_rfc3339(&format!("{day}T{hour}:00:00Z"))
+                        .unwrap()
+                        .timestamp_millis();
+                Some(format!("@{timestamp}"))
+            };
+            let mut windows: Vec<_> = [
+                ("before", "06", "07"),
+                ("overlap", "08", "10"),
+                ("after", "12", "13"),
+            ]
+            .into_iter()
+            .map(|(name, start, end)| ReportWindow {
+                name: name.into(),
+                since: bound(start),
+                until: bound(end),
+            })
+            .collect();
+            windows.push(ReportWindow {
+                name: "calendar".into(),
+                since: Some(day.into()),
+                until: Some(day.into()),
+            });
+            let rt = runtime();
+            for (client, messages, input, coverage) in [
+                ("warp", 18, 0, [true, true, false]),
+                ("zed", 1, 42, [false, true, false]),
+            ] {
+                let mut opts = options(
+                    home.path(),
+                    "UTC",
+                    GroupBy::ClientSession,
+                    WorktreeRollup::Separate,
+                    (None, None, None),
+                );
+                opts.clients = Some(vec![client.into()]);
+                for phase in ["cold", "warm"] {
+                    let result = rt
+                        .block_on(get_model_reports_v2(opts.clone(), &windows))
+                        .unwrap();
+                    for (report, incomplete) in result.iter().zip(coverage) {
+                        assert!(report.report.entries.is_empty(), "{client} {phase}");
+                        let activity = report.timed_activity.as_ref().unwrap();
+                        assert!(activity.hourly.is_empty(), "{client} {phase}");
+                        assert_eq!(activity.incomplete, incomplete, "{client} {phase}");
+                    }
+                    assert_eq!(
+                        result[3].report.total_messages, messages,
+                        "{client} {phase}"
+                    );
+                    assert_eq!(result[3].report.total_input, input, "{client} {phase}");
+                }
+            }
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_keep_parser_provenance_on_warm_reads() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let day = "2026-05-02";
+            let event = "2026-05-02T00:01:00Z";
+            let event_ms = chrono::DateTime::parse_from_rfc3339(event)
+                .unwrap()
+                .timestamp_millis();
+            let start = event_ms - 60_000;
+            let write = |client, file: &str, content: &str, mtime| {
+                let root = client_scan_root(home.path(), client);
+                let path = root.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, content).unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_times(std::fs::FileTimes::new().set_modified(
+                        std::time::UNIX_EPOCH + std::time::Duration::from_millis(mtime),
+                    ))
+                    .unwrap();
+            };
+            write(
+                ClientId::Droid,
+                "session.settings.json",
+                &format!(
+                    r#"{{"model":"claude-sonnet-4-5","providerLockTimestamp":"{event}","tokenUsage":{{"inputTokens":1000}}}}"#
+                ),
+                (event_ms - 1_000) as u64,
+            );
+            write(
+                ClientId::Droid,
+                "cross-midnight.settings.json",
+                r#"{"model":"claude-sonnet-4-5","providerLockTimestamp":"2026-05-01T23:00:00Z","tokenUsage":{"inputTokens":250}}"#,
+                event_ms as u64,
+            );
+            write(
+                ClientId::Reasonix,
+                "stats.jsonl",
+                &format!(
+                "{{\"ts\":\"{event}\",\"model\":\"deepseek/chat\",\"prompt\":100,\"total\":100}}\n"
+            ),
+                event_ms as u64,
+            );
+            write(ClientId::PrimeAgent, "session.jsonl", &format!(
+                concat!(
+                    "{{\"type\":\"session\",\"version\":3,\"id\":\"fixture\"}}\n",
+                    "{{\"type\":\"message\",\"id\":\"exact\",\"timestamp\":\"{}\",\"message\":{{\"role\":\"assistant\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5\",\"usage\":{{\"input\":30}}}}}}\n",
+                    "{{\"type\":\"message\",\"id\":\"fallback\",\"message\":{{\"role\":\"assistant\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5\",\"usage\":{{\"input\":70}}}}}}\n"
+                ), event
+            ), event_ms as u64);
+            write(
+                ClientId::Pi,
+                "session.jsonl",
+                &format!(
+                    concat!(
+                        "{{\"type\":\"session\",\"id\":\"pi-fixture\"}}\n",
+                        "{{\"type\":\"message\",\"timestamp\":\"{}\",\"message\":{{\"role\":\"assistant\",\"model\":\"gpt-5\",\"usage\":{{\"input\":55}}}}}}\n"
+                    ),
+                    event
+                ),
+                event_ms as u64,
+            );
+            let mut buddy = serde_json::json!({
+                "type": "message", "role": "assistant", "status": "completed",
+                "sessionId": "duplicate", "id": "reply", "timestamp": event_ms,
+                "providerData": { "messageId": "shared", "model": "gpt-5" },
+                "message": { "usage": { "input_tokens": 60 } }
+            });
+            let recorded_buddy = buddy.to_string();
+            buddy.as_object_mut().unwrap().remove("timestamp");
+            write(
+                ClientId::CodeBuddy,
+                "fixture/duplicate.jsonl",
+                &format!("{recorded_buddy}\n{buddy}\n"),
+                (event_ms + 86_400_000) as u64,
+            );
+            let workbuddy = client_scan_root(home.path(), ClientId::WorkBuddy);
+            std::fs::create_dir_all(&workbuddy).unwrap();
+            let db = rusqlite::Connection::open(workbuddy.join("workbuddy.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE session_usage (session_id TEXT, used INTEGER, updated_at INTEGER);
+                 CREATE TABLE sessions (id TEXT, model TEXT, cwd TEXT);",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session_usage VALUES ('fixture', 420, ?1)",
+                [event_ms],
+            )
+            .unwrap();
+            drop(db);
+
+            let windows = [
+                ReportWindow {
+                    name: "timed".into(),
+                    since: Some(format!("@{start}")),
+                    until: Some(format!("@{}", start + 86_400_000)),
+                },
+                ReportWindow {
+                    name: "day".into(),
+                    since: Some(day.into()),
+                    until: Some(day.into()),
+                },
+                ReportWindow {
+                    name: "previous".into(),
+                    since: Some(format!("@{}", start - 86_400_000)),
+                    until: Some(format!("@{start}")),
+                },
+                ReportWindow {
+                    name: "next-day".into(),
+                    since: Some("2026-05-03".into()),
+                    until: Some("2026-05-03".into()),
+                },
+            ];
+            let rt = runtime();
+            for (client, exact, calendar, partial, previous_partial, next_day) in [
+                ("droid", 0, 1250, true, true, 0),
+                ("workbuddy", 0, 420, true, true, 0),
+                ("reasonix", 100, 100, false, false, 0),
+                ("prime-agent", 30, 100, true, false, 0),
+                ("pi", 55, 55, false, false, 0),
+                ("codebuddy", 60, 0, false, false, 60),
+            ] {
+                let mut opts = options(
+                    home.path(),
+                    "UTC",
+                    GroupBy::ClientSession,
+                    WorktreeRollup::Separate,
+                    (None, None, None),
+                );
+                opts.clients = Some(vec![client.to_string()]);
+                for phase in ["cold", "warm"] {
+                    let result = rt
+                        .block_on(get_model_reports_v2(opts.clone(), &windows))
+                        .unwrap();
+                    assert_eq!(result[0].report.total_input, exact, "{client} {phase}");
+                    assert_eq!(
+                        result[0].timed_activity.as_ref().unwrap().incomplete,
+                        partial,
+                        "{client} {phase}"
+                    );
+                    assert_eq!(result[1].report.total_input, calendar, "{client} {phase}");
+                    assert_eq!(result[2].report.total_input, 0, "{client} {phase}");
+                    assert_eq!(
+                        result[2].timed_activity.as_ref().unwrap().incomplete,
+                        previous_partial,
+                        "{client} {phase}"
+                    );
+                    assert_eq!(result[3].report.total_input, next_day, "{client} {phase}");
+                }
+            }
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_only_codex_report_retains_activity_from_the_previous_day() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let id = "11111111-2222-4333-8444-555555555555";
+            let before = "2026-05-01T23:59:00Z";
+            let after = "2026-05-02T00:01:00Z";
+            let file = client_scan_root(home.path(), ClientId::Codex)
+                .join("2026/05/01")
+                .join(format!("rollout-2026-05-01T23-59-00-{id}.jsonl"));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let lines = codex_rollout(id, before, 100, 20);
+            let completion = codex_rollout(id, after, 100, 20);
+            std::fs::write(
+                &file,
+                format!(
+                    "{}\n{}\n",
+                    lines.lines().take(2).collect::<Vec<_>>().join("\n"),
+                    completion.lines().last().unwrap()
+                ),
+            )
+            .unwrap();
+            let start = chrono::DateTime::parse_from_rfc3339("2026-05-02T00:00:00Z")
+                .unwrap()
+                .timestamp_millis();
+            let mut opts = options(
+                home.path(),
+                "UTC",
+                GroupBy::ClientSession,
+                WorktreeRollup::Separate,
+                (None, None, None),
+            );
+            opts.clients = Some(vec!["codex".into()]);
+            let windows = [
+                ReportWindow {
+                    name: "timed".into(),
+                    since: Some(format!("@{start}")),
+                    until: Some(format!("@{}", start + 120_000)),
+                },
+                ReportWindow {
+                    name: "all".into(),
+                    since: None,
+                    until: None,
+                },
+            ];
+            let rt = runtime();
+            for windows in [&windows[..1], &windows[..]] {
+                let result = rt
+                    .block_on(get_model_reports_v2(opts.clone(), windows))
+                    .unwrap();
+                assert_eq!(result[0].report.total_input, 0);
+                assert_eq!(
+                    result[0].timed_activity.as_ref().unwrap().active_time_ms,
+                    60_000
+                );
+            }
+        }
+
+        #[test]
+        fn timestamp_window_clips_active_spans_at_both_edges() {
+            let start = 1_772_887_200_000;
+            let end = start + 86_400_000;
+            let make = |timestamp, duration| {
+                let mut message = UnifiedMessage::new(
+                    "claude",
+                    "claude-sonnet-4-5",
+                    "anthropic",
+                    "session",
+                    timestamp,
+                    TokenBreakdown::default(),
+                    0.0,
+                );
+                message.duration_ms = Some(duration);
+                message
+            };
+            let messages = [
+                make(start - 60_000, 90_000),
+                make(end - 60_000, 300_000),
+                make(end, 300_000),
+            ];
+            assert_eq!(
+                super::super::timed_report_active_time(&messages, &(start..end)),
+                90_000
+            );
+        }
+
+        #[test]
+        fn timestamp_window_keeps_continuous_activity_across_both_boundaries() {
+            let start = 1_772_887_200_000;
+            let end = start + 86_400_000;
+            let point = |timestamp| {
+                UnifiedMessage::new(
+                    "claude",
+                    "claude-sonnet-4-5",
+                    "anthropic",
+                    "session",
+                    timestamp,
+                    TokenBreakdown::default(),
+                    0.0,
+                )
+            };
+            let messages = [
+                point(start - 60_000),
+                point(start + 60_000),
+                point(end - 60_000),
+                point(end + 60_000),
+            ];
+            assert_eq!(
+                super::super::timed_report_active_time(&messages, &(start..end)),
+                120_000
+            );
+        }
+
+        #[test]
+        #[serial]
+        fn timestamp_windows_mark_earlier_kiro_snapshot_usage_partial_after_cache_hits() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let mut cache_env = redirect_cache_home(cache_home.path());
+            cache_env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+            let write_time = chrono::DateTime::parse_from_rfc3339("2026-07-04T12:00:00Z")
+                .unwrap()
+                .timestamp_millis();
+            let day = 86_400_000;
+            let mut windows = [
+                ("before-write", write_time - 3 * day, write_time - 2 * day),
+                ("after-write", write_time + 1, write_time + day),
+            ]
+            .map(|(name, start, end)| ReportWindow {
+                name: name.into(),
+                since: Some(format!("@{start}")),
+                until: Some(format!("@{end}")),
+            })
+            .to_vec();
+            windows.push(ReportWindow {
+                name: "calendar".into(),
+                since: Some("2026-07-04".into()),
+                until: Some("2026-07-04".into()),
+            });
+
+            let fixtures = [
+                (
+                    "global.chat",
+                    r#"{"chat":[{"role":"human","content":"abcdefgh"},{"role":"bot","content":"ijkl"}]}"#,
+                ),
+                (
+                    "workspace.json",
+                    r#"{"sessionId":"workspace","selectedModel":"auto","history":[{"promptLogs":[{"prompt":"abcdefgh"}],"message":{"role":"assistant","content":"ijkl"}}]}"#,
+                ),
+            ];
+            let rt = runtime();
+            for (name, contents) in fixtures {
+                let home = tempfile::TempDir::new().unwrap();
+                let root = home
+                    .path()
+                    .join(".config/Kiro/User/globalStorage/kiro.kiroagent/workspace");
+                std::fs::create_dir_all(&root).unwrap();
+                let mut file = std::fs::File::create(root.join(name)).unwrap();
+                std::io::Write::write_all(&mut file, contents.as_bytes()).unwrap();
+                file.set_times(std::fs::FileTimes::new().set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_millis(write_time as u64),
+                ))
+                .unwrap();
+                drop(file);
+
+                let mut opts = options(
+                    home.path(),
+                    "UTC",
+                    GroupBy::ClientSession,
+                    WorktreeRollup::Separate,
+                    (None, None, None),
+                );
+                opts.clients = Some(vec!["kiro".into()]);
+                for phase in ["cold", "warm"] {
+                    let result = rt
+                        .block_on(get_model_reports_v2(opts.clone(), &windows))
+                        .unwrap();
+                    assert!(result[0].report.entries.is_empty(), "{name} {phase}");
+                    assert!(
+                        result[0].timed_activity.as_ref().unwrap().incomplete,
+                        "{name} {phase}"
+                    );
+                    assert!(result[1].report.entries.is_empty(), "{name} {phase}");
+                    assert!(
+                        !result[1].timed_activity.as_ref().unwrap().incomplete,
+                        "{name} {phase}"
+                    );
+                    assert_eq!(result[2].report.total_input, 2, "{name} {phase}");
+                    assert_eq!(result[2].report.total_output, 1, "{name} {phase}");
+                }
+            }
+        }
+
+        #[test]
+        fn timestamp_windows_skip_kiro_calendar_aggregates() {
+            let start = 1_772_887_200_000;
+            let mut message = UnifiedMessage::new(
+                "kiro",
+                "auto",
+                "aws",
+                "session",
+                start,
+                TokenBreakdown {
+                    input: 100,
+                    ..TokenBreakdown::default()
+                },
+                0.0,
+            );
+            message.dedup_key = Some("session:ide-session".into());
+            let options = ReportOptions::default();
+            let bounds = start..start + 86_400_000;
+            assert!(super::super::message_in_report_window(
+                &message, &options, None
+            ));
+            assert!(!super::super::message_in_report_window(
+                &message,
+                &options,
+                Some(&bounds)
+            ));
+            message.dedup_key = Some("session:ide:0".into());
+            assert!(super::super::message_in_report_window(
+                &message,
+                &options,
+                Some(&bounds)
+            ));
+        }
+
+        #[test]
         fn report_window_union_opens_a_side_any_window_leaves_open() {
-            let window = |since: Option<&str>, until: Option<&str>| ReportWindow {
-                name: String::new(),
+            let window = |since: Option<&str>, until: Option<&str>| ReportOptions {
                 since: since.map(str::to_string),
                 until: until.map(str::to_string),
+                ..ReportOptions::default()
             };
             assert_eq!(
                 report_window_union(&[

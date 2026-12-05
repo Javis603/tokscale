@@ -141,17 +141,13 @@ pub fn parse_aside_file(path: &Path) -> Vec<UnifiedMessage> {
             .flatten()
             .or_else(|| inferred_provider_from_model_delimited(model))
             .unwrap_or("unknown");
-        let timestamp = record
-            .timestamp
-            .as_ref()
-            .and_then(parse_timestamp_value)
-            .unwrap_or(fallback_timestamp);
+        let timestamp = record.timestamp.as_ref().and_then(parse_timestamp_value);
         let mut message = UnifiedMessage::new(
             "aside",
             model,
             provider,
             &session_id,
-            timestamp,
+            timestamp.unwrap_or(fallback_timestamp),
             tokens,
             cost,
         )
@@ -159,6 +155,7 @@ pub fn parse_aside_file(path: &Path) -> Vec<UnifiedMessage> {
             record.provider.as_deref(),
             BillingIdentityOrigin::ExplicitRecord,
         );
+        message.timestamp_is_inferred = timestamp.is_none();
         if cost > 0.0 {
             message.mark_provider_reported_cost();
         }

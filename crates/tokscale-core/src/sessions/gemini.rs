@@ -243,12 +243,12 @@ fn parse_gemini_session(session: GeminiSession, fallback_timestamp: i64) -> Vec<
         let timestamp = msg
             .timestamp
             .and_then(|ts| chrono::DateTime::parse_from_rfc3339(&ts).ok())
-            .map(|dt| dt.timestamp_millis())
-            .unwrap_or(fallback_timestamp);
+            .map(|dt| dt.timestamp_millis());
         messages.push(build_gemini_token_message(
             model,
             &session_id,
             timestamp,
+            fallback_timestamp,
             tokens,
         ));
     }
@@ -259,7 +259,8 @@ fn parse_gemini_session(session: GeminiSession, fallback_timestamp: i64) -> Vec<
 fn build_gemini_token_message(
     model: String,
     session_id: &str,
-    timestamp: i64,
+    timestamp: Option<i64>,
+    fallback_timestamp: i64,
     tokens: GeminiTokens,
 ) -> UnifiedMessage {
     let (input, cache_read) = normalize_gemini_session_input_and_cache(
@@ -273,12 +274,12 @@ fn build_gemini_token_message(
 
     let tool = tokens.tool.unwrap_or(0).max(0);
 
-    UnifiedMessage::new(
+    let mut message = UnifiedMessage::new(
         "gemini",
         model,
         "google",
         session_id,
-        timestamp,
+        timestamp.unwrap_or(fallback_timestamp),
         TokenBreakdown {
             input: input.saturating_add(tool),
             output: tokens.output.unwrap_or(0).max(0),
@@ -288,7 +289,9 @@ fn build_gemini_token_message(
             reasoning: tokens.thoughts.unwrap_or(0).max(0),
         },
         0.0,
-    )
+    );
+    message.timestamp_is_inferred = timestamp.is_none();
+    message
 }
 
 fn parse_direct_gemini_token_message(
@@ -300,10 +303,14 @@ fn parse_direct_gemini_token_message(
     let model = extract_string(value.get("model")).or(model_hint)?;
     let tokens_value = value.get("tokens")?;
     let tokens = deserialize_tokens(tokens_value)?;
-    let timestamp = extract_timestamp_from_value(value).unwrap_or(fallback_timestamp);
+    let timestamp = extract_timestamp_from_value(value);
 
     Some(build_gemini_token_message(
-        model, session_id, timestamp, tokens,
+        model,
+        session_id,
+        timestamp,
+        fallback_timestamp,
+        tokens,
     ))
 }
 
@@ -406,12 +413,13 @@ fn parse_gemini_headless_jsonl(path: &Path, fallback_timestamp: i64) -> GeminiPa
             .get("stats")
             .or_else(|| value.get("result").and_then(|result| result.get("stats")));
         if let Some(stats) = stats {
-            let timestamp = extract_timestamp_from_value(&value).unwrap_or(fallback_timestamp);
+            let timestamp = extract_timestamp_from_value(&value);
             messages.extend(build_messages_from_stats(
                 stats,
                 current_model.clone(),
                 &session_id,
                 timestamp,
+                fallback_timestamp,
             ));
         }
     }
@@ -461,16 +469,17 @@ fn parse_gemini_headless_value(
     };
 
     let model_hint = extract_string(value.get("model"));
-    let timestamp = extract_timestamp_from_value(value).unwrap_or(fallback_timestamp);
+    let timestamp = extract_timestamp_from_value(value);
 
-    build_messages_from_stats(stats, model_hint, session_id, timestamp)
+    build_messages_from_stats(stats, model_hint, session_id, timestamp, fallback_timestamp)
 }
 
 fn build_messages_from_stats(
     stats: &Value,
     model_hint: Option<String>,
     session_id: &str,
-    timestamp: i64,
+    timestamp: Option<i64>,
+    fallback_timestamp: i64,
 ) -> Vec<UnifiedMessage> {
     let usages = extract_gemini_usages(stats, model_hint);
     usages
@@ -481,12 +490,12 @@ fn build_messages_from_stats(
             } else {
                 (usage.input.max(0), usage.cached.max(0))
             };
-            UnifiedMessage::new(
+            let mut message = UnifiedMessage::new(
                 "gemini",
                 usage.model,
                 "google",
                 session_id,
-                timestamp,
+                timestamp.unwrap_or(fallback_timestamp),
                 TokenBreakdown {
                     input,
                     output: usage.output.max(0),
@@ -496,7 +505,9 @@ fn build_messages_from_stats(
                     reasoning: usage.reasoning.max(0),
                 },
                 0.0,
-            )
+            );
+            message.timestamp_is_inferred = timestamp.is_none();
+            message
         })
         .collect()
 }

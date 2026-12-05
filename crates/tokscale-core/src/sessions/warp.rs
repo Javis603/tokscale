@@ -1,4 +1,4 @@
-use super::UnifiedMessage;
+use super::{TimestampEvidence, UnifiedMessage};
 use crate::TokenBreakdown;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -47,21 +47,27 @@ pub fn parse_warp_file(path: &Path) -> Vec<UnifiedMessage> {
         return Vec::new();
     }
 
-    let workspace_messages: Vec<UnifiedMessage> = cache
+    let mut messages: Vec<UnifiedMessage> = cache
         .workspaces
         .iter()
         .filter_map(|workspace| workspace_to_message(workspace, timestamp))
         .collect();
-    if !workspace_messages.is_empty() {
-        return workspace_messages;
+    if messages.is_empty() {
+        messages.extend(
+            cache
+                .usage
+                .as_ref()
+                .and_then(|usage| usage_to_message(usage, timestamp)),
+        );
     }
 
-    cache
-        .usage
-        .as_ref()
-        .and_then(|usage| usage_to_message(usage, timestamp))
-        .into_iter()
-        .collect()
+    for message in &mut messages {
+        // The sync time bounds the aggregate. The cache has no event times or
+        // common start for its monthly spend and requests-since-refresh totals.
+        message.timestamp_is_inferred = true;
+        message.timestamp_evidence = TimestampEvidence::AccumulatedSince(0);
+    }
+    messages
 }
 
 fn usage_to_message(usage: &WarpAggregateUsage, timestamp: i64) -> Option<UnifiedMessage> {

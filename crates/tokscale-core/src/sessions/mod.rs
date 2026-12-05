@@ -150,6 +150,21 @@ pub enum PerformanceTiming {
     Duration(i64),
 }
 
+/// Additional timing for exact-window reports. The original timestamp still
+/// owns calendar attribution and source precedence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TimestampEvidence {
+    #[default]
+    None,
+    /// Equivalent record with timing taken from the source event.
+    RecordedCopy(i64),
+    /// Cumulative usage ending at the calendar timestamp. Zero means unknown start.
+    AccumulatedSince(i64),
+    /// Possible activity after the inferred anchor, ending at this bound.
+    /// `i64::MAX` represents an unknown end.
+    PossibleUntil(i64),
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UnifiedMessage {
     pub client: SharedStr,
@@ -159,6 +174,12 @@ pub struct UnifiedMessage {
     pub workspace_key: Option<SharedStr>,
     pub workspace_label: Option<SharedStr>,
     pub timestamp: i64,
+    /// The timestamp is a source fallback usable for calendar reports only.
+    /// File caches persist the matching row index beside their messages.
+    #[serde(skip)]
+    pub timestamp_is_inferred: bool,
+    #[serde(skip)]
+    pub timestamp_evidence: TimestampEvidence,
     pub date: SharedStr,
     pub tokens: TokenBreakdown,
     /// Qoder Gemini prompt before its cache split. Kept in source caches so
@@ -590,6 +611,8 @@ impl UnifiedMessage {
             copilot_context: None,
             hermes_last_active_ms: None,
             machine_label: None,
+            timestamp_is_inferred: false,
+            timestamp_evidence: Default::default(),
             claude_entry_uuid: ClaudeEntryUuid::Unknown,
             billing_identity: BillingIdentity::Unknown,
             pricing_model_id: None,
@@ -650,6 +673,27 @@ impl UnifiedMessage {
     {
         self.workspace_key = workspace_key.map(Into::into);
         self.workspace_label = workspace_label.map(Into::into);
+    }
+
+    pub(crate) fn event_timestamp(&self) -> Option<i64> {
+        match self.timestamp_evidence {
+            TimestampEvidence::RecordedCopy(timestamp) => Some(timestamp),
+            _ if self.timestamp > 0 && !self.timestamp_is_inferred => Some(self.timestamp),
+            _ => None,
+        }
+    }
+
+    /// Borrow only timing from an already matched duplicate with identical usage.
+    pub(crate) fn borrow_event_timestamp(&mut self, other: &Self) {
+        if self.event_timestamp().is_none()
+            && self.model_id == other.model_id
+            && self.tokens == other.tokens
+        {
+            if let Some(timestamp) = other.event_timestamp() {
+                self.timestamp_is_inferred = true;
+                self.timestamp_evidence = TimestampEvidence::RecordedCopy(timestamp);
+            }
+        }
     }
 
     pub(crate) fn refresh_derived_fields(&mut self) {

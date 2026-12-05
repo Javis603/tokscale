@@ -781,7 +781,7 @@ fn ensure_config_dir() -> Result<()> {
 #[derive(Debug)]
 struct SyncLockGuard {
     _cache_lock: CacheOperationLockGuard,
-    _os_file: std::fs::File,
+    os_file: std::fs::File,
     path: PathBuf,
     record: String,
 }
@@ -794,7 +794,15 @@ struct SyncLockGuard {
 /// cache instead, where purge never removes it.
 #[derive(Debug)]
 struct CacheOperationLockGuard {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for CacheOperationLockGuard {
+    fn drop(&mut self) {
+        // A concurrently spawned child can still hold the open file
+        // description until exec. Release exclusion before closing our copy.
+        let _ = FileExt::unlock(&self.file);
+    }
 }
 
 impl CacheOperationLockGuard {
@@ -823,7 +831,7 @@ impl CacheOperationLockGuard {
             })?;
 
         match file.try_lock_exclusive() {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self { file }),
             Err(err) if crate::commands::autosubmit::is_lock_contention(&err) => {
                 anyhow::bail!("Another tokscale {operation} is in progress; aborting")
             }
@@ -913,7 +921,7 @@ impl SyncLockGuard {
 
         Ok(SyncLockGuard {
             _cache_lock: cache_lock,
-            _os_file: os_file,
+            os_file,
             path: lock_path,
             record,
         })
@@ -1000,6 +1008,9 @@ impl Drop for SyncLockGuard {
         if std::fs::read_to_string(&self.path).ok().as_deref() == Some(&self.record) {
             let _ = fs::remove_file(&self.path);
         }
+        // Drop the inner exclusion before the cache operation lock, even if a
+        // child still has a copy of either descriptor.
+        let _ = FileExt::unlock(&self.os_file);
     }
 }
 
@@ -7471,6 +7482,24 @@ mod tests {
         drop(guard);
         SyncLockGuard::acquire(&cache_dir)
             .expect("the lock must be free once the guard is dropped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_lock_guard_releases_exclusion_with_inherited_descriptors() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = temp.path().join("cache");
+        let guard = SyncLockGuard::acquire(&cache_dir).unwrap();
+        // Duplicated descriptors share the kernel lock, like a child between
+        // fork and exec. Keep them alive across the guard's release.
+        let inherited_cache_lock = guard._cache_lock.file.try_clone().unwrap();
+        let inherited_sync_lock = guard.os_file.try_clone().unwrap();
+
+        assert!(SyncLockGuard::acquire(&cache_dir).is_err());
+        drop(guard);
+        let successor = SyncLockGuard::acquire(&cache_dir).unwrap();
+        drop((inherited_cache_lock, inherited_sync_lock));
+        drop(successor);
     }
 
     /// A contender must take the companion lock before publishing the legacy

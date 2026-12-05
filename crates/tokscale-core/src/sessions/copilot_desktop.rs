@@ -4,7 +4,7 @@
 //! and per-session event metadata in `~/.copilot/session-state/{session_id}`.
 
 use super::utils::{lossy_lines, sqlite_for_each_row};
-use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
+use super::{normalize_workspace_key, workspace_label_from_key, TimestampEvidence, UnifiedMessage};
 use crate::provider_identity::inferred_provider_from_model;
 use chrono::{DateTime, NaiveDateTime};
 use serde_json::Value;
@@ -413,12 +413,17 @@ fn session_row_to_messages(db_path: &Path, row: CopilotDesktopSessionRow) -> Vec
     );
 
     if residual.total() > 0 {
-        messages.push(build(
+        let mut message = build(
             fallback_model,
             created_at_ms,
             residual,
             format!("copilot-desktop:{}", row.id),
-        ));
+        );
+        // The residual can include later activity. SQLite records when the
+        // session started and supplies no upper bound for its lifetime total.
+        message.timestamp_is_inferred = true;
+        message.timestamp_evidence = TimestampEvidence::PossibleUntil(i64::MAX);
+        messages.push(message);
     }
 
     // The SQLite row has always represented one Copilot session/message. The
@@ -893,6 +898,16 @@ mod tests {
             .iter()
             .find(|message| message.timestamp == 1_782_909_296_000)
             .expect("the unaccounted remainder stays on the creation day");
+        assert_eq!(residual.event_timestamp(), None);
+        assert_eq!(
+            residual.timestamp_evidence,
+            TimestampEvidence::PossibleUntil(i64::MAX)
+        );
+        let shutdown = messages
+            .iter()
+            .find(|message| message.timestamp != residual.timestamp)
+            .unwrap();
+        assert_eq!(shutdown.event_timestamp(), Some(1_782_950_400_000));
         assert_eq!(residual.tokens.input, 75);
         assert_eq!(residual.tokens.output, 50);
         assert_eq!(residual.tokens.cache_read, 25);

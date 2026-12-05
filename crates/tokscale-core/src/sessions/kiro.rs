@@ -22,7 +22,7 @@ use super::utils::{
     back_anchor_timestamp, estimate_tokens, file_modified_timestamp_ms, for_each_json_line,
     session_id_from_path, sqlite_for_each_row,
 };
-use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
+use super::{normalize_workspace_key, workspace_label_from_key, TimestampEvidence, UnifiedMessage};
 use crate::TokenBreakdown;
 use serde::Deserialize;
 use serde_json::Value;
@@ -181,6 +181,43 @@ struct KiroIdeSession {
     created_at: Option<String>,
     #[serde(rename = "lastModifiedAt")]
     last_modified_at: Option<String>,
+}
+
+// Kiro cache entries preserve the row key. Keep inferred wall-clock time
+// distinguishable after a cache hit without changing the cache wire schema.
+const FILE_TIME_KEY_PREFIX: &str = "\0kiro-file-time:";
+
+fn timed_row_key(key: String, has_event_time: bool) -> String {
+    if has_event_time {
+        key
+    } else {
+        format!("{FILE_TIME_KEY_PREFIX}{key}")
+    }
+}
+
+fn accounting_row_key(message: &UnifiedMessage) -> Option<&str> {
+    message
+        .dedup_key
+        .as_deref()
+        .map(|key| key.strip_prefix(FILE_TIME_KEY_PREFIX).unwrap_or(key))
+}
+
+pub(crate) fn has_event_timestamp(message: &UnifiedMessage) -> bool {
+    let key = message.dedup_key.as_deref().unwrap_or_default();
+    !key.starts_with(FILE_TIME_KEY_PREFIX)
+        && !key.ends_with(":ide-session")
+        && !key.ends_with(":workspace-session")
+        && !key.ends_with(":globalstorage")
+        && !key.contains(":globalstorage:exec:")
+}
+
+fn mark_untimed_snapshot(message: &mut UnifiedMessage) {
+    // A snapshot can include usage before its file was written. It supplies
+    // no trustworthy start, and a missing write time leaves both bounds open.
+    message.timestamp_is_inferred = true;
+    if message.timestamp > 0 {
+        message.timestamp_evidence = TimestampEvidence::AccumulatedSince(0);
+    }
 }
 
 pub fn parse_kiro_file(path: &Path) -> Vec<UnifiedMessage> {
@@ -438,7 +475,10 @@ pub fn parse_kiro_file(path: &Path) -> Vec<UnifiedMessage> {
                     reasoning: 0,
                 },
                 0.0,
-                Some(format!("{}:{}", session_id, index)),
+                Some(timed_row_key(
+                    format!("{}:{}", session_id, index),
+                    prompt_timestamp_ms.is_some() || end_timestamp_ms.is_some(),
+                )),
             );
             message.message_count = turn.total_request_count.unwrap_or(1).max(1);
             message.duration_ms = duration_ms;
@@ -883,7 +923,10 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
                         reasoning: 0,
                     },
                     turn.credits * CREDIT_TO_USD,
-                    Some(format!("{}:ide:{}", session_id, index)),
+                    Some(timed_row_key(
+                        format!("{}:ide:{}", session_id, index),
+                        turn.prompt_timestamp_ms.is_some() || turn.end_timestamp_ms.is_some(),
+                    )),
                 );
                 if turn.credits > 0.0 {
                     message.mark_provider_reported_cost();
@@ -1186,6 +1229,7 @@ fn parse_kiro_global_storage_file(path: &Path) -> Vec<UnifiedMessage> {
         0.0,
         Some(dedup_key),
     );
+    mark_untimed_snapshot(&mut message);
     message.message_count = 1;
     message.is_turn_start = true;
     message.set_workspace(workspace_key, workspace_label);
@@ -1330,7 +1374,10 @@ fn try_parse_kiro_execution_file(value: &Value, path: &Path) -> Option<Vec<Unifi
             reasoning: 0,
         },
         0.0,
-        Some(format!("execution:{}", execution_id)),
+        Some(timed_row_key(
+            format!("execution:{}", execution_id),
+            start_time.is_some(),
+        )),
     );
     message.message_count = 1;
     message.is_turn_start = true;
@@ -1422,6 +1469,7 @@ fn try_parse_kiro_workspace_session(
         0.0,
         Some(format!("{}:workspace-session", session_id)),
     );
+    mark_untimed_snapshot(&mut message);
     message.message_count = prompt_log_count.max(1);
     message.is_turn_start = true;
     message.set_workspace(workspace_key, workspace_label);
@@ -1457,10 +1505,8 @@ pub(crate) fn suppress_snapshots_covered_by_executions(
     let mut executed_session_ids: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     for message in &messages {
-        let Some(execution_id) = message
-            .dedup_key
-            .as_deref()
-            .and_then(|key| key.strip_prefix("execution:"))
+        let Some(execution_id) =
+            accounting_row_key(message).and_then(|key| key.strip_prefix("execution:"))
         else {
             continue;
         };
@@ -1478,7 +1524,7 @@ pub(crate) fn suppress_snapshots_covered_by_executions(
     messages
         .into_iter()
         .filter(|message| {
-            let Some(key) = message.dedup_key.as_deref() else {
+            let Some(key) = accounting_row_key(message) else {
                 return true;
             };
             // `.chat` artifacts tagged with the execution they belong to.
@@ -5437,6 +5483,35 @@ not valid json at all
     }
 
     #[test]
+    fn kiro_cli_file_time_fallback_survives_cache_round_trip() {
+        let dir = TempDir::new().unwrap();
+        let source = cli_credit_repro_session(&dir, "without-clock", false);
+        let details = source.with_extension("jsonl");
+        let log = fs::read_to_string(&details).unwrap();
+        let unstamped = log
+            .lines()
+            .map(|line| {
+                let mut value: Value = serde_json::from_str(line).unwrap();
+                if let Some(data) = value.get_mut("data").and_then(Value::as_object_mut) {
+                    data.remove("meta");
+                }
+                value.to_string() + "\n"
+            })
+            .collect::<String>();
+        fs::write(&details, unstamped).unwrap();
+
+        let parsed = parse_kiro_file(&source);
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed
+            .iter()
+            .all(|message| message.timestamp > 0 && !has_event_timestamp(message)));
+        let bytes = bincode::serialize(&parsed).unwrap();
+        let cached: Vec<UnifiedMessage> = bincode::deserialize(&bytes).unwrap();
+        assert!(cached.iter().all(|message| !has_event_timestamp(message)));
+        assert_eq!(accounting_row_key(&cached[0]), Some("without-clock:1"));
+    }
+
+    #[test]
     fn test_kiro_cli_credits_do_not_double_count_token_pricing() {
         let dir = TempDir::new().unwrap();
         let pricing = crate::pricing::PricingService::new(
@@ -5536,7 +5611,8 @@ not valid json at all
                 assert_eq!(message.cost_source, CostSource::ProviderReported);
                 assert_eq!(message.tokens.input, 1);
                 assert_eq!(message.tokens.output, 2);
-                assert_eq!(message.dedup_key, Some(format!("nearest:{index}")));
+                let expected_key = format!("nearest:{index}");
+                assert_eq!(accounting_row_key(message), Some(expected_key.as_str()));
             }
         }
     }

@@ -2466,7 +2466,11 @@ fn flush_pending_model_messages_as_unknown(
 
 /// Parse a Codex JSONL or .jsonl.zst file with stateful tracking
 pub fn parse_codex_file(path: &Path) -> Vec<UnifiedMessage> {
-    parse_codex_file_incremental(path, 0, CodexParseState::default()).messages
+    let mut parsed = parse_codex_file_incremental(path, 0, CodexParseState::default());
+    for index in parsed.fallback_timestamp_indices {
+        parsed.messages[index].timestamp_is_inferred = true;
+    }
+    parsed.messages
 }
 
 fn reported_total_tokens(usage: &CodexTokenUsage) -> Option<i64> {

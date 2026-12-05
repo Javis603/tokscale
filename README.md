@@ -301,6 +301,11 @@ tokscale monthly --json            # Monthly breakdown as JSON
 tokscale models --json > report.json   # Save to file
 ```
 
+Use `--window NAME:SINCE:UNTIL` once per named report. Both dates are inclusive and use `YYYY-MM-DD`. Leave either date empty for an open bound. For example, `--window allTime::` includes all dates and returns its report under `windows.allTime`.
+
+A window can also take two `@epochMillis` bounds, for example `--window rolling24h:@1767225600000:@1767312000000`. The start is inclusive and must be earlier than the exclusive end. Timestamp windows use the normal model, session and workspace report from the same scan, with a `timedActivity` summary. The exact bounds apply to the parser’s accounting timestamps. Use recorded event times for exact windows. Calendar and session totals, undated balances, and file-time fallbacks stay in their regular reports. When unattributable usage can overlap a timestamp window, the report marks `timedActivity.incomplete` even if that usage has only a message count. The `timedActivity.hourly` map uses Unix millisecond keys for one-hour intervals measured from the window start. Each interval reports tokens, cost in USD, messages and turns by client and model. Model entries also include unpriced token components.
+
+
 ### TUI Features
 
 The interactive TUI mode provides:
