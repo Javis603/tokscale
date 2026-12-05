@@ -12,14 +12,17 @@
 //!   was before each compaction. Compaction keeps the identity of every message
 //!   it retains, so a message id is counted once across the chain.
 //!
-//! The runtime also projects usage into the SQLite `local_runtime_token_usage`
-//! table, but that projection is best effort (write failures are swallowed)
-//! and usually leaves the model empty, so it is read only for Session metadata.
+//! The runtime also projects usage into SQLite `local_runtime_token_usage`
+//! with split cache buckets and `"<provider>/<model>"` for main turns and
+//! advisor calls (`tool`, `proactive`, and `final` review modes), though early
+//! releases left `model` empty. Main turns come from `messages.jsonl`;
+//! `local_runtime_token_usage` supplements advisor calls after subtracting
+//! main-model rows already present in `messages.jsonl`.
 //!
 //! A turn that upstream already counted from a headless capture is skipped
-//! here: the capture and the store carry the same Session and turn ids. What
-//! upstream counted is taken from its lane's own output, recorded right after
-//! it parsed, never by reading the captures again.
+//! for main-model assistant rows; advisor calls under that turn stay counted.
+//! What upstream counted is taken from its lane's own output, recorded right
+//! after it parsed, never by reading the captures again.
 //!
 //! History files hold whole conversations, tool output included, and Token
 //! Monitor scans several times a minute, so the usage rows of each file are
@@ -28,13 +31,14 @@
 //! races a write is never cached; the last complete read is served instead.
 
 use super::{js, Scope};
-use crate::sessions::utils::open_readonly_sqlite_opt;
+use crate::sessions::utils::{open_readonly_sqlite_snapshot, sqlite_for_each_row_on, SqliteScan};
 use crate::sessions::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::TokenBreakdown;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const CLIENT_ID: &str = "mcode";
 const CACHE_VERSION: u32 = 3;
@@ -210,7 +214,7 @@ fn parse_with(scope: &Scope, cache_path: &Path) -> Vec<UnifiedMessage> {
         if !seen_roots.insert(canonical) {
             continue;
         }
-        let metadata = session_metadata(&data_dir);
+        let (metadata, mut usage) = runtime_db(&data_dir);
         for session_dir in session_dirs(&sessions_root) {
             let Some(session_id) = manifest_session_id(&session_dir) else {
                 continue;
@@ -219,7 +223,8 @@ fn parse_with(scope: &Scope, cache_path: &Path) -> Vec<UnifiedMessage> {
             let rows = history_files(&session_dir)
                 .into_iter()
                 .flat_map(|path| cached_rows(&path, &loaded, &mut next));
-            for message in session_messages(&session_id, &session, rows, &captured) {
+            let db_rows = usage.remove(&session_id).unwrap_or_default();
+            for message in session_messages(&session_id, &session, rows, db_rows, &captured) {
                 let key = message.dedup_key.clone().unwrap_or_default();
                 if seen_messages.insert(key) {
                     messages.push(message);
@@ -271,41 +276,94 @@ struct SessionMetadata {
     workspace: Option<String>,
 }
 
-/// Session titles and workspaces from the runtime database. Usage never comes
-/// from here; a missing or unreadable database only loses these labels.
-fn session_metadata(data_dir: &Path) -> HashMap<String, SessionMetadata> {
+/// Session labels and runtime usage projection from `runtime-state.sqlite`.
+fn runtime_db(data_dir: &Path) -> (HashMap<String, SessionMetadata>, HashMap<String, Vec<Row>>) {
+    let mut metadata = HashMap::new();
+    let mut usage: HashMap<String, Vec<Row>> = HashMap::new();
     let path = data_dir
         .join("v2")
         .join("sqlite")
         .join("runtime-state.sqlite");
-    let mut metadata = HashMap::new();
-    let Some(conn) = open_readonly_sqlite_opt(&path) else {
-        return metadata;
+    let Some(conn) = open_readonly_sqlite_snapshot(&path) else {
+        return (metadata, usage);
     };
-    let Ok(mut stmt) = conn.prepare(
+    let _ = conn.busy_timeout(Duration::from_secs(3));
+    let _ = sqlite_for_each_row_on(
+        &conn,
+        &path,
         "SELECT session_id, title, \
          CASE WHEN is_default_workspace = 1 THEN NULL \
               ELSE COALESCE(NULLIF(project_workspace_dir, ''), workspace_dir) END \
          FROM local_runtime_sessions",
-    ) else {
-        return metadata;
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<String>>(2)?,
-        ))
-    }) else {
-        return metadata;
-    };
-    for (session_id, title, workspace) in rows.flatten() {
-        let title = title
-            .map(|title| title.trim().to_string())
-            .filter(|title| !title.is_empty());
-        metadata.insert(session_id, SessionMetadata { title, workspace });
+        None,
+        &mut |row| {
+            let session_id: String = row.get(0)?;
+            let title = non_empty(row.get::<_, Option<String>>(1)?);
+            let workspace: Option<String> = row.get(2)?;
+            metadata.insert(session_id, SessionMetadata { title, workspace });
+            Ok(())
+        },
+    );
+    let usage_scan = sqlite_for_each_row_on(
+        &conn,
+        &path,
+        "SELECT id, session_id, turn_id, model, ts, input_tokens, output_tokens, \
+                reasoning_tokens, cache_read_tokens, cache_write_tokens \
+         FROM local_runtime_token_usage \
+         WHERE model IS NOT NULL AND TRIM(model) != '' \
+         ORDER BY ts, id",
+        None,
+        &mut |row| {
+            let col = |i| {
+                row.get::<_, f64>(i)
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map_or(0, count)
+            };
+            let id: i64 = row.get(0)?;
+            let session_id = row.get::<_, String>(1)?.trim().to_string();
+            let turn_id = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let model_key: String = row.get(3)?;
+            let timestamp = normalize_timestamp(col(4));
+            let (input, output, raw_reasoning, cache_read, cache_write) =
+                (col(5), col(6), col(7), col(8), col(9));
+            let reasoning = if raw_reasoning > output {
+                raw_reasoning
+            } else {
+                0
+            };
+            let Some((provider, model)) = split_model_key(&model_key) else {
+                return Ok(());
+            };
+            if session_id.is_empty()
+                || timestamp <= 0
+                || (input == 0
+                    && output == 0
+                    && cache_read == 0
+                    && cache_write == 0
+                    && reasoning == 0)
+            {
+                return Ok(());
+            }
+            usage.entry(session_id).or_default().push(Row {
+                message_id: id.to_string(),
+                turn_id,
+                provider,
+                model,
+                timestamp,
+                input,
+                output,
+                cache_read,
+                cache_write,
+                reasoning,
+            });
+            Ok(())
+        },
+    );
+    if matches!(usage_scan, SqliteScan::Incomplete) {
+        usage.clear();
     }
-    metadata
+    (metadata, usage)
 }
 
 #[derive(Deserialize)]
@@ -452,6 +510,20 @@ fn read_rows(path: &Path) -> std::io::Result<Vec<Row>> {
     Ok(rows)
 }
 
+fn split_model_key(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.split_once('/') {
+        Some((provider, model)) => {
+            let model = model.trim();
+            (!model.is_empty()).then(|| (provider.trim().to_string(), model.to_string()))
+        }
+        None => Some((String::new(), trimmed.to_string())),
+    }
+}
+
 /// Seconds to milliseconds, as upstream's headless parser does.
 fn normalize_timestamp(timestamp: i64) -> i64 {
     if timestamp > 0 && timestamp < 10_000_000_000 {
@@ -465,6 +537,7 @@ fn session_messages(
     session_id: &str,
     session: &SessionMetadata,
     rows: impl Iterator<Item = Row>,
+    db_rows: Vec<Row>,
     captured: &HashSet<(String, String)>,
 ) -> Vec<UnifiedMessage> {
     let workspace_key = session
@@ -472,15 +545,21 @@ fn session_messages(
         .as_deref()
         .and_then(normalize_workspace_key);
     let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
+    let assistant_key = |r: &Row| {
+        (
+            r.turn_id.clone(),
+            r.timestamp,
+            r.input,
+            r.output,
+            r.cache_read,
+            r.cache_write,
+        )
+    };
     let mut seen = HashSet::new();
     let mut started_turns = HashSet::new();
+    let mut assistant_counts = HashMap::new();
     let mut messages = Vec::new();
-    for row in rows {
-        if !seen.insert(row.message_id.clone())
-            || captured.contains(&(session_id.to_string(), row.turn_id.clone()))
-        {
-            continue;
-        }
+    let mut push = |row: Row, dedup_key: String, advisor: bool| {
         let tokens = TokenBreakdown {
             input: row.input,
             output: row.output,
@@ -497,14 +576,44 @@ fn session_messages(
             row.timestamp,
             tokens,
             0.0,
-            Some(format!("mcode:store:{session_id}:{}", row.message_id)),
+            Some(dedup_key),
         );
-        message.is_turn_start = started_turns.insert(row.turn_id);
+        if advisor {
+            message.message_count = 0;
+            message.is_turn_start = false;
+        } else {
+            message.is_turn_start = started_turns.insert(row.turn_id);
+        }
         message.session_title = session.title.clone().map(Into::into);
         if workspace_key.is_some() {
             message.set_workspace(workspace_key.clone(), workspace_label.clone());
         }
         messages.push(message);
+    };
+
+    for row in rows {
+        if !seen.insert(row.message_id.clone()) {
+            continue;
+        }
+        *assistant_counts.entry(assistant_key(&row)).or_insert(0) += 1;
+        if !captured.contains(&(session_id.to_string(), row.turn_id.clone())) {
+            let dedup_key = format!("mcode:store:{session_id}:{}", row.message_id);
+            push(row, dedup_key, false);
+        }
+    }
+    for row in db_rows {
+        if let Some(n) = assistant_counts
+            .get_mut(&assistant_key(&row))
+            .filter(|n| **n > 0)
+        {
+            *n -= 1;
+            continue;
+        }
+        let dedup_key = format!(
+            "mcode:usage:{session_id}:{}:{}",
+            row.message_id, row.timestamp
+        );
+        push(row, dedup_key, true);
     }
     messages
 }
@@ -1097,5 +1206,79 @@ mod tests {
         // --home scans ignore host TOKSCALE_EXTRA_DIRS just like MINIMAX_DATA_DIR.
         let scoped = data_dirs(home.path().to_str().unwrap(), false);
         assert!(!scoped.contains(&extra));
+    }
+
+    #[test]
+    #[serial]
+    fn counts_advisor_usage_from_sqlite_without_double_counting() {
+        let _env = clear_env();
+        let home = tempfile::tempdir().unwrap();
+        let data_dir = home.path().join(".minimax");
+        fs::write(
+            session_dir(&data_dir).join("messages.jsonl"),
+            [
+                assistant("msg-a", "turn-1", 1796286644078, 26990),
+                assistant("msg-b", "turn-2", 1796286645000, 704),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let db_dir = data_dir.join("v2/sqlite");
+        fs::create_dir_all(&db_dir).unwrap();
+        rusqlite::Connection::open(db_dir.join("runtime-state.sqlite"))
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE local_runtime_token_usage (id INTEGER PRIMARY KEY, session_id TEXT, turn_id TEXT, model TEXT, ts INTEGER, input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER DEFAULT 0, cache_read_tokens INTEGER DEFAULT 0, cache_write_tokens INTEGER DEFAULT 0);
+                 INSERT INTO local_runtime_token_usage (session_id, turn_id, model, ts, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) VALUES
+                   ('{SESSION}','turn-1','minimax/MiniMax-M2.5',1796286644078,26990,20,300,5),
+                   ('{SESSION}','turn-1','custom_provider:openai-codex/gpt-6.1-sol',1796286644292,50,20,200,0),
+                   ('{SESSION}','turn-2','minimax/MiniMax-M2.5',1796286645000,704,20,300,5),
+                   ('{SESSION}','turn-2','custom_provider:cc-switch-open-code-go/deepseek-v4.1-flash',1796286774059,49021.0,1477,2560,0),
+                   ('{SESSION}','turn-old',NULL,1791050552000,9,1,0,0),
+                   ('mvs_deleted_peek','turn-1','minimax/MiniMax-M3.1-Flash',1796286850000,500,50,0,0);"
+            ))
+            .unwrap();
+        write_capture(home.path(), "turn-2");
+
+        let messages = scan(home.path(), true);
+        let summary: Vec<_> = messages
+            .iter()
+            .map(|m| {
+                (
+                    m.provider_id.as_str(),
+                    m.model_id.as_str(),
+                    m.tokens.input,
+                    m.tokens.cache_read,
+                    m.message_count,
+                    m.is_turn_start,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("minimax", "MiniMax-M2.5", 26990, 300, 1, true),
+                (
+                    "custom_provider:openai-codex",
+                    "gpt-6.1-sol",
+                    50,
+                    200,
+                    0,
+                    false
+                ),
+                (
+                    "custom_provider:cc-switch-open-code-go",
+                    "deepseek-v4.1-flash",
+                    49021,
+                    2560,
+                    0,
+                    false
+                ),
+            ]
+        );
+        assert!(messages[1..].iter().all(|m| m
+            .dedup_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with(&format!("mcode:usage:{SESSION}:")))));
     }
 }
