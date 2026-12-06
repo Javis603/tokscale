@@ -67,20 +67,12 @@ pub struct SessionSpan {
 impl SessionSpan {
     /// Project a message onto a span, interning its client and session id.
     pub fn from_message(message: &UnifiedMessage, interner: &mut SpanInterner) -> Self {
-        Self::from_message_at(message, message.timestamp, interner)
-    }
-
-    pub(crate) fn from_message_at(
-        message: &UnifiedMessage,
-        timestamp: i64,
-        interner: &mut SpanInterner,
-    ) -> Self {
         let duration_ms = message.duration_ms.filter(|d| *d > 0).unwrap_or(0);
         Self {
             client: interner.intern(&message.client),
             session: interner.intern(&message.session_id),
-            start_ts: timestamp,
-            end_ts: timestamp.saturating_add(duration_ms),
+            start_ts: message.timestamp,
+            end_ts: message.timestamp.saturating_add(duration_ms),
             tokens: message.tokens.clone(),
             cost: message.cost,
             // Zero is intentional for attribution fragments split from one

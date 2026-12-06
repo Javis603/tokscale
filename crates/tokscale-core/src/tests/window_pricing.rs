@@ -902,6 +902,63 @@ async fn timestamp_window_prices_a_tencent_winner_after_borrowing_time() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn timestamp_window_prices_openclaw_archive_with_matching_live_time() {
+    use crate::sessions::openclaw::test_fixtures::{create_agent_db, insert_archive, insert_event};
+    let cache_home = tempfile::TempDir::new().unwrap();
+    let home = tempfile::TempDir::new().unwrap();
+    let mut env = redirect_cache_home(cache_home.path());
+    env.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
+    install_catalog(1.0);
+    let agents = home.path().join(".openclaw/agents");
+    let record = serde_json::json!({"type":"message", "id":"reply", "message":{
+        "role":"assistant", "model":"gpt-5.4", "provider":"openai", "usage":{"input":1024}
+    }});
+    let archive = create_agent_db(&agents.join("a-archive/agent/openclaw-agent.sqlite"));
+    insert_archive(&archive, "archived", "1", &format!("{record}\n"), true);
+    archive
+        .execute(
+            "UPDATE session_transcript_archives SET created_at = ?1",
+            [DAY_MS + 86_400_000],
+        )
+        .unwrap();
+    drop(archive);
+    let live = create_agent_db(&agents.join("z-live/agent/openclaw-agent.sqlite"));
+    insert_event(&live, "live", 1, &record.to_string(), DAY_MS);
+    drop(live);
+    let mut selected = options(home.path(), &["openclaw"]);
+    selected.group_by = GroupBy::ClientSession;
+    let timed = crate::ReportWindow {
+        name: "timed".into(),
+        since: Some(format!("@{DAY_MS}")),
+        until: Some(format!("@{}", DAY_MS + 60_000)),
+    };
+    for phase in ["cold", "warm"] {
+        let reports = crate::get_model_reports_v2(selected.clone(), std::slice::from_ref(&timed))
+            .await
+            .unwrap();
+        let entry = &reports[0].report;
+        assert_eq!(entry.total_input, 1024, "{phase}");
+        assert_eq!(entry.total_messages, 1, "{phase}");
+        assert_eq!(entry.total_cost, 1.0, "{phase}");
+        assert_eq!(entry.entries[0].session_id.as_deref(), Some("archived"));
+        assert!(!reports[0].timed_activity.as_ref().unwrap().incomplete);
+    }
+    let calendar = |day: &str| crate::ReportWindow {
+        name: day.into(),
+        since: Some(day.into()),
+        until: Some(day.into()),
+    };
+    let reports =
+        crate::get_model_reports_v2(selected, &[calendar("2026-05-02"), calendar("2026-05-03")])
+            .await
+            .unwrap();
+    assert_eq!(reports[0].report.total_input, 0);
+    assert_eq!(reports[1].report.total_input, 1024);
+    assert_eq!(reports[1].report.total_cost, 1.0);
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn codex_fallback_mtime_repair_precedes_warm_window_pricing() {
     let cache_home = tempfile::TempDir::new().unwrap();
     let home = tempfile::TempDir::new().unwrap();

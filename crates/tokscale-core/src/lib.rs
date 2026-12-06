@@ -4981,7 +4981,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 ((*path).clone(), outcome)
             })
             .collect();
-        let mut openclaw_seen: HashSet<String> = HashSet::new();
+        let mut openclaw_seen: HashMap<String, usize> = HashMap::new();
         // Codex thread id -> the OpenClaw session that mirrored it.
         let mut mirrored_thread_sessions: HashMap<String, String> = HashMap::new();
         for (path, outcome) in openclaw_db_outcomes
@@ -5001,9 +5001,28 @@ fn parse_all_messages_streaming<S: MessageSink>(
                         continue;
                     }
                 }
-                if should_keep_deduped_message(&mut openclaw_seen, &message) {
-                    all_messages.push(message);
+                if let Some(key) = &message.dedup_key {
+                    let index = *openclaw_seen
+                        .entry(key.clone())
+                        .or_insert(all_messages.len());
+                    if let Some(winner) = all_messages.get_mut(index) {
+                        // The first store still owns calendar attribution. A
+                        // matching copy can supply the exact event time.
+                        if let Some(window) =
+                            price_window.filter(|window| window.requires_exact_timing)
+                        {
+                            if winner.borrow_event_timestamp(&message)
+                                && winner.estimate_status == sessions::EstimateStatus::Unpriced
+                                && pricing.is_some()
+                                && window.matches(winner)
+                            {
+                                apply_pricing_if_available(winner, pricing);
+                            }
+                        }
+                        continue;
+                    }
                 }
+                all_messages.push(message);
             }
             if let Some(entry) = outcome.cache_entry {
                 source_cache.insert(entry);
@@ -5013,7 +5032,12 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }
         for mut message in rollout_messages {
             adopt_openclaw_mirror_session(&mut message, &mirrored_thread_sessions);
-            if should_keep_deduped_message(&mut openclaw_seen, &message) {
+            if message.dedup_key.as_ref().is_none_or(|key| {
+                *openclaw_seen
+                    .entry(key.clone())
+                    .or_insert(all_messages.len())
+                    == all_messages.len()
+            }) {
                 all_messages.push(message);
             }
         }
@@ -7526,39 +7550,52 @@ fn untimed_usage_overlaps(
 fn timed_report_active_time(messages: &[UnifiedMessage], bounds: &std::ops::Range<i64>) -> i64 {
     let gap = sessionize::DEFAULT_IDLE_GAP_MS;
     let mut interner = sessionize::SpanInterner::default();
-    // An event just outside the window can meet an event inside it under
-    // the idle-gap rule. Keep that context before clipping merged intervals.
-    let spans = messages
-        .iter()
-        .filter_map(|message| {
-            let event = exact_accounting_timestamp(message)?;
-            // Codex durations still run from the request/counter anchor to
-            // the completion, even when usage is attributed at completion.
-            let timestamp = if matches!(message.client.as_str(), "codex" | "openclaw")
-                && matches!(
-                    message.timestamp_evidence,
-                    TimestampEvidence::RecordedCopy(_)
-                )
-                && message.duration_ms.is_some()
-                && message.timestamp > 0
-            {
-                message.timestamp
-            } else {
-                event
-            };
-            if timestamp >= bounds.end.saturating_add(gap)
-                || timestamp.saturating_add(message.duration_ms.unwrap_or(0).max(0))
-                    < bounds.start.saturating_sub(gap)
-            {
-                return None;
+    let mut spans = Vec::new();
+    // Keep neighboring events before clipping. Sessionization may join
+    // them to activity within the requested interval under its idle-gap rule.
+    let mut push_span = |message: &UnifiedMessage, start_ts: i64, end_ts: i64| {
+        if start_ts < bounds.end.saturating_add(gap) && end_ts >= bounds.start.saturating_sub(gap) {
+            spans.push(sessionize::SessionSpan {
+                client: interner.intern(&message.client),
+                session: interner.intern(&message.session_id),
+                start_ts,
+                end_ts,
+                tokens: TokenBreakdown::default(),
+                cost: 0.0,
+                message_count: 0,
+            });
+        }
+    };
+    for message in messages {
+        if let TimestampEvidence::BucketedSince(first) = message.timestamp_evidence {
+            // Both recorded reply times are evidence of activity. Present
+            // them as points so a large gap does not imply continuous work.
+            push_span(message, first, first);
+            if first != message.timestamp {
+                push_span(message, message.timestamp, message.timestamp);
             }
-            Some(sessionize::SessionSpan::from_message_at(
-                message,
-                timestamp,
-                &mut interner,
-            ))
-        })
-        .collect::<Vec<_>>();
+            continue;
+        }
+        let Some(event) = exact_accounting_timestamp(message) else {
+            continue;
+        };
+        // Codex keeps the request/counter anchor for duration and the
+        // response event time for usage attribution.
+        let duration = message.duration_ms.unwrap_or(0).max(0);
+        let timestamp = if matches!(message.client.as_str(), "codex" | "openclaw")
+            && matches!(
+                message.timestamp_evidence,
+                TimestampEvidence::RecordedCopy(_)
+            )
+            && message.duration_ms.is_some()
+            && message.timestamp > 0
+        {
+            message.timestamp
+        } else {
+            event
+        };
+        push_span(message, timestamp, timestamp.saturating_add(duration));
+    }
     sessionize::sessionize_spans(&spans, &interner, gap)
         .iter()
         .map(|interval| {
@@ -37303,7 +37340,7 @@ mod tests {
                 let ts = if index == 0 {
                     start + REPORT_HOUR_MS - 1
                 } else {
-                    start + REPORT_HOUR_MS
+                    start + REPORT_HOUR_MS + index - 1
                 };
                 writeln!(
                     log,
@@ -37334,8 +37371,9 @@ mod tests {
                 let result = rt
                     .block_on(get_model_reports_v2(opts.clone(), &windows))
                     .unwrap();
-                for report in &result[..2] {
+                for (report, active_time) in result[..2].iter().zip([1024, 1023]) {
                     let activity = report.timed_activity.as_ref().unwrap();
+                    assert_eq!(activity.active_time_ms, active_time, "{phase}");
                     assert!(activity.incomplete, "{phase}");
                     assert_eq!(report.report.total_messages, 1023, "{phase}");
                     assert_eq!(
@@ -37347,10 +37385,9 @@ mod tests {
                     );
                     assert_eq!(report.report.total_output, 10230, "{phase}");
                 }
-                assert!(
-                    !result[2].timed_activity.as_ref().unwrap().incomplete,
-                    "{phase}"
-                );
+                let activity = result[2].timed_activity.as_ref().unwrap();
+                assert!(!activity.incomplete, "{phase}");
+                assert_eq!(activity.active_time_ms, 1024, "{phase}");
                 for report in &result[2..] {
                     assert_eq!(report.report.total_messages, 1025, "{phase}");
                     assert_eq!(report.report.total_input, 102500, "{phase}");

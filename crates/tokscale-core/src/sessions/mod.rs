@@ -692,7 +692,8 @@ impl UnifiedMessage {
     }
 
     /// Borrow only timing from an already matched duplicate with identical usage.
-    pub(crate) fn borrow_event_timestamp(&mut self, other: &Self) {
+    /// Returns whether the copy supplied a recorded time.
+    pub(crate) fn borrow_event_timestamp(&mut self, other: &Self) -> bool {
         if self.event_timestamp().is_none()
             && self.model_id == other.model_id
             && self.tokens == other.tokens
@@ -700,8 +701,10 @@ impl UnifiedMessage {
             if let Some(timestamp) = other.event_timestamp() {
                 self.timestamp_is_inferred = true;
                 self.timestamp_evidence = TimestampEvidence::RecordedCopy(timestamp);
+                return true;
             }
         }
+        false
     }
 
     pub(crate) fn refresh_derived_fields(&mut self) {
