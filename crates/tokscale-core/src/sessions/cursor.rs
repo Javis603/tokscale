@@ -782,10 +782,19 @@ fn try_parse_cursor_csv_file(path: &Path) -> Option<Vec<UnifiedMessage>> {
         if cost.is_some() {
             message.mark_provider_reported_cost();
         }
+        if chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d").is_ok() {
+            // Cursor's deduper only groups keys in the cursor-event namespace.
+            message.dedup_key = Some("cursor-legacy-day-only".to_string());
+        }
         messages.push(message);
     }
 
     Some(messages)
+}
+
+/// A legacy date-only CSV row uses synthetic noon for calendar reports.
+pub(crate) fn is_day_only_usage(message: &UnifiedMessage) -> bool {
+    message.dedup_key.as_deref() == Some("cursor-legacy-day-only")
 }
 
 /// Simple CSV line parser that handles quoted fields
@@ -1171,6 +1180,21 @@ mod tests {
         assert_eq!(parse_finite_cost("-"), None);
         assert_eq!(parse_finite_cost("inf"), None);
         assert_eq!(parse_finite_cost("-0.50"), None);
+    }
+
+    #[test]
+    fn csv_date_only_usage_stays_distinct_from_a_real_noon_timestamp() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("usage.csv");
+        std::fs::write(
+            &file,
+            "Date,Model,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens,Total Tokens,Cost,Cost to you\n2025-02-01,gpt-4o,10,5,0,15,30,$0.10,$0.10\n2025-02-01T12:00:00Z,gpt-4o,10,5,0,15,30,$0.10,$0.10\n",
+        ).unwrap();
+        let rows = try_parse_cursor_csv_file(&file).unwrap();
+        assert_eq!(rows[0].timestamp, rows[1].timestamp);
+        assert!(is_day_only_usage(&rows[0]));
+        assert!(!is_day_only_usage(&rows[1]));
+        assert_eq!(cursor_event_snapshot_keep_mask(&rows), vec![true, true]);
     }
 
     #[test]

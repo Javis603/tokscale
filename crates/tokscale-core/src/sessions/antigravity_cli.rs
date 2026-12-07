@@ -76,7 +76,7 @@ use std::time::Duration;
 /// so unchanged databases carrying raw internal IDs must invalidate cached v2
 /// rows and warm derived totals.
 // v4 retires snapshots with potentially stale inferred timestamps.
-pub const ANTIGRAVITY_DB_PARSER_BASE_VERSION: u32 = 5;
+pub const ANTIGRAVITY_DB_PARSER_BASE_VERSION: u32 = 6;
 
 /// Parse an Antigravity CLI conversation database.
 pub fn parse_antigravity_cli_file(path: &Path) -> Vec<UnifiedMessage> {
@@ -244,6 +244,24 @@ fn parse_antigravity_db_file_inner(
                 }
                 v1_messages.push(v1_message);
             }
+        }
+    }
+    if messages.iter().any(|message| message.timestamp_is_inferred) {
+        let canonical_path = path.canonicalize().ok();
+        let path = canonical_path.as_deref().unwrap_or(path);
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        let wal = Path::new(&wal);
+        let latest_write = if std::fs::metadata(wal).is_ok_and(|meta| meta.len() > 0) {
+            file_modified_ms(path).max(file_modified_ms(wal))
+        } else {
+            file_modified_ms(path)
+        };
+        for message in messages
+            .iter_mut()
+            .filter(|message| message.timestamp_is_inferred)
+        {
+            message.timestamp_evidence = super::TimestampEvidence::PossibleUntil(latest_write);
         }
     }
 
@@ -558,6 +576,7 @@ fn parse_gen_metadata_with_mode(
         dedup_key,
     )
     .with_pricing_model(model_raw);
+    message.timestamp_is_inferred = generation_started_at.is_none();
     message.duration_ms = generation_started_at.and_then(|_| generation_duration_ms(chat_model));
     Some(message)
 }

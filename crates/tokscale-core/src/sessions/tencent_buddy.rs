@@ -30,7 +30,7 @@ const DEFAULT_PROVIDER: &str = "tencent";
 ///
 /// Logs are append-only, so cached rows from an older version have to be
 /// re-parsed to gain either field.
-pub(crate) const TENCENT_BUDDY_PARSER_BASE_VERSION: u32 = 3;
+pub(crate) const TENCENT_BUDDY_PARSER_BASE_VERSION: u32 = 4;
 
 #[derive(Debug, Deserialize)]
 struct BuddyLine {
@@ -328,6 +328,7 @@ pub(crate) fn parse_jsonl_file(
             0.0,
         );
 
+        message.timestamp_is_inferred = item.timestamp.is_none();
         if let Some(workspace_key) = item.cwd.as_deref().and_then(normalize_workspace_key) {
             let workspace_label = workspace_label_from_key(&workspace_key);
             message.set_workspace(Some(workspace_key), workspace_label);
@@ -375,7 +376,10 @@ pub(crate) fn parse_jsonl_file(
                     winner.dedup_key = Some(merged_key);
                 }
                 if replace {
+                    message.borrow_event_timestamp(existing);
                     *existing = message;
+                } else {
+                    existing.borrow_event_timestamp(&message);
                 }
                 return;
             }
@@ -558,6 +562,7 @@ pub(crate) fn parse_extension_log_file(
             tokens,
             0.0,
         );
+        message.timestamp_is_inferred = parsed_settled_at.is_none();
         message.performance_timing = performance_timing;
         // Key on the SECOND, not the millisecond. The same [AgentReporter] line
         // is written to multiple sinks (the extension's own log AND the host's

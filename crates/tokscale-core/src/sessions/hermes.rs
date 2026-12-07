@@ -31,6 +31,7 @@
 //! Native delegated-parent links and the latest `messages.timestamp` are read
 //! on the same connection. Last activity is session metadata only: it does not
 //! move accounting timestamps, change day shares, or supply request latency.
+//! Exact windows use it only to detect coverage gaps for untimed usage.
 
 use super::utils::{
     lossy_lines, open_readonly_sqlite, resolved_provider, sqlite_for_each_row_on,
@@ -741,6 +742,13 @@ fn push_row_messages(
                 );
                 msg.performance_timing = share.duration_ms.map(PerformanceTiming::Duration);
                 msg.message_count = if index == 0 { message_count } else { 0 };
+                if msg.message_count > 0 && share.has_logged_evidence {
+                    // The session counter includes transcript messages, while
+                    // these log rows describe API calls and their models.
+                    msg.timestamp_evidence = super::TimestampEvidence::SessionCountSince(
+                        timestamp_secs_to_ms(row.started_at),
+                    );
+                }
                 out.push(msg);
             }
         }
@@ -1021,6 +1029,14 @@ pub fn parse_hermes_sqlite_in(
         if let Some((parent, last_active)) = metadata.get(message.session_id.as_str()) {
             message.parent_session_id = parent.as_deref().map(Into::into);
             message.hermes_last_active_ms = *last_active;
+        }
+        if message_logged_day(message).is_none() {
+            message.timestamp_is_inferred = true;
+            let end = message
+                .hermes_last_active_ms
+                .filter(|&end| end >= message.timestamp);
+            message.timestamp_evidence =
+                super::TimestampEvidence::PossibleUntil(end.unwrap_or(i64::MAX));
         }
     }
     messages

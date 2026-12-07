@@ -295,6 +295,7 @@ fn resolve_usage_timestamp(lock_timestamp: Option<i64>, modified: Option<i64>) -
 /// carried on the corresponding emitted record so date filters can count it.
 struct TranscriptTurn {
     timestamp: i64,
+    first_timestamp: i64,
     context_weight: u128,
     output_weight: u128,
     replies: i32,
@@ -423,6 +424,7 @@ fn transcript_turns_bounded(jsonl: &Path, max_bytes: u64, max_turns: usize) -> V
 
         turns.push(TranscriptTurn {
             timestamp,
+            first_timestamp: timestamp,
             // The first reply in a session reads a context of zero bytes but
             // still cost something, so every turn carries at least one unit.
             context_weight: context_read.max(1),
@@ -485,6 +487,7 @@ fn transcript_turns(jsonl: &Path) -> Vec<TranscriptTurn> {
 fn fold_turn_run<'a>(chunk: impl IntoIterator<Item = &'a TranscriptTurn>) -> TranscriptTurn {
     let mut folded = TranscriptTurn {
         timestamp: 0,
+        first_timestamp: i64::MAX,
         context_weight: 0,
         output_weight: 0,
         replies: 0,
@@ -494,6 +497,7 @@ fn fold_turn_run<'a>(chunk: impl IntoIterator<Item = &'a TranscriptTurn>) -> Tra
     let mut last: Option<&TranscriptTurn> = None;
     for turn in chunk {
         timestamp = Some(timestamp.map_or(turn.timestamp, |ts| ts.max(turn.timestamp)));
+        folded.first_timestamp = folded.first_timestamp.min(turn.first_timestamp);
         folded.context_weight = folded.context_weight.saturating_add(turn.context_weight);
         folded.output_weight = folded.output_weight.saturating_add(turn.output_weight);
         folded.replies = folded.replies.saturating_add(turn.replies);
@@ -853,6 +857,11 @@ pub fn parse_droid_file(path: &Path) -> Vec<UnifiedMessage> {
                 )
                 .with_pricing_model(&pricing_raw);
                 message.message_count = turn.replies;
+                if turn.replies > 1 {
+                    message.timestamp_is_inferred = true;
+                    message.timestamp_evidence =
+                        super::TimestampEvidence::BucketedSince(turn.first_timestamp);
+                }
                 message
             })
             .collect();
@@ -865,7 +874,7 @@ pub fn parse_droid_file(path: &Path) -> Vec<UnifiedMessage> {
     let lock_timestamp = parse_lock_timestamp(settings.provider_lock_timestamp.as_deref());
     let timestamp = resolve_usage_timestamp(lock_timestamp, file_modified_timestamp_ms_opt(path));
 
-    vec![UnifiedMessage::new(
+    let mut message = UnifiedMessage::new(
         "droid",
         session_model,
         session_provider,
@@ -878,7 +887,11 @@ pub fn parse_droid_file(path: &Path) -> Vec<UnifiedMessage> {
         billing_provider.as_deref(),
         super::BillingIdentityOrigin::ExplicitSession,
     )
-    .with_pricing_model(&session_pricing_raw)]
+    .with_pricing_model(&session_pricing_raw);
+    message.timestamp_is_inferred = true;
+    message.timestamp_evidence =
+        super::TimestampEvidence::AccumulatedSince(lock_timestamp.unwrap_or(0));
+    vec![message]
 }
 
 fn resolve_turn_identity(
@@ -1754,6 +1767,7 @@ mod tests {
         let turns = vec![
             TranscriptTurn {
                 timestamp: 1,
+                first_timestamp: 1,
                 context_weight: 10,
                 output_weight: 1,
                 replies: 1,
@@ -1761,6 +1775,7 @@ mod tests {
             },
             TranscriptTurn {
                 timestamp: 2,
+                first_timestamp: 2,
                 context_weight: 10,
                 output_weight: 1,
                 replies: 1,
@@ -1768,6 +1783,7 @@ mod tests {
             },
             TranscriptTurn {
                 timestamp: 3,
+                first_timestamp: 3,
                 context_weight: 10,
                 output_weight: 1,
                 replies: 1,
@@ -1787,6 +1803,7 @@ mod tests {
         (0..count)
             .map(|i| TranscriptTurn {
                 timestamp: 1_000 + i as i64,
+                first_timestamp: 1_000 + i as i64,
                 context_weight: 100 + (i as u128 * 7) % 13,
                 output_weight: 1 + (i as u128 * 3) % 5,
                 replies: 1,
@@ -1964,6 +1981,7 @@ mod tests {
         let turns: Vec<TranscriptTurn> = (0..8192usize)
             .map(|i| TranscriptTurn {
                 timestamp: 1_000 + i as i64,
+                first_timestamp: 1_000 + i as i64,
                 context_weight: 10 + (i as u128 % 7),
                 output_weight: 1 + (i as u128 % 3),
                 replies: 1,
@@ -2006,6 +2024,7 @@ mod tests {
             .enumerate()
             .map(|(i, model)| TranscriptTurn {
                 timestamp: 1 + i as i64,
+                first_timestamp: 1 + i as i64,
                 context_weight: 10,
                 output_weight: 1,
                 replies: 1,

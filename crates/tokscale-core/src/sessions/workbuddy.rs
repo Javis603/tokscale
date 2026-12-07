@@ -99,6 +99,8 @@ fn usage_row_to_message(row: WorkBuddyUsageRow) -> UnifiedMessage {
         },
         0.0,
     );
+    message.timestamp_is_inferred = true;
+    message.timestamp_evidence = super::TimestampEvidence::AccumulatedSince(0);
     // Include `updated_at` so distinct usage rows for the same session (e.g.
     // per-date or incremental writes) are not collapsed by the dedup key.
     message.dedup_key = Some(format!("workbuddy:{}:{}", row.session_id, row.updated_at));

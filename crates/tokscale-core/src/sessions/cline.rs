@@ -229,11 +229,8 @@ pub fn parse_cline_cli_file(path: &Path) -> Vec<UnifiedMessage> {
             continue;
         }
 
-        let timestamp = entry
-            .ts
-            .as_ref()
-            .and_then(parse_timestamp_value)
-            .unwrap_or(fallback_timestamp);
+        let recorded_timestamp = entry.ts.as_ref().and_then(parse_timestamp_value);
+        let timestamp = recorded_timestamp.unwrap_or(fallback_timestamp);
         let dedup_key = entry
             .id
             .filter(|id| !id.trim().is_empty())
@@ -270,6 +267,7 @@ pub fn parse_cline_cli_file(path: &Path) -> Vec<UnifiedMessage> {
             .as_deref()
             .map(crate::sessions::SharedStr::from);
         message.set_workspace(workspace_key.clone(), workspace_label.clone());
+        message.timestamp_is_inferred = recorded_timestamp.is_none();
         if reported_cost.is_some() {
             message.mark_provider_reported_cost();
         }

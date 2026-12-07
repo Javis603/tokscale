@@ -383,11 +383,8 @@ pub fn parse_commandcode_file(path: &Path) -> Vec<UnifiedMessage> {
                     let provider_id = provider_hint_for_model(&raw_model).unwrap_or(PROVIDER_ID);
                     // The message's anchor timestamp falls back to the file
                     // mtime when the entry has none.
-                    let timestamp = entry
-                        .timestamp
-                        .as_deref()
-                        .and_then(parse_rfc3339_ms)
-                        .unwrap_or(fallback_timestamp);
+                    let entry_timestamp = entry.timestamp.as_deref().and_then(parse_rfc3339_ms);
+                    let timestamp = entry_timestamp.unwrap_or(fallback_timestamp);
 
                     // Dedup key. A `/fork`/`/clone` copies entries — with their
                     // per-entry `id` and `timestamp` preserved — into a new
@@ -409,11 +406,7 @@ pub fn parse_commandcode_file(path: &Path) -> Vec<UnifiedMessage> {
                     //
                     // Legacy flat-schema lines carry no entry id and fall back
                     // to the session-scoped positional key.
-                    let dedup_timestamp = entry
-                        .timestamp
-                        .as_deref()
-                        .and_then(parse_rfc3339_ms)
-                        .unwrap_or(-1);
+                    let dedup_timestamp = entry_timestamp.unwrap_or(-1);
                     let dedup_key = entry
                         .id
                         .as_deref()
@@ -444,6 +437,7 @@ pub fn parse_commandcode_file(path: &Path) -> Vec<UnifiedMessage> {
                             ))
                         }),
                     );
+                    message.timestamp_is_inferred = entry_timestamp.is_none();
                     message.message_count = 1;
                     message.is_turn_start = pending_turn_start;
                     message.set_workspace(workspace_key.clone(), workspace_label.clone());
@@ -1677,6 +1671,7 @@ mod tests {
         assert_eq!(msg.model_id, "MiniMax-M3-Free");
         assert_eq!(msg.provider_id, "minimax");
         assert_eq!(msg.session_id, "legacy-session-42");
+        assert!(msg.timestamp_is_inferred);
         assert_eq!(
             msg.tokens.input,
             estimate_tokens(content_chars(
@@ -1737,6 +1732,7 @@ mod tests {
             "the provider's zero buckets are kept verbatim, not estimated"
         );
         assert_eq!(msg.cost, 0.42);
+        assert!(!msg.timestamp_is_inferred);
         assert!(
             msg.has_authoritative_cost(),
             "the recorded charge stays provider-reported"

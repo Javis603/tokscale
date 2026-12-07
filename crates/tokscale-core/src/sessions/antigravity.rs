@@ -199,30 +199,30 @@ fn parse_usage_row(
         .filter(|text| !text.trim().is_empty())
         .map(|text| text.to_string());
 
-    Some(
-        UnifiedMessage::new_with_dedup(
-            "antigravity",
-            model_id,
-            provider_id,
-            session_id,
-            timestamp,
-            TokenBreakdown {
-                input,
-                output,
-                cache_read,
-                cache_write,
-                cache_write_1h: 0,
-                reasoning,
-            },
-            0.0,
-            dedup_key,
-        )
-        .with_billing(
-            value.get("providerId").and_then(Value::as_str),
-            super::BillingIdentityOrigin::ExplicitRecord,
-        )
-        .with_pricing_model(&raw_model),
+    let mut message = UnifiedMessage::new_with_dedup(
+        "antigravity",
+        model_id,
+        provider_id,
+        session_id,
+        timestamp,
+        TokenBreakdown {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            cache_write_1h: 0,
+            reasoning,
+        },
+        0.0,
+        dedup_key,
     )
+    .with_billing(
+        value.get("providerId").and_then(Value::as_str),
+        super::BillingIdentityOrigin::ExplicitRecord,
+    )
+    .with_pricing_model(&raw_model);
+    message.timestamp_is_inferred = raw_timestamp <= 0;
+    Some(message)
 }
 
 fn infer_provider(model: &str) -> &'static str {
@@ -381,6 +381,8 @@ mod tests {
         assert_eq!(auth.len(), 1);
         assert_eq!(auth[0].dedup_key.as_deref(), Some("resp-v2"));
         assert_eq!(fallback.len(), 1);
+        assert!(fallback[0].timestamp_is_inferred);
+        assert!(!auth[0].timestamp_is_inferred);
         assert_eq!(fallback[0].dedup_key.as_deref(), Some("resp-legacy"));
     }
 

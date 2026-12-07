@@ -1138,11 +1138,12 @@ fn parse_claude_lines(
                     let model = canonicalize_claude_model(&raw_model);
 
                     let parsed_timestamp = parse_claude_entry_timestamp(entry.timestamp.as_deref());
-                    if pending_request_start_timestamp_ms.is_none() && parsed_timestamp.is_none() {
+                    let recorded_timestamp =
+                        pending_request_start_timestamp_ms.or(parsed_timestamp);
+                    if recorded_timestamp.is_none() {
                         checkpoint_blocked = true;
                     }
-                    let timestamp = pending_request_start_timestamp_ms
-                        .unwrap_or_else(|| parsed_timestamp.unwrap_or(fallback_timestamp));
+                    let timestamp = recorded_timestamp.unwrap_or(fallback_timestamp);
                     let duration_ms =
                         duration_between_ms(pending_request_start_timestamp_ms, parsed_timestamp);
 
@@ -1179,6 +1180,7 @@ fn parse_claude_lines(
                         0.0,
                         dedup_key,
                     );
+                    unified.timestamp_is_inferred = recorded_timestamp.is_none();
                     unified.billing_identity = billing_identity;
                     unified.preserve_pricing_model(&raw_model);
                     unified.duration_ms = duration_ms;
@@ -1294,7 +1296,7 @@ fn parse_claude_lines(
         provider_confidences.push(provider_confidence);
     }
 
-    reconcile_advisor_billing(&mut messages);
+    reconcile_advisor_metadata(&mut messages);
     for message in messages.iter_mut().skip(fresh_from) {
         if message.claude_entry_uuid == crate::sessions::ClaudeEntryUuid::Unknown {
             message.claude_entry_uuid = crate::sessions::ClaudeEntryUuid::Absent;
@@ -1361,8 +1363,8 @@ fn parse_claude_lines(
 /// Reconcile supplementary advisor rows after parents have finished merging.
 /// Stable keys preserve this relationship across streaming, retained history,
 /// checkpoint resumes, and cross-file deduplication. Return changed rows so a
-/// caller holding estimated costs can reprice them against the final channel.
-pub(crate) fn reconcile_advisor_billing(messages: &mut [UnifiedMessage]) -> Vec<usize> {
+/// caller can reprice them or invalidate a checkpoint holding the old metadata.
+pub(crate) fn reconcile_advisor_metadata(messages: &mut [UnifiedMessage]) -> Vec<usize> {
     let parents = claude_dedup_index(messages);
     let mut changed = Vec::new();
     for index in 0..messages.len() {
@@ -1377,8 +1379,28 @@ pub(crate) fn reconcile_advisor_billing(messages: &mut [UnifiedMessage]) -> Vec<
         if let Some(parent_index) =
             parent_index.filter(|&parent_index| messages[parent_index].message_count > 0)
         {
+            let mut row_changed = false;
             if messages[index].billing_identity != messages[parent_index].billing_identity {
                 messages[index].billing_identity = messages[parent_index].billing_identity.clone();
+                row_changed = true;
+            }
+            // Earlier streaming copies may have emitted this advisor before
+            // the parent had a recorded time.
+            if messages[index].event_timestamp().is_none() {
+                if let Some(timestamp) = messages[parent_index].event_timestamp() {
+                    if let super::TimestampEvidence::RecordedCopy(_) =
+                        messages[parent_index].timestamp_evidence
+                    {
+                        messages[index].timestamp_evidence =
+                            super::TimestampEvidence::RecordedCopy(timestamp);
+                    } else {
+                        messages[index].set_timestamp(timestamp);
+                        messages[index].timestamp_is_inferred = false;
+                    }
+                    row_changed = true;
+                }
+            }
+            if row_changed {
                 changed.push(index);
             }
         }
@@ -1425,6 +1447,7 @@ pub(crate) fn claude_advisor_messages(
                     .as_ref()
                     .map(|key| format!("{key}:advisor:{index}")),
             );
+            advisor.timestamp_is_inferred = parent.timestamp_is_inferred;
             advisor.billing_identity = parent.billing_identity.clone();
             advisor.preserve_pricing_model(model);
             advisor.message_count = 0;
@@ -1595,8 +1618,12 @@ fn merge_claude_duplicate(
     // total. The invariant is restored once per file after duplicate assembly.
     t.cache_write_1h = t.cache_write_1h.max(usage.cache_write_1h_raw());
 
-    if let Some(timestamp_ms) = parsed_timestamp {
-        if timestamp_ms >= existing.timestamp {
+    if let Some(timestamp_ms) = parsed_timestamp.filter(|&timestamp| timestamp > 0) {
+        if existing.timestamp_is_inferred {
+            // Replace the file-time anchor with the first recorded timestamp.
+            existing.set_timestamp(timestamp_ms);
+            existing.timestamp_is_inferred = false;
+        } else if timestamp_ms >= existing.timestamp {
             let new_duration = timestamp_ms.saturating_sub(existing.timestamp);
             if new_duration > 0 {
                 // Duplicates can arrive out of order (e.g. late-processed
@@ -1651,6 +1678,13 @@ pub(crate) fn merge_message_completeness(
         .max(candidate.tokens.cache_write_1h)
         .min(existing.tokens.cache_write);
     existing.tokens.reasoning = existing.tokens.reasoning.max(candidate.tokens.reasoning);
+    // Copies share a stable response key even when their counters differ.
+    // Recover the event time while leaving the selected calendar row in place.
+    if existing.event_timestamp().is_none() {
+        if let Some(timestamp) = candidate.event_timestamp() {
+            existing.timestamp_evidence = super::TimestampEvidence::RecordedCopy(timestamp);
+        }
+    }
     existing.duration_ms = match (existing.duration_ms, candidate.duration_ms) {
         (Some(left), Some(right)) => Some(left.max(right)),
         (None, right) => right,
@@ -1856,9 +1890,9 @@ fn extract_claude_tool_result_message(
 
     let provider_choice = claude_provider_choice(&raw_model, provider_hint.as_deref());
     let model = canonicalize_claude_model(&raw_model);
-    let timestamp = parse_claude_entry_timestamp(context.entry.timestamp.as_deref())
-        .or_else(|| extract_claude_timestamp(&value))
-        .unwrap_or(context.fallback_timestamp);
+    let recorded_timestamp = parse_claude_entry_timestamp(context.entry.timestamp.as_deref())
+        .or_else(|| extract_claude_timestamp(&value));
+    let timestamp = recorded_timestamp.unwrap_or(context.fallback_timestamp);
 
     let mut message = UnifiedMessage::new_with_dedup(
         context.client_id,
@@ -1881,6 +1915,7 @@ fn extract_claude_tool_result_message(
     )
     .with_billing(provider_hint.as_deref(), billing_origin)
     .with_pricing_model(&raw_model);
+    message.timestamp_is_inferred = recorded_timestamp.is_none();
     message.message_count = 0;
     message.agent = context
         .sidechain_agent
@@ -2247,35 +2282,36 @@ fn extract_claude_headless_message(
     };
     let provider_id = claude_provider_id(&raw_model, billing_provider);
     let model = canonicalize_claude_model(&raw_model);
-    let timestamp = extract_claude_timestamp(value).unwrap_or(fallback_timestamp);
+    let recorded_timestamp = extract_claude_timestamp(value);
+    let timestamp = recorded_timestamp.unwrap_or(fallback_timestamp);
 
-    Some(
-        UnifiedMessage::new(
-            client_id,
-            model,
-            provider_id,
-            session_id,
-            timestamp,
-            {
-                let cache_write = extract_i64(usage.get("cache_creation_input_tokens"))
+    let mut message = UnifiedMessage::new(
+        client_id,
+        model,
+        provider_id,
+        session_id,
+        timestamp,
+        {
+            let cache_write = extract_i64(usage.get("cache_creation_input_tokens"))
+                .unwrap_or(0)
+                .max(0);
+            TokenBreakdown {
+                input: extract_i64(usage.get("input_tokens")).unwrap_or(0).max(0),
+                output: extract_i64(usage.get("output_tokens")).unwrap_or(0).max(0),
+                cache_read: extract_i64(usage.get("cache_read_input_tokens"))
                     .unwrap_or(0)
-                    .max(0);
-                TokenBreakdown {
-                    input: extract_i64(usage.get("input_tokens")).unwrap_or(0).max(0),
-                    output: extract_i64(usage.get("output_tokens")).unwrap_or(0).max(0),
-                    cache_read: extract_i64(usage.get("cache_read_input_tokens"))
-                        .unwrap_or(0)
-                        .max(0),
-                    cache_write,
-                    cache_write_1h: extract_cache_write_1h(usage).min(cache_write),
-                    reasoning: 0,
-                }
-            },
-            0.0,
-        )
-        .with_billing(billing_provider, billing_origin)
-        .with_pricing_model(&raw_model),
+                    .max(0),
+                cache_write,
+                cache_write_1h: extract_cache_write_1h(usage).min(cache_write),
+                reasoning: 0,
+            }
+        },
+        0.0,
     )
+    .with_billing(billing_provider, billing_origin)
+    .with_pricing_model(&raw_model);
+    message.timestamp_is_inferred = recorded_timestamp.is_none();
+    Some(message)
 }
 
 /// Internal Claude Code system/tool tags that should NOT be counted as human turns.
@@ -2493,7 +2529,7 @@ fn finalize_headless_state(
         return None;
     }
 
-    let message = UnifiedMessage::new(
+    let mut message = UnifiedMessage::new(
         client_id,
         model,
         provider_id,
@@ -2512,6 +2548,7 @@ fn finalize_headless_state(
     .with_billing(billing_provider, billing_origin)
     .with_pricing_model(&raw_model);
 
+    message.timestamp_is_inferred = state.timestamp_ms.is_none();
     *state = ClaudeHeadlessState::default();
     Some(message)
 }
@@ -4701,7 +4738,7 @@ mod advisor_usage_tests {
             let original = advisor.clone();
             let mut messages = vec![parent, advisor];
             messages[0].dedup_key = Some("msg:req".into());
-            assert!(reconcile_advisor_billing(&mut messages).is_empty());
+            assert!(reconcile_advisor_metadata(&mut messages).is_empty());
             assert_eq!(messages[1], original);
         }
     }

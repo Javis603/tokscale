@@ -96,7 +96,7 @@ impl AmpUsageRecord {
     }
 
     fn into_unified(self, thread_id: &str) -> UnifiedMessage {
-        UnifiedMessage::new(
+        let mut message = UnifiedMessage::new(
             "amp",
             &self.model,
             get_provider_from_model(&self.model),
@@ -104,7 +104,9 @@ impl AmpUsageRecord {
             self.timestamp,
             self.tokens,
             self.cost,
-        )
+        );
+        message.timestamp_is_inferred = !self.has_explicit_timestamp;
+        message
     }
 }
 
@@ -691,6 +693,7 @@ mod tests {
         let messages = parse_amp_file(&path);
         assert_eq!(messages.len(), 1);
         assert!(messages[0].timestamp >= file_mtime_ms);
+        assert!(messages[0].timestamp_is_inferred);
         assert_ne!(messages[0].date, "1970-01-01");
     }
 }

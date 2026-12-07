@@ -33,7 +33,10 @@
 //! cost must not be submitted as an authoritative $0.00. See `reported_cost`.
 
 use super::utils::{file_modified_timestamp_ms, read_file_or_none};
-use super::{normalize_workspace_key, workspace_label_from_key, CostSource, UnifiedMessage};
+use super::{
+    normalize_workspace_key, workspace_label_from_key, CostSource, TimestampEvidence,
+    UnifiedMessage,
+};
 use crate::{provider_identity, TokenBreakdown};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -290,11 +293,18 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
     // timestamps; fall back to the usage file's mtime when absent.
     let meta: Option<FxSessionMeta> = read_json(&fx_session_meta_path(path));
     let workspace_root = meta.as_ref().and_then(|m| m.workspace_root.clone());
-    let timestamp_ms = meta
-        .as_ref()
-        .and_then(|m| m.updated_at_ms.or(m.created_at_ms));
+    let created_at = meta.as_ref().and_then(|m| m.created_at_ms);
+    let updated_at = meta.as_ref().and_then(|m| m.updated_at_ms);
     let fallback_timestamp = file_modified_timestamp_ms(path);
-    let timestamp = timestamp_ms.unwrap_or(fallback_timestamp);
+    let timestamp = updated_at.or(created_at).unwrap_or(fallback_timestamp);
+    let start = created_at.filter(|&start| start > 0 && start <= timestamp);
+    // The calendar anchor stays at its original value. If only creation is
+    // recorded, the snapshot's write is the available upper bound instead.
+    let timestamp_evidence = match (start, updated_at) {
+        _ if timestamp <= 0 => TimestampEvidence::None,
+        (Some(start), None) => TimestampEvidence::PossibleUntil(fallback_timestamp.max(start)),
+        (start, _) => TimestampEvidence::AccumulatedSince(start.unwrap_or(0)),
+    };
 
     let workspace_key = workspace_root.as_deref().and_then(normalize_workspace_key);
     let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
@@ -364,6 +374,8 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
             hermes_last_active_ms: None,
             claude_entry_uuid: Default::default(),
             machine_label: None,
+            timestamp_is_inferred: true,
+            timestamp_evidence,
         });
     }
 
@@ -419,6 +431,8 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
                 hermes_last_active_ms: None,
                 claude_entry_uuid: Default::default(),
                 machine_label: None,
+                timestamp_is_inferred: true,
+                timestamp_evidence,
             });
         }
     }
