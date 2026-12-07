@@ -3798,14 +3798,16 @@ impl std::error::Error for SessionNotFoundError {}
 
 fn is_missing_trajectory_message(message: &str) -> bool {
     let message = message.strip_prefix("not_found: ").unwrap_or(message);
-    if message == "trajectory not found" {
-        return true;
-    }
     // The language server can append an opaque diagnostic ID to the same miss.
-    message
-        .strip_prefix("trajectory not found (error ID: ")
-        .and_then(|suffix| suffix.strip_suffix(')'))
-        .is_some_and(|id| !id.trim().is_empty())
+    let message = message
+        .strip_suffix(')')
+        .and_then(|message| message.split_once(" (error ID: "))
+        .filter(|(_, id)| !id.trim().is_empty())
+        .map_or(message, |(message, _)| message);
+    matches!(
+        message,
+        "trajectory not found" | "trajectory not found: not found"
+    )
 }
 
 fn rpc_status_error(method: &str, status: u16, body: &str, https: bool) -> anyhow::Error {
@@ -6191,6 +6193,10 @@ mod tests {
                 true,
                 "not_found: trajectory not found (error ID: 0123456789abcdef0123456789abcdef)",
             ),
+            (
+                false,
+                "not_found: trajectory not found: not found (error ID: 0123456789abcdef0123456789abcdef)",
+            ),
         ] {
             let temp_dir = tempfile::tempdir().unwrap();
             let _env = TestEnvGuard::redirect_to(temp_dir.path());
@@ -6291,6 +6297,8 @@ mod tests {
                 r#"{ "message": "not_found: trajectory not found", "code": "not_found" }"#,
                 r#"{"code":"not_found","message":"trajectory not found (error ID: 0123456789abcdef0123456789abcdef)"}"#,
                 r#"{"code":"not_found","message":"not_found: trajectory not found (error ID: 0123456789abcdef0123456789abcdef)"}"#,
+                r#"{"code":"not_found","message":"trajectory not found: not found"}"#,
+                r#"{"code":"not_found","message":"not_found: trajectory not found: not found (error ID: 0123456789abcdef0123456789abcdef)"}"#,
             ] {
                 let err =
                     rpc_status_error("GetCascadeTrajectoryGeneratorMetadata", 404, body, https)
@@ -6316,6 +6324,7 @@ mod tests {
                 r#"{"code":"not_found","message":"RPC route not found"}"#,
                 r#"{"code":"not_found","message":"RPC route not found (error ID: 0123456789abcdef0123456789abcdef)"}"#,
                 r#"{"code":"not_found","message":"trajectory not found (error ID: )"}"#,
+                r#"{"code":"not_found","message":"trajectory not found: not found (error ID: )"}"#,
                 r#"{"code":"internal","message":"trajectory not found"}"#,
                 r#"{"code":"not_found","message":null}"#,
             ] {
