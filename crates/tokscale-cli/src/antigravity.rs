@@ -2368,9 +2368,24 @@ fn run_windows_powershell(script: &str) -> Result<String> {
     }
 }
 
+/// Prevent Windows console windows from flashing when spawning helper
+/// processes (`powershell`, `netstat`, `curl.exe`) from a headless GUI host;
+/// `CREATE_NO_WINDOW` is not inherited by child processes.
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(target_os = "windows")]
+fn hide_windows_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
 fn run_command_output(program: &str, args: &[&str]) -> Result<std::process::Output> {
-    let output = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    #[cfg(target_os = "windows")]
+    hide_windows_console(&mut cmd);
+    let output = cmd
         .output()
         .with_context(|| format!("Failed to run {} {}", program, args.join(" ")))?;
     Ok(output)
@@ -2881,11 +2896,13 @@ pub(crate) fn https_rpc_request(
         const MAX_CURL_STDERR_BYTES: usize = 64 * 1024;
 
         let max_time = format!("{:.3}", timeout.as_secs_f64().max(0.001));
-        let mut child = std::process::Command::new(&system32_curl)
-            .args(windows_curl_rpc_args_with_timeout(&url, &max_time))
+        let mut cmd = std::process::Command::new(&system32_curl);
+        cmd.args(windows_curl_rpc_args_with_timeout(&url, &max_time))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        hide_windows_console(&mut cmd);
+        let mut child = cmd
             .spawn()
             .with_context(|| "Failed to execute curl.exe for Windows RPC fallback")?;
 
@@ -3169,11 +3186,11 @@ async fn peer_ownership_output(
     program: &str,
     args: &[&str],
 ) -> std::io::Result<std::process::Output> {
-    tokio::process::Command::new(program)
-        .args(args)
-        .kill_on_drop(true)
-        .output()
-        .await
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args).kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.output().await
 }
 
 fn peer_ownership_output_before(
