@@ -8540,7 +8540,7 @@ mod tests {
         );
         let fingerprint = SourceFingerprint::from_path(source.path()).unwrap();
         let current = CacheIdentity::for_client(ClientId::Omp);
-        assert_eq!(current.parser_version, 9);
+        assert_eq!(current.parser_version, 10);
         let previous = CacheIdentity {
             namespace: current.namespace,
             parser_version: 7,
