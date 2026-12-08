@@ -305,6 +305,12 @@ where
     Ok(serde_json::from_value(value).ok())
 }
 
+/// Rounds OMP's fractional-millisecond `duration`; out-of-range values stay untimed.
+fn omp_duration_ms(value: &serde_json::Value) -> Option<i64> {
+    let duration = value.as_f64()?.round();
+    (duration > 0.0 && duration < i64::MAX as f64).then_some(duration as i64)
+}
+
 impl PiSessionEntry {
     fn has_damaged_timestamp(&self) -> bool {
         self.timestamp
@@ -337,6 +343,8 @@ pub struct PiMessage {
     pub timestamp: Option<serde_json::Value>,
     #[serde(rename = "durationMs")]
     pub duration_ms: Option<serde_json::Value>,
+    /// OMP's request duration, in fractional milliseconds.
+    pub duration: Option<serde_json::Value>,
 }
 
 /// The camelCase usage block of a Pi record: `utils::CamelUsage`'s
@@ -1061,9 +1069,18 @@ fn parse_pi_format_file_inner(
             .as_deref()
             .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
             .map(|timestamp| timestamp.timestamp_millis());
+        // Pi's `AssistantMessage` records `durationMs`; OMP's records `duration`.
         let duration_ms = message
-            .and_then(|message| message.duration_ms.as_ref())
-            .and_then(serde_json::Value::as_i64)
+            .and_then(|message| {
+                if client == ClientId::Omp.as_str() {
+                    message.duration.as_ref().and_then(omp_duration_ms)
+                } else {
+                    message
+                        .duration_ms
+                        .as_ref()
+                        .and_then(serde_json::Value::as_i64)
+                }
+            })
             .filter(|duration| *duration > 0);
         let message_start_timestamp = message
             .and_then(|message| message.timestamp.as_ref())
@@ -1419,7 +1436,6 @@ mod tests {
             parse_pi_file(file.path()),
             crate::sessions::senpi::parse_senpi_file(file.path()),
             crate::sessions::kimchi::parse_kimchi_file(file.path()),
-            crate::sessions::omp::parse_omp_file(file.path()),
             parse_prime_test_file(file.path()),
         ] {
             assert_eq!(messages.len(), 1);
@@ -1454,6 +1470,51 @@ mod tests {
                  {{\"role\":\"assistant\",\"model\":\"gpt-5\",\"timestamp\":1791614655931,\"usage\":{{\"input\":100,\"output\":50}}{field}}}}}"
             ));
             let messages = parse_pi_file(file.path());
+            assert_eq!(messages.len(), 1, "{field}");
+            assert_eq!(messages[0].duration_ms, None, "{field}");
+            assert_eq!(messages[0].tokens.total(), 150, "{field}");
+            assert_eq!(messages[0].timestamp, 1791614658431, "{field}");
+        }
+    }
+
+    #[test]
+    fn omp_fractional_duration_populates_performance() {
+        let file = create_test_file(
+            r#"{"type":"session","version":3,"id":"session-omp","cwd":"/tmp/project"}
+{"type":"message","id":"assistant-1","timestamp":"2026-12-08T09:35:41.871Z","message":{"role":"assistant","api":"anthropic-messages","provider":"anthropic","model":"claude-opus-5-5","usage":{"input":4,"output":177,"cacheRead":12141,"cacheWrite":37188,"totalTokens":49510},"stopReason":"toolUse","timestamp":1796722539156,"duration":2706.4997,"ttft":1491.4462,"completedAt":1796722541868}}"#,
+        );
+        let messages = crate::sessions::omp::parse_omp_file(file.path());
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].duration_ms, Some(2706));
+        assert_eq!(messages[0].timestamp, 1796722539156);
+        let entries =
+            crate::aggregate_model_usage_entries(messages, &crate::GroupBy::ClientModel);
+        assert_eq!(entries[0].performance.total_duration_ms, 2706);
+        assert_eq!(entries[0].performance.timed_output_tokens, 177);
+        assert_eq!(entries[0].performance.sample_count, 1);
+
+        // Pi-format clients other than OMP time `durationMs` only.
+        assert_eq!(parse_pi_file(file.path())[0].duration_ms, None);
+    }
+
+    #[test]
+    fn omp_invalid_duration_keeps_usage_and_completion_timestamp() {
+        for field in [
+            r#", "durationMs":2500"#,
+            r#", "duration":null"#,
+            r#", "duration":0"#,
+            r#", "duration":0.4"#,
+            r#", "duration":-1.5"#,
+            r#", "duration":"2500""#,
+            r#", "duration":true"#,
+            r#", "duration":1e300"#,
+        ] {
+            let file = create_test_file(&format!(
+                "{{\"type\":\"session\",\"id\":\"session-untimed\"}}\n\
+                 {{\"type\":\"message\",\"timestamp\":\"2026-10-10T06:44:18.431Z\",\"message\":\
+                 {{\"role\":\"assistant\",\"model\":\"gpt-5\",\"timestamp\":1791614655931,\"usage\":{{\"input\":100,\"output\":50}}{field}}}}}"
+            ));
+            let messages = crate::sessions::omp::parse_omp_file(file.path());
             assert_eq!(messages.len(), 1, "{field}");
             assert_eq!(messages[0].duration_ms, None, "{field}");
             assert_eq!(messages[0].tokens.total(), 150, "{field}");
