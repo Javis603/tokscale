@@ -1487,8 +1487,7 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].duration_ms, Some(2706));
         assert_eq!(messages[0].timestamp, 1796722539156);
-        let entries =
-            crate::aggregate_model_usage_entries(messages, &crate::GroupBy::ClientModel);
+        let entries = crate::aggregate_model_usage_entries(messages, &crate::GroupBy::ClientModel);
         assert_eq!(entries[0].performance.total_duration_ms, 2706);
         assert_eq!(entries[0].performance.timed_output_tokens, 177);
         assert_eq!(entries[0].performance.sample_count, 1);
