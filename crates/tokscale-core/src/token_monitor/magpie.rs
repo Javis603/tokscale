@@ -337,8 +337,16 @@ fn is_routing_model(model: &str) -> bool {
 }
 
 fn resolve_model(row: &LedgerRow) -> Option<(String, bool)> {
-    let served = row.served.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let model = row.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let served = row
+        .served
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model = row
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if let Some(served) = served {
         if !is_routing_model(served) {
             return Some((served.to_string(), false));
