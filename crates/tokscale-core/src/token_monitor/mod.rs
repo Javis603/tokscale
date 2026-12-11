@@ -25,6 +25,7 @@
 
 mod catpaw;
 mod js;
+mod magpie;
 mod mcode;
 mod qodercn;
 
@@ -49,6 +50,10 @@ const CLIENTS: &[Client] = &[
     Client {
         id: catpaw::CLIENT_ID,
         parse: catpaw::parse,
+    },
+    Client {
+        id: magpie::CLIENT_ID,
+        parse: magpie::parse,
     },
     Client {
         id: qodercn::CLIENT_ID,
