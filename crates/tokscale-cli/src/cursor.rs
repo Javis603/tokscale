@@ -865,6 +865,15 @@ fn upsert_credentials(token: &str, label: Option<&str>) -> Result<String> {
 }
 
 fn upsert_credentials_in_home(home: &Path, token: &str, label: Option<&str>) -> Result<String> {
+    store_desktop_credentials(home, token, label, true)
+}
+
+fn store_desktop_credentials(
+    home: &Path,
+    token: &str,
+    label: Option<&str>,
+    activate: bool,
+) -> Result<String> {
     let account_id = derive_account_id(token);
     let user_id = extract_user_id_from_session_token(token);
 
@@ -909,6 +918,11 @@ fn upsert_credentials_in_home(home: &Path, token: &str, label: Option<&str>) -> 
 
     store.accounts.insert(account_id.clone(), credentials);
 
+    if !activate && store.accounts.contains_key(&store.active_account_id) {
+        save_credentials_store_in_home(home, &store)?;
+        return Ok(account_id);
+    }
+
     // Switching the active account must also move the cache files, exactly like
     // `set_active_account`. `usage.json` always belongs to the active account, so
     // when the desktop login points at a different account than the stored one we
@@ -937,11 +951,30 @@ fn upsert_credentials_in_home(home: &Path, token: &str, label: Option<&str>) -> 
     Ok(account_id)
 }
 
+// Token Monitor manages discovery separately. Even an explicit CLI sync can
+// be a background operation, so it must not undo logout or open Keychain.
+fn managed_cursor_accounts() -> bool {
+    std::env::var_os("TOKSCALE_CURSOR_SKIP_DESKTOP_IMPORT").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+}
+
+/// Explicit non-interactive import. Never prompt for a pasted cookie or print a token.
+#[cfg(target_os = "macos")]
+pub fn import_cursor_desktop() -> Result<()> {
+    let token = read_local_cursor_session_token()?;
+    let id = store_desktop_credentials(&home_dir()?, &token, None, false)?;
+    println!("{}", serde_json::json!({ "accountId": id }));
+    Ok(())
+}
+
 /// Best-effort: refresh saved Cursor credentials from the desktop `state.vscdb`.
 ///
 /// Used before sync so tokscale picks up tokens refreshed by the Cursor app
 /// without requiring a manual cookie paste.
 fn ensure_credentials_from_local_cursor() -> Result<Option<String>> {
+    if managed_cursor_accounts() {
+        return Ok(None);
+    }
     match read_local_cursor_session_token() {
         Ok(token) => Ok(Some(upsert_credentials(&token, None)?)),
         Err(_) => Ok(None),
@@ -2718,13 +2751,14 @@ async fn fetch_cursor_usage_for_sync(
 }
 
 pub async fn sync_cursor_cache(explicit: bool) -> SyncCursorResult {
-    sync_cursor_cache_with_explicit_timeout(explicit, None, None).await
+    sync_cursor_cache_with_explicit_timeout(explicit, None, None, false).await
 }
 
-pub async fn sync_cursor_cache_with_explicit_timeout(
+async fn sync_cursor_cache_with_explicit_timeout(
     explicit: bool,
     explicit_timeout: Option<Duration>,
     billing_since: Option<chrono::DateTime<chrono::Utc>>,
+    stored_only: bool,
 ) -> SyncCursorResult {
     let home = match home_dir() {
         Ok(home) => home,
@@ -2740,7 +2774,7 @@ pub async fn sync_cursor_cache_with_explicit_timeout(
     // Explicit sync is a deliberate opt-in and restores desktop discovery.
     // Implicit sync must respect a prior logout even when another saved account
     // remains available to sync.
-    if explicit {
+    if explicit && !stored_only && !managed_cursor_accounts() {
         if let Err(error) = clear_cursor_desktop_auto_import_in_home(&home) {
             return SyncCursorResult {
                 synced: false,
@@ -2751,7 +2785,7 @@ pub async fn sync_cursor_cache_with_explicit_timeout(
             };
         }
     }
-    if explicit || !cursor_desktop_auto_import_is_disabled_in_home(&home) {
+    if !stored_only && (explicit || !cursor_desktop_auto_import_is_disabled_in_home(&home)) {
         // Prefer a fresh token from the local Cursor desktop login when
         // available, avoiding stale manually-pasted cookies after a refresh.
         let _ = ensure_credentials_from_local_cursor();
@@ -3128,6 +3162,7 @@ pub fn run_cursor_sync(
     json: bool,
     timeout_secs: Option<u64>,
     billing_since: Option<String>,
+    stored_only: bool,
 ) -> Result<()> {
     use colored::Colorize;
     use tokio::runtime::Runtime;
@@ -3142,6 +3177,7 @@ pub fn run_cursor_sync(
         true,
         timeout_override,
         billing_since,
+        stored_only,
     ));
 
     if json {

@@ -1792,6 +1792,10 @@ fn write_cursor_desktop_session(base: &Path) {
     let payload =
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"sub":"auth0|user_DESKTOP"}"#);
     let token = format!("eyJhbGciOiJub25lIn0.{payload}.sig");
+    write_cursor_desktop_token(base, &token);
+}
+
+fn write_cursor_desktop_token(base: &Path, token: &str) {
     let relative = if cfg!(target_os = "macos") {
         "Library/Application Support/Cursor/User/globalStorage/state.vscdb"
     } else if cfg!(target_os = "windows") {
@@ -4218,6 +4222,81 @@ fn test_graph_cursor_explicit_missing_cache_reports_setup_warning_text() {
         .success()
         .stderr(predicate::str::contains("Cursor usage requires"))
         .stderr(predicate::str::contains("tokscale cursor login"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_cursor_sync_does_not_prompt_for_safe_storage() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = create_empty_fixture_dir();
+    let home = tmp.path();
+    write_cursor_desktop_token(home, "cursor-safe-storage:v1:fixture");
+    let security = home.join("security");
+    fs::write(
+        &security,
+        r#"#!/bin/sh
+echo called >> "$HOME/keychain-calls"
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&security, fs::Permissions::from_mode(0o700)).unwrap();
+    let calls = home.join("keychain-calls");
+    for args in [
+        &["cursor", "sync", "--json"][..],
+        &["cursor", "sync", "--json", "--stored-only"],
+        &["graph", "--client", "cursor", "--no-spinner"],
+    ] {
+        cmd_with_home(home)
+            .env("PATH", home)
+            .env("TOKSCALE_CURSOR_SKIP_DESKTOP_IMPORT", "1")
+            .args(args)
+            .assert()
+            .success();
+        assert!(!calls.exists(), "{args:?} invoked security");
+    }
+
+    write_cursor_credentials(home);
+    cmd_with_home(home)
+        .env("PATH", home)
+        .env("TOKSCALE_CURSOR_SKIP_DESKTOP_IMPORT", "1")
+        .args(["cursor", "sync", "--json"])
+        .assert()
+        .success();
+    assert!(!calls.exists());
+    assert!(home
+        .join(".config/tokscale/cursor-cache/usage.last-sync-attempt")
+        .exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_cursor_managed_import_preserves_active_account_and_hides_token() {
+    let tmp = create_empty_fixture_dir();
+    let home = tmp.path();
+    write_cursor_desktop_session(home);
+    write_cursor_credentials(home);
+    let file = home.join(".config/tokscale/cursor-credentials.json");
+    let before = fs::read(&file).unwrap();
+    cmd_with_home(home)
+        .args(["cursor", "sync", "--json", "--stored-only"])
+        .assert()
+        .success();
+    assert_eq!(fs::read(&file).unwrap(), before);
+    let output = cmd_with_home(home)
+        .env("TOKSCALE_CURSOR_SKIP_DESKTOP_IMPORT", "1")
+        .args(["cursor", "import-desktop"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        serde_json::json!({"accountId":"user_DESKTOP"})
+    );
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(saved["activeAccountId"], "active-account");
+    assert_eq!(saved["accounts"].as_object().unwrap().len(), 2);
 }
 
 #[test]
