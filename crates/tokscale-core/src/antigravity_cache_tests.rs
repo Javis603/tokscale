@@ -798,3 +798,65 @@ fn antigravity_null_trajectory_metadata_keeps_warm_usage_current() {
         assert_eq!(total(scan(home.path(), &clients)), 300);
     }
 }
+
+#[test]
+#[serial_test::serial]
+fn antigravity_local_graph_reuses_warm_db_cache_without_reopening_sqlite() {
+    let home = tempfile::TempDir::new().unwrap();
+    let _env = cache_env(home.path());
+    let mut recovery_env = paths::test_env::EnvGuard::capture(&["TOKSCALE_RECOVERY_DISABLE"]);
+    recovery_env.remove("TOKSCALE_RECOVERY_DISABLE");
+    let (path, conn) = database(home.path(), "antigravity", "graph-cached");
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(conn);
+    fs::write(path.with_extension("db-wal"), []).unwrap();
+    let shm = path.with_extension("db-shm");
+    let home_str = home.path().to_string_lossy().into_owned();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let run = |req| {
+        let opts = ReportOptions {
+            home_dir: Some(home_str.clone()),
+            clients: Some(vec!["antigravity-extension".into()]),
+            use_env_roots: false,
+            ..Default::default()
+        };
+        rt.block_on(generate_graph_with_loaded_pricing(
+            opts,
+            None,
+            req,
+            None,
+            FactorySubscriptionScope::LocalSidecar,
+        ))
+        .unwrap()
+    };
+
+    assert_eq!(
+        run(GraphPricingRequirement::Lenient).summary.total_tokens,
+        120
+    );
+    assert!(shm.exists());
+    fs::remove_file(&shm).unwrap();
+    assert_eq!(
+        run(GraphPricingRequirement::Lenient).summary.total_tokens,
+        120
+    );
+    assert!(!shm.exists());
+    fs::write(
+        recovery::path(),
+        format!(
+            r#"{{"version":1,"home":{}}}"#,
+            serde_json::to_string(&home_str).unwrap()
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        run(GraphPricingRequirement::Lenient).summary.total_tokens,
+        120
+    );
+    assert!(!shm.exists());
+
+    let verified = run(GraphPricingRequirement::LenientSourceOnly);
+    assert!(shm.exists());
+    assert!(verified.source_reads["antigravity-extension"].complete());
+}
