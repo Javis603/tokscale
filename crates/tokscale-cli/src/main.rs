@@ -567,6 +567,9 @@ enum AmpSubcommand {
 
 #[derive(Subcommand)]
 enum CursorSubcommand {
+    #[cfg(target_os = "macos")]
+    #[command(about = "Import the local Cursor session without prompting for a cookie")]
+    ImportDesktop,
     #[command(about = "Login to Cursor (auto-detect desktop session, or paste browser token)")]
     Login {
         #[arg(long, help = "Label for this Cursor account (e.g., work, personal)")]
@@ -608,6 +611,11 @@ enum CursorSubcommand {
             help = "Start or backfill Cursor Billing V2 from this UTC date; coverage is tracked separately from the incremental watermark"
         )]
         billing_since: Option<String>,
+        #[arg(
+            long,
+            help = "Sync only saved accounts without reading the desktop login"
+        )]
+        stored_only: bool,
     },
     #[command(about = "Switch active Cursor account")]
     Switch {
@@ -8939,6 +8947,8 @@ fn run_warm_tui_cache() -> Result<()> {
 
 fn run_cursor_command(subcommand: CursorSubcommand) -> Result<()> {
     match subcommand {
+        #[cfg(target_os = "macos")]
+        CursorSubcommand::ImportDesktop => cursor::import_cursor_desktop(),
         CursorSubcommand::Login { name } => cursor::run_cursor_login(name),
         CursorSubcommand::Logout {
             name,
@@ -8951,7 +8961,8 @@ fn run_cursor_command(subcommand: CursorSubcommand) -> Result<()> {
             json,
             timeout,
             billing_since,
-        } => cursor::run_cursor_sync(json, timeout, billing_since),
+            stored_only,
+        } => cursor::run_cursor_sync(json, timeout, billing_since, stored_only),
         CursorSubcommand::Switch { name } => cursor::run_cursor_switch(&name),
     }
 }
