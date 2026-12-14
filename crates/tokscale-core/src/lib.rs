@@ -11468,7 +11468,11 @@ fn orca_replica_names(scan: &scanner::ScanResult) -> HashSet<&std::ffi::OsStr> {
                         .iter()
                         .any(|container| name == *container)
                 })
-        }) {
+        }) || (path.parent().is_some_and(|p| p.ends_with("conversations"))
+            && path
+                .ancestors()
+                .nth(3)
+                .is_some_and(|p| p.ends_with("agy-sessions")))
             orca.insert(name);
         }
     }
@@ -12168,6 +12172,58 @@ mod tests {
                 &transcript,
             )
             .is_some());
+    }
+
+    #[test]
+    #[serial]
+    fn custom_orca_root_respects_home_scope_and_deduplicates_idless_history() {
+        use crate::sessions::antigravity_cli::write_test_conversation_for_cache;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let cli = home.join(".gemini/antigravity-cli/conversations");
+        let custom = tmp.path().join("relocated, data");
+        let slot = custom.join("agy-sessions/new,slot/conversations");
+        let mut env = crate::paths::test_env::EnvGuard::capture(&[
+            "ORCA_USER_DATA_PATH",
+            "GEMINI_CLI_HOME",
+            "TOKSCALE_EXTRA_DIRS",
+            "T3CODE_HOME",
+            "APPDATA",
+            "XDG_CONFIG_HOME",
+        ]);
+        for key in [
+            "GEMINI_CLI_HOME",
+            "TOKSCALE_EXTRA_DIRS",
+            "T3CODE_HOME",
+            "APPDATA",
+            "XDG_CONFIG_HOME",
+        ] {
+            env.remove(key);
+        }
+        env.set("ORCA_USER_DATA_PATH", &custom);
+        let row = (Some("gemini-3-flash-a"), None, "");
+        for dir in [&cli, &slot] {
+            std::fs::create_dir_all(dir).unwrap();
+            write_test_conversation_for_cache(&dir.join("same.db"), &[row]);
+        }
+        let scan = |use_env| {
+            scanner::scan_all_clients_with_scanner_settings(
+                home.to_str().unwrap(),
+                &["antigravity-cli".into()],
+                use_env,
+                &Default::default(),
+            )
+        };
+        assert_eq!(scan(false).get(ClientId::AntigravityCli).len(), 1);
+        let local = scan(true);
+        assert_eq!(local.get(ClientId::AntigravityCli).len(), 2);
+        let labeler = machine_label::MachineLabeler::default();
+        assert_eq!(
+            parse_antigravity_family_messages(&local, None, &labeler, None).len(),
+            1
+        );
+        env.set("ORCA_USER_DATA_PATH", "relative");
+        assert_eq!(scan(true).get(ClientId::AntigravityCli).len(), 1);
     }
 
     #[test]

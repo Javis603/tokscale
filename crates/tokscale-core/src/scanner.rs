@@ -1168,17 +1168,20 @@ fn orca_app_data_dirs(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
         }
     }
 
-    dedup_dbs_by_canonical_path(bases.into_iter().map(|base| base.join("orca")))
-}
+    let mut data_dirs: Vec<_> = bases.into_iter().map(|base| base.join("orca")).collect();
+    if use_env_roots {
+        if let Some(root) = std::env::var_os("ORCA_USER_DATA_PATH")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            data_dirs.push(root);
+        }
+    }
 
-pub(crate) const ORCA_ANTIGRAVITY_SESSION_CONTAINERS: [&str; 2] =
-    ["agy-sessions", "antigravity-chat"];
-
-fn orca_conversation_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for orca_dir in orca_app_data_dirs(home_dir, use_env_roots) {
+    for dir in dedup_dbs_by_canonical_path(data_dirs) {
         for container in ORCA_ANTIGRAVITY_SESSION_CONTAINERS {
-            let Ok(entries) = std::fs::read_dir(orca_dir.join(container)) else {
+            let Ok(entries) = std::fs::read_dir(dir.join(container)) else {
                 continue;
             };
             for agent in entries.flatten() {
@@ -7570,7 +7573,13 @@ mod tests {
     #[test]
     #[serial]
     fn orca_discovery_respects_home_scope_and_skips_non_conversation_data() {
-        let mut env = EnvGuard::capture(&["APPDATA", "XDG_CONFIG_HOME", "TOKSCALE_EXTRA_DIRS"]);
+        let mut env = EnvGuard::capture(&[
+            "APPDATA",
+            "XDG_CONFIG_HOME",
+            "TOKSCALE_EXTRA_DIRS",
+            "ORCA_USER_DATA_PATH",
+        ]);
+        env.remove("ORCA_USER_DATA_PATH");
         env.remove("TOKSCALE_EXTRA_DIRS");
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
