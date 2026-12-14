@@ -1125,15 +1125,15 @@ fn additional_antigravity_extension_conversation_roots(
 
 /// Discover T3 Code Antigravity ACP provider directories (`antigravity-acp`).
 fn discover_t3_antigravity_cli_parent_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
-    let t3_home = if use_env_roots {
-        std::env::var("T3CODE_HOME")
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-            .map(|value| expand_tilde_path_with_home(&value, home_dir))
-            .unwrap_or_else(|| PathBuf::from(home_dir).join(".t3"))
-    } else {
-        PathBuf::from(home_dir).join(".t3")
+    let configured = use_env_roots
+        .then(|| std::env::var("T3CODE_HOME").ok())
+        .flatten();
+    let t3_home = match configured.as_deref().map(str::trim) {
+        Some(value) if !value.is_empty() => match value.strip_prefix("~\\") {
+            Some(relative) => Path::new(home_dir).join(relative),
+            None => expand_tilde_path_with_home(value, home_dir),
+        },
+        _ => Path::new(home_dir).join(".t3"),
     };
     let providers_dir = join_native_path(&t3_home, "userdata/providers/antigravity");
     let Ok(providers) = std::fs::read_dir(providers_dir) else {
@@ -1141,7 +1141,6 @@ fn discover_t3_antigravity_cli_parent_roots(home_dir: &str, use_env_roots: bool)
     };
     let mut roots = providers
         .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| join_native_path(&entry.path(), "antigravity-acp"))
         .filter(|path| path.is_dir())
         .collect::<Vec<_>>();
@@ -7736,12 +7735,14 @@ mod tests {
 
         let tilde_profile =
             setup_t3_antigravity_profile(&home.path().join("custom-t3"), "profile-c");
-        env.set("T3CODE_HOME", "~/custom-t3");
-        assert_eq!(
-            built_in_extra_scan_paths_for(home.path().to_str().unwrap(), &enabled, true),
-            vec![(ClientId::AntigravityCli, tilde_profile)],
-            "T3CODE_HOME must expand ~ against the scan home"
-        );
+        for value in ["~/custom-t3", r" ~\custom-t3 "] {
+            env.set("T3CODE_HOME", value);
+            assert_eq!(
+                built_in_extra_scan_paths_for(home.path().to_str().unwrap(), &enabled, true),
+                vec![(ClientId::AntigravityCli, tilde_profile.clone())],
+                "T3CODE_HOME must expand ~ against the scan home"
+            );
+        }
     }
 
     #[test]
