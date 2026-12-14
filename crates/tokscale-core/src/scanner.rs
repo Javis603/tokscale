@@ -1127,21 +1127,26 @@ fn orca_conversation_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> 
         }
     }
 
+    let mut data_dirs: Vec<_> = bases.into_iter().map(|base| base.join("orca")).collect();
+    if use_env_roots {
+        if let Some(root) = std::env::var_os("ORCA_USER_DATA_PATH")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            data_dirs.push(root);
+        }
+    }
+
     let mut roots = Vec::new();
-    for base in dedup_dbs_by_canonical_path(bases) {
-        let agents = join_native_path(&base, "orca/agy-sessions");
-        let Ok(entries) = std::fs::read_dir(agents) else {
+    for dir in dedup_dbs_by_canonical_path(data_dirs) {
+        let Ok(entries) = std::fs::read_dir(dir.join("agy-sessions")) else {
             continue;
         };
+        // Match T3 discovery and the App's linked profile support. Only open
+        // the known conversations child, never recursively walk the data dir.
         for agent in entries.flatten() {
-            if !agent.file_type().is_ok_and(|kind| kind.is_dir()) {
-                continue;
-            }
             let conversations = agent.path().join("conversations");
-            if conversations
-                .symlink_metadata()
-                .is_ok_and(|meta| meta.is_dir())
-            {
+            if conversations.is_dir() {
                 roots.push(conversations);
             }
         }
@@ -6787,7 +6792,13 @@ mod tests {
     #[test]
     #[serial]
     fn orca_discovery_respects_home_scope_and_skips_non_conversation_data() {
-        let mut env = EnvGuard::capture(&["APPDATA", "XDG_CONFIG_HOME", "TOKSCALE_EXTRA_DIRS"]);
+        let mut env = EnvGuard::capture(&[
+            "APPDATA",
+            "XDG_CONFIG_HOME",
+            "TOKSCALE_EXTRA_DIRS",
+            "ORCA_USER_DATA_PATH",
+        ]);
+        env.remove("ORCA_USER_DATA_PATH");
         env.remove("TOKSCALE_EXTRA_DIRS");
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
