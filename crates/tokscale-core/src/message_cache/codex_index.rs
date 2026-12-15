@@ -3,6 +3,7 @@
 //! Offsets and summaries are published atomically with the payload they index.
 use super::*;
 use crate::sessions::codex::CodexTurnCoverage;
+use crate::sessions::codex_dedup::Key;
 use crate::SharedStr;
 use std::io::{BufRead, BufReader};
 
@@ -36,7 +37,7 @@ pub(crate) struct CodexRowIdentity {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct CodexHistoryRow {
-    pub(crate) key: Option<String>,
+    pub(crate) key: Option<Key>,
     pub(crate) identity: usize,
     // None means the source's current mtime, as in finalize_codex_messages.
     pub(crate) timestamp: Option<i64>,
@@ -72,7 +73,7 @@ impl CodexHistory {
                     identities.len() - 1
                 });
                 CodexHistoryRow {
-                    key: message.dedup_key.clone(),
+                    key: message.dedup_key.clone().map(Key::from),
                     identity,
                     timestamp: (!fallback.contains(&index)).then_some(message.timestamp),
                 }
@@ -236,7 +237,7 @@ pub(super) fn read(
     if digest.finalize()[..] != footer[8..40] {
         return None;
     }
-    let entries: Vec<IndexedEntry> = bincode::options()
+    let mut entries: Vec<IndexedEntry> = bincode::options()
         .with_limit(len)
         .deserialize(&bytes)
         .ok()?;
@@ -244,7 +245,7 @@ pub(super) fn read(
         return None;
     }
     let mut paths = HashSet::with_capacity(entries.len());
-    for entry in &entries {
+    for entry in &mut entries {
         let key = CacheKey::new(identity, &entry.path.to_path_buf());
         if key.shard() != *shard
             || !paths.insert(key)
@@ -258,6 +259,14 @@ pub(super) fn read(
             })
         {
             return None;
+        }
+        if let Some(summary) = &mut entry.summary {
+            let mut last = None;
+            for row in &mut summary.rows {
+                if let Some(key) = &mut row.key {
+                    key.compact(&mut last);
+                }
+            }
         }
         expected_offset = expected_offset.checked_add(entry.len)?;
     }

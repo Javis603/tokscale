@@ -15,6 +15,7 @@ pub mod cline;
 pub mod codebuddy;
 pub mod codebuff;
 pub mod codex;
+pub(crate) mod codex_dedup;
 pub(crate) mod codex_timing;
 pub mod commandcode;
 pub mod copilot;
