@@ -188,6 +188,7 @@ pub(super) fn read(
     path: &Path,
     identity: CacheIdentity,
     shard: &CacheShardKey,
+    keep_history: bool,
 ) -> Option<Vec<IndexedEntry>> {
     let mut reader = BufReader::new(File::open(path).ok()?);
     let size = reader.get_ref().metadata().ok()?.len();
@@ -241,6 +242,7 @@ pub(super) fn read(
         .with_limit(len)
         .deserialize(&bytes)
         .ok()?;
+    drop(bytes);
     if entries.len() as u64 != count {
         return None;
     }
@@ -260,7 +262,9 @@ pub(super) fn read(
         {
             return None;
         }
-        if let Some(summary) = &mut entry.summary {
+        if !keep_history {
+            entry.summary = None;
+        } else if let Some(summary) = &mut entry.summary {
             let mut last = None;
             for row in &mut summary.rows {
                 if let Some(key) = &mut row.key {

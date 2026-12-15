@@ -4229,14 +4229,20 @@ fn load_shard_file(
     identity: CacheIdentity,
     known_existing: Option<&KnownExistingPaths<'_>>,
     scan_home: Option<&Path>,
-    index_codex: bool,
+    codex_mode: CodexReadMode,
 ) -> (CacheShardKey, LoadedShardOutcome) {
     debug_assert_eq!(
         path.file_name().and_then(parse_shard_filename),
         Some(shard_key.index)
     );
+    let index_codex = codex_mode.indexes(identity.namespace);
     if index_codex {
-        if let Some(index) = codex_index::read(&path, identity, &shard_key) {
+        if let Some(index) = codex_index::read(
+            &path,
+            identity,
+            &shard_key,
+            codex_mode == CodexReadMode::IndexedWithHistory,
+        ) {
             let mut entries = Vec::with_capacity(index.len());
             let mut missing = Vec::new();
             for entry in index {
@@ -4362,6 +4368,21 @@ impl Drop for TestSourceCachePersistObserverGuard {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum CodexReadMode {
+    Bulk,
+    // Read payloads per source. Only a date filter can skip a payload
+    // using its history, so an all-time scan needs just the offsets.
+    Indexed,
+    IndexedWithHistory,
+}
+
+impl CodexReadMode {
+    fn indexes(self, namespace: &str) -> bool {
+        self != Self::Bulk && namespace == ClientId::Codex.as_str()
+    }
+}
+
 pub(crate) enum CodexCacheLookup {
     History(CodexHistory),
     Full(Option<Box<CachedSourceEntry>>),
@@ -4376,7 +4397,7 @@ pub(crate) struct SourceMessageCache {
     /// `false` for [`SourceCachePolicy::InMemory`] callers, who must never
     /// touch the on-disk shards.
     persistent: bool,
-    use_codex_index: bool,
+    codex_mode: CodexReadMode,
     /// Only an explicit home scan may prune cached WSL sources below that home.
     scan_home: Option<PathBuf>,
 }
@@ -4482,7 +4503,7 @@ impl SourceMessageCache {
             buckets,
             loaded_slots: std::array::from_fn(|_| AtomicBool::new(false)),
             persistent,
-            use_codex_index: false,
+            codex_mode: CodexReadMode::Bulk,
             scan_home: None,
         }
     }
@@ -4502,8 +4523,8 @@ impl SourceMessageCache {
         }
     }
 
-    pub(crate) fn with_codex_index(mut self, enabled: bool) -> Self {
-        self.use_codex_index = enabled;
+    pub(crate) fn with_codex_mode(mut self, mode: CodexReadMode) -> Self {
+        self.codex_mode = mode;
         self
     }
 
@@ -4659,7 +4680,7 @@ impl SourceMessageCache {
             return;
         }
 
-        let index_codex = self.use_codex_index && namespace == ClientId::Codex.as_str();
+        let index_codex = self.codex_mode.indexes(namespace);
         let scan_home = self.scan_home.as_deref();
         let known = KnownExistingPaths::from_iter(known_iter);
         let loaded_shards: Vec<_> = shard_files
@@ -4671,7 +4692,7 @@ impl SourceMessageCache {
                     identity,
                     Some(&known),
                     scan_home,
-                    index_codex,
+                    self.codex_mode,
                 )
             })
             .collect();
@@ -4705,7 +4726,7 @@ impl SourceMessageCache {
             return;
         };
         if let Some((lock_file, shard_files)) = open_namespace_shards(namespace) {
-            let index_codex = self.use_codex_index && namespace == ClientId::Codex.as_str();
+            let index_codex = self.codex_mode.indexes(namespace);
             if index_codex {
                 state.codex_index_lock = Some(lock_file);
             }
@@ -4716,7 +4737,7 @@ impl SourceMessageCache {
                     identity,
                     None,
                     self.scan_home.as_deref(),
-                    index_codex,
+                    self.codex_mode,
                 );
                 Self::apply_loaded_shard(state, shard_key, outcome, |key, slot| {
                     let mut bucket = self.bucket(&key);
@@ -4812,7 +4833,7 @@ impl SourceMessageCache {
         use_summary: Option<impl FnOnce(&CodexHistory, i64) -> bool>,
     ) -> CodexCacheLookup {
         let identity = CacheIdentity::for_client(ClientId::Codex);
-        if !self.use_codex_index {
+        if self.codex_mode == CodexReadMode::Bulk {
             return CodexCacheLookup::Full(self.take(identity, path).map(Box::new));
         }
         let key = CacheKey::new(identity, path);
@@ -4885,7 +4906,9 @@ impl SourceMessageCache {
     /// * An entry already marked dirty is written back from memory by
     ///   `save_if_dirty`, so its payload has to still be there.
     pub(crate) fn take(&self, identity: CacheIdentity, path: &Path) -> Option<CachedSourceEntry> {
-        if self.use_codex_index && identity == CacheIdentity::for_client(ClientId::Codex) {
+        if self.codex_mode != CodexReadMode::Bulk
+            && identity == CacheIdentity::for_client(ClientId::Codex)
+        {
             let CodexCacheLookup::Full(entry) =
                 self.take_codex(path, None::<fn(&CodexHistory, i64) -> bool>)
             else {
@@ -16546,7 +16569,8 @@ mod tests {
             .unwrap();
         fs::write(&shard, &v2).unwrap();
 
-        let mut cache = SourceMessageCache::load().with_codex_index(true);
+        let mut cache =
+            SourceMessageCache::load().with_codex_mode(CodexReadMode::IndexedWithHistory);
         let CodexCacheLookup::Full(Some(full)) =
             cache.take_codex(&source, Some(|_: &CodexHistory, _| true))
         else {
@@ -16556,7 +16580,16 @@ mod tests {
         cache.save_if_dirty();
         assert!(fs::read(&shard).unwrap().starts_with(&v2));
 
-        let cache = SourceMessageCache::load().with_codex_index(true);
+        {
+            let mut cache = SourceMessageCache::load().with_codex_mode(CodexReadMode::Indexed);
+            cache.preload_namespace(ClientId::Codex.as_str(), [&source]);
+            let key = CacheKey::new(identity, &source);
+            assert!(cache.state().indexed_codex[&key].1.summary.is_none());
+            let full = cache.take(identity, &source).expect("indexed payload");
+            assert_eq!(full.messages[0].session_id, "codex-session");
+        }
+
+        let cache = SourceMessageCache::load().with_codex_mode(CodexReadMode::IndexedWithHistory);
         assert!(matches!(
             cache.take_codex(
                 &source,
@@ -16581,14 +16614,15 @@ mod tests {
         damaged[session] = 0xff;
         drop(cache);
         fs::write(&shard, damaged).unwrap();
-        let cache = SourceMessageCache::load().with_codex_index(true);
+        let cache = SourceMessageCache::load().with_codex_mode(CodexReadMode::IndexedWithHistory);
         assert!(matches!(
             cache.take_codex(&source, Some(|_: &CodexHistory, _| true)),
             CodexCacheLookup::Full(None)
         ));
         drop(cache);
         fs::write(&shard, indexed_bytes).unwrap();
-        let mut cache = SourceMessageCache::load().with_codex_index(true);
+        let mut cache =
+            SourceMessageCache::load().with_codex_mode(CodexReadMode::IndexedWithHistory);
         let mut dirty = entry.clone();
         dirty.messages[0].session_id = "dirty-session".into();
         cache.insert(dirty);
@@ -16601,7 +16635,8 @@ mod tests {
         cache.save_if_dirty();
 
         fs::write(&source, b"codex\nchanged\n").unwrap();
-        let mut cache = SourceMessageCache::load().with_codex_index(true);
+        let mut cache =
+            SourceMessageCache::load().with_codex_mode(CodexReadMode::IndexedWithHistory);
         let CodexCacheLookup::Full(Some(full)) =
             cache.take_codex(&source, Some(|_: &CodexHistory, _| true))
         else {
