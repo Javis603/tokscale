@@ -1579,6 +1579,12 @@ fn opencode_json_superseded_by_sqlite(
 /// Draining into a sink between lanes makes it the *largest* lane instead.
 /// Callers that genuinely want the whole vector still get one: `Vec` is a sink.
 trait MessageSink {
+    // Model totals can consume a first winner immediately when no gateway
+    // can claim it. Other consumers can still need its final response ID.
+    fn streams_codex_usage(&self) -> bool {
+        false
+    }
+
     fn accept(&mut self, message: UnifiedMessage);
 
     fn uses_observed_zed_usage(&self) -> bool {
@@ -1609,6 +1615,10 @@ struct ScopedMessageSink<'a, S> {
 }
 
 impl<S: MessageSink> MessageSink for ScopedMessageSink<'_, S> {
+    fn streams_codex_usage(&self) -> bool {
+        self.sink.streams_codex_usage()
+    }
+
     fn needs_antigravity_recount(&self) -> bool {
         self.sink.needs_antigravity_recount()
     }
@@ -1683,6 +1693,10 @@ struct CustomPricingSink<'a, S> {
 }
 
 impl<S: MessageSink> MessageSink for CustomPricingSink<'_, S> {
+    fn streams_codex_usage(&self) -> bool {
+        self.sink.streams_codex_usage()
+    }
+
     fn uses_observed_zed_usage(&self) -> bool {
         self.sink.uses_observed_zed_usage()
     }
@@ -2411,15 +2425,13 @@ fn emit_dsh_scan_warnings(warnings: Mutex<Vec<(PathBuf, String)>>) {
     tui_signal::update_dsh_scan_warnings(messages);
 }
 
-/// Run file loads on Rayon and reduce their results in source order. Bounding
-/// the channel alone would let a slow first file grow the reorder buffer to
-/// the size of the scan. Finish sending one index window before starting the
-/// next, so the FIFO receiver can only reorder within the current window.
+/// Reduce in source order. Bound the results waiting behind a slow file
+/// and reuse the batch allocation across the scan.
 fn consume_ordered_parallel<T: Sync, R: Send>(
     sources: &[T],
     bounded: bool,
     load: impl Fn(&T) -> R + Sync,
-    mut consume: impl FnMut(&T, R) + Send,
+    mut consume: impl FnMut(&T, R),
 ) {
     if sources.len() <= 1 || rayon::current_num_threads() == 1 {
         for source in sources {
@@ -2427,46 +2439,18 @@ fn consume_ordered_parallel<T: Sync, R: Send>(
         }
         return;
     }
-    if !bounded {
-        let outcomes: Vec<_> = sources.par_iter().map(&load).collect();
-        for (source, outcome) in sources.iter().zip(outcomes) {
+    let batch_size = if bounded {
+        4 * rayon::current_num_threads()
+    } else {
+        sources.len()
+    };
+    let mut outcomes = Vec::new();
+    for batch in sources.chunks(batch_size) {
+        batch.par_iter().map(&load).collect_into_vec(&mut outcomes);
+        for (source, outcome) in batch.iter().zip(outcomes.drain(..)) {
             consume(source, outcome);
         }
-        return;
     }
-
-    let capacity = 2 * rayon::current_num_threads();
-    std::thread::scope(|scope| {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(capacity);
-        // Keep the receiver off Rayon so even a saturated pool can make
-        // progress when a worker is blocked sending an outcome.
-        scope.spawn(move || {
-            let mut pending = BTreeMap::new();
-            let mut next = 0;
-            for (index, outcome) in receiver {
-                pending.insert(index, outcome);
-                while let Some(outcome) = pending.remove(&next) {
-                    consume(&sources[next], outcome);
-                    next += 1;
-                }
-            }
-        });
-
-        for (batch, sources) in sources.chunks(capacity).enumerate() {
-            let start = batch * capacity;
-            if sources
-                .par_iter()
-                .enumerate()
-                .try_for_each_with(&sender, |sender, (offset, source)| {
-                    sender.send((start + offset, load(source)))
-                })
-                .is_err()
-            {
-                // The receiver panicked. The scope propagates that panic.
-                break;
-            }
-        }
-    });
 }
 
 #[allow(clippy::too_many_arguments)] // price_window rides beside pricing through the shared loader chain
@@ -4066,7 +4050,15 @@ fn parse_all_messages_streaming<S: MessageSink>(
             message_cache::SourceMessageCache::load_for_scan(
                 (!use_env_roots).then_some(std::path::Path::new(home_dir)),
             )
-            .with_codex_index(price_window.is_some_and(|window| window.discard_historical_codex))
+            .with_codex_mode(
+                if price_window.is_some_and(|window| window.discard_historical_codex) {
+                    message_cache::CodexReadMode::IndexedWithHistory
+                } else if sink.streams_codex_usage() {
+                    message_cache::CodexReadMode::Indexed
+                } else {
+                    message_cache::CodexReadMode::Bulk
+                },
+            )
         }
         SourceCachePolicy::InMemory => message_cache::SourceMessageCache::default(),
     };
@@ -4415,12 +4407,16 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // historical row that could claim a gateway request.
     // Snapshot ledger presence before pruning. A ledger created mid-scan
     // must wait for the next scan, when all competing response IDs are visible.
-    let check_magpie = codex_report_window.is_none()
+    let snapshot_gateways = codex_report_window.is_some() || sink.streams_codex_usage();
+    let check_magpie = !snapshot_gateways
         || (!codex_paths.is_empty() && sessions::magpie::has_ledger(home_dir, use_env_roots));
-    let opencodex_index = (codex_report_window.is_some() && !codex_paths.is_empty())
+    let opencodex_index = (snapshot_gateways && !codex_paths.is_empty())
         .then(|| sessions::opencodex::load_codex_attribution_index(home_dir, use_env_roots))
         .flatten();
 
+    // Only a gateway can turn revocation of a response ID into a different
+    // model or price. In its absence a duplicate cannot change report totals.
+    let stream_codex = sink.streams_codex_usage() && !check_magpie && opencodex_index.is_none();
     enum CodexLaneOutcome {
         Full(Box<CodexSourceOutcome>),
         History(message_cache::CodexHistory),
@@ -4435,7 +4431,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         let mut codex_seen = sessions::codex_dedup::Seen::default();
         consume_ordered_parallel(
             codex_paths,
-            codex_report_window.is_some(),
+            stream_codex || codex_report_window.is_some(),
             |path| {
                 let use_summary = codex_report_window.map(|window| {
                     let opencodex_index = opencodex_index.as_deref();
@@ -4568,6 +4564,10 @@ fn parse_all_messages_streaming<S: MessageSink>(
                             || (check_magpie
                                 && sessions::magpie::codex_response_id(&message).is_some())
                         {
+                            if stream_codex {
+                                flush_retained_message(message, &flush_context, sink, None);
+                                continue;
+                            }
                             if let Some(position) = position {
                                 *position = Some(all_messages.len());
                             }
@@ -4605,7 +4605,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
 
     // The reducer above checks source eligibility before the gateway overlays
     // rewrite model/provider. Keep the original selection through the flush.
-    let (opencodex_attributed, opencodex_claims) = if codex_report_window.is_some() {
+    let (opencodex_attributed, opencodex_claims) = if snapshot_gateways {
         opencodex_index.map_or_else(
             || (0, HashSet::new()),
             |index| sessions::opencodex::attribute_with_index(&index, &mut all_messages),
@@ -7233,25 +7233,12 @@ fn resolve_codex_parent_session_ids(messages: &mut [UnifiedMessage]) {
     {
         return;
     }
-    let mut by_thread: HashMap<String, (String, bool)> = HashMap::new();
-    for message in messages.iter().filter(|message| message.client == "codex") {
-        let Some((thread, continuation)) = codex_rollout_thread_id(&message.session_id) else {
-            continue;
-        };
-        let replace = match by_thread.get(thread) {
-            None => true,
-            Some((existing, existing_continuation)) => {
-                (*existing_continuation, existing.as_str())
-                    > (continuation, message.session_id.as_str())
-            }
-        };
-        if replace {
-            by_thread.insert(
-                thread.to_string(),
-                (message.session_id.to_string(), continuation),
-            );
-        }
-    }
+    let by_thread = codex_parent_rollouts(
+        messages
+            .iter()
+            .filter(|m| m.client == "codex")
+            .map(|m| m.session_id.as_str()),
+    );
     for message in messages
         .iter_mut()
         .filter(|message| message.client == "codex")
@@ -7267,19 +7254,44 @@ fn resolve_codex_parent_session_ids(messages: &mut [UnifiedMessage]) {
     }
 }
 
+fn codex_parent_rollouts<'a>(
+    ids: impl Iterator<Item = &'a str>,
+) -> HashMap<String, (String, bool)> {
+    let mut by_thread: HashMap<String, (String, bool)> = HashMap::new();
+    for id in ids {
+        let Some((thread, continuation)) = codex_rollout_thread_id(id) else {
+            continue;
+        };
+        let replace = match by_thread.get(thread) {
+            None => true,
+            Some((existing, existing_continuation)) => {
+                (*existing_continuation, existing.as_str()) > (continuation, id)
+            }
+        };
+        if replace {
+            by_thread.insert(thread.to_string(), (id.to_string(), continuation));
+        }
+    }
+    by_thread
+}
+
 /// Mirrors the TUI's Sessions rollup: messages without a session id are skipped
 /// rather than lumped into one bogus row, `0` timestamps are treated as "no
 /// timestamp" instead of as the epoch, and the first non-empty title wins.
 /// Ordering follows first appearance so the output is stable across runs.
-fn aggregate_session_metadata(messages: &[UnifiedMessage]) -> Vec<SessionMeta> {
-    let mut index: HashMap<(String, String), usize> = HashMap::new();
-    let mut sessions: Vec<SessionMeta> = Vec::new();
+#[derive(Default)]
+struct SessionMetadata {
+    index: HashMap<(SharedStr, SharedStr), usize>,
+    sessions: Vec<SessionMeta>,
+}
 
-    for msg in messages {
+impl SessionMetadata {
+    fn add(&mut self, msg: &UnifiedMessage) {
         if msg.session_id.is_empty() {
-            continue;
+            return;
         }
-        let key = (msg.client.to_string(), msg.session_id.to_string());
+        let Self { index, sessions } = self;
+        let key = (msg.client.clone(), msg.session_id.clone());
         let position = *index.entry(key).or_insert_with(|| {
             sessions.push(SessionMeta {
                 client: msg.client.to_string(),
@@ -7323,7 +7335,41 @@ fn aggregate_session_metadata(messages: &[UnifiedMessage]) -> Vec<SessionMeta> {
         }
     }
 
-    sessions
+    // Resolve after filtering. All messages of a session share the same
+    // rollout ID, so only the first surviving parent link needs resolving.
+    fn finish(mut self) -> Vec<SessionMeta> {
+        if self
+            .sessions
+            .iter()
+            .any(|s| s.client == "codex" && s.parent_session_id.is_some())
+        {
+            let by_thread = codex_parent_rollouts(
+                self.sessions
+                    .iter()
+                    .filter(|s| s.client == "codex")
+                    .map(|s| s.session_id.as_str()),
+            );
+            for session in self.sessions.iter_mut().filter(|s| s.client == "codex") {
+                if let Some(parent) = &mut session.parent_session_id {
+                    if let Some((id, _)) = by_thread.get(parent) {
+                        if *id != session.session_id {
+                            parent.clone_from(id);
+                        }
+                    }
+                }
+            }
+        }
+        self.sessions
+    }
+}
+
+#[cfg(test)]
+fn aggregate_session_metadata(messages: &[UnifiedMessage]) -> Vec<SessionMeta> {
+    let mut meta = SessionMetadata::default();
+    for msg in messages {
+        meta.add(msg);
+    }
+    meta.sessions
 }
 
 #[cfg(test)]
@@ -7343,11 +7389,12 @@ fn aggregate_model_usage_entries_with_rollup(
     group_by: &GroupBy,
     rollup: WorktreeRollup,
 ) -> Vec<ModelUsage> {
-    let mut fold = ModelUsageFold::new(group_by, rollup);
-    for msg in &messages {
-        fold.add(msg);
-    }
-    fold.finish()
+    aggregate_model_usage_entries_with_labeler(
+        messages,
+        group_by,
+        rollup,
+        &mut WorkspaceLabeler::default(),
+    )
 }
 
 #[cfg(test)]
@@ -7358,9 +7405,8 @@ fn aggregate_model_usage_entries_with_labeler(
     labeler: &mut WorkspaceLabeler,
 ) -> Vec<ModelUsage> {
     let mut fold = ModelUsageFold::new(group_by, rollup);
-    fold.labeler = std::mem::take(labeler);
     for message in &messages {
-        fold.add(message);
+        fold.add(message, labeler);
     }
     fold.finish_with_labeler(labeler)
 }
@@ -7388,29 +7434,21 @@ struct ModelUsageRow {
 struct ModelUsageFold {
     group_by: GroupBy,
     rollup: WorktreeRollup,
-    labeler: WorkspaceLabeler,
     workspace_labels: WorkspaceLabelCollector,
     rows: HashMap<String, ModelUsageRow>,
 }
 
 impl ModelUsageFold {
     fn new(group_by: &GroupBy, rollup: WorktreeRollup) -> Self {
-        Self::with_labeler(group_by, rollup, WorkspaceLabeler::default())
-    }
-
-    /// A fold that starts from lookups another fold already made.
-    /// [`Self::finish_with_labeler`] hands the extended labeler back.
-    fn with_labeler(group_by: &GroupBy, rollup: WorktreeRollup, labeler: WorkspaceLabeler) -> Self {
         Self {
             group_by: group_by.clone(),
             rollup,
-            labeler,
             workspace_labels: WorkspaceLabelCollector::default(),
             rows: HashMap::new(),
         }
     }
 
-    fn add(&mut self, msg: &UnifiedMessage) {
+    fn add(&mut self, msg: &UnifiedMessage, labeler: &mut WorkspaceLabeler) {
         let group_by = &self.group_by;
         // Bucketing a workspace resolves its label, which reads the filesystem. Every
         // other grouping discards that label a few lines below, so skip the work rather
@@ -7421,9 +7459,8 @@ impl ModelUsageFold {
         );
         let normalized = model_name_for_grouping(&msg.client, &msg.provider_id, &msg.model_id);
         let (workspace_group_key, workspace_key, workspace_label) = if needs_workspace {
-            self.workspace_labels
-                .observe(msg, self.rollup, &mut self.labeler);
-            workspace_bucket(msg, self.rollup, &mut self.labeler)
+            self.workspace_labels.observe(msg, self.rollup, labeler);
+            workspace_bucket(msg, self.rollup, labeler)
         } else {
             (String::new(), None, String::new())
         };
@@ -7532,16 +7569,12 @@ impl ModelUsageFold {
             .record_token_breakdown(&msg.tokens, msg.performance_duration_ms());
     }
 
-    fn finish(self) -> Vec<ModelUsage> {
-        self.finish_with_labeler(&mut WorkspaceLabeler::default())
-    }
-
     fn finish_with_labeler(mut self, labeler: &mut WorkspaceLabeler) -> Vec<ModelUsage> {
         let label_overrides = if matches!(
             self.group_by,
             GroupBy::WorkspaceModel | GroupBy::ClientWorkspaceSession
         ) {
-            std::mem::take(&mut self.workspace_labels).overrides(&mut self.labeler)
+            std::mem::take(&mut self.workspace_labels).overrides(labeler)
         } else {
             HashMap::new()
         };
@@ -7579,7 +7612,6 @@ impl ModelUsageFold {
                 .unwrap_or(std::cmp::Ordering::Equal),
         });
 
-        *labeler = self.labeler;
         entries
     }
 }
@@ -7628,28 +7660,47 @@ fn model_report_token_totals(entries: &[ModelUsage]) -> (i64, i64, i64, i64) {
 /// selected clients ever recorded, so a one-day report peaked as high as an
 /// all-time one. The report filter and [`ModelUsageFold`] both work one message
 /// at a time, so each message is dropped as soon as it is counted.
-struct ModelReportSink<'a> {
+struct ModelWindow<'a> {
     options: &'a ReportOptions,
     fold: ModelUsageFold,
+    sessions: Option<SessionMetadata>,
     undated_tokens: TokenBreakdown,
 }
 
-impl<'a> ModelReportSink<'a> {
-    fn new(options: &'a ReportOptions) -> Self {
-        Self {
-            options,
-            fold: ModelUsageFold::new(&options.group_by, options.worktree_rollup),
-            undated_tokens: TokenBreakdown::default(),
-        }
-    }
+// Fold each source message into every matching window in parse order.
+// Only filesystem lookups are shared. Labels and parent links are local.
+struct ModelReportSink<'a> {
+    windows: Vec<ModelWindow<'a>>,
+    labeler: WorkspaceLabeler,
+}
 
-    /// The report rows, and the Claude Desktop usage that has no known date.
-    fn finish(self) -> (Vec<ModelUsage>, TokenBreakdown) {
-        (self.fold.finish(), self.undated_tokens)
+impl<'a> ModelReportSink<'a> {
+    fn new(options: &'a [ReportOptions]) -> Self {
+        let windows = options
+            .iter()
+            .map(|options| ModelWindow {
+                options,
+                fold: ModelUsageFold::new(&options.group_by, options.worktree_rollup),
+                sessions: matches!(
+                    options.group_by,
+                    GroupBy::Session | GroupBy::ClientSession | GroupBy::ClientWorkspaceSession
+                )
+                .then(SessionMetadata::default),
+                undated_tokens: TokenBreakdown::default(),
+            })
+            .collect();
+        Self {
+            windows,
+            labeler: WorkspaceLabeler::default(),
+        }
     }
 }
 
 impl MessageSink for ModelReportSink<'_> {
+    fn streams_codex_usage(&self) -> bool {
+        true
+    }
+
     fn uses_observed_zed_usage(&self) -> bool {
         true
     }
@@ -7658,13 +7709,18 @@ impl MessageSink for ModelReportSink<'_> {
     }
 
     fn accept(&mut self, message: UnifiedMessage) {
-        if !message_passes_report_filter(&message, self.options) {
-            return;
+        for window in &mut self.windows {
+            if !message_passes_report_filter(&message, window.options) {
+                continue;
+            }
+            if claude_desktop::is_undated_balance(&message) {
+                window.undated_tokens.add_assign_saturating(&message.tokens);
+            }
+            if let Some(sessions) = &mut window.sessions {
+                sessions.add(&message);
+            }
+            window.fold.add(&message, &mut self.labeler);
         }
-        if claude_desktop::is_undated_balance(&message) {
-            self.undated_tokens.add_assign_saturating(&message.tokens);
-        }
-        self.fold.add(&message);
     }
 }
 
@@ -7681,95 +7737,14 @@ async fn get_model_report_v2_in_scope(
     options: ReportOptions,
     factory_subscription_scope: FactorySubscriptionScope<'_>,
 ) -> Result<ModelReportV2, String> {
-    let start = Instant::now();
-
-    let home_dir = get_home_dir_string(&options.home_dir)?;
-
-    let clients: Vec<String> = options.clients.clone().unwrap_or_else(|| {
-        let mut clients: Vec<String> = ClientId::ALL
-            .iter()
-            .map(|c| c.as_str().to_string())
-            .collect();
-        clients.push("synthetic".to_string());
-        clients
-    });
-
-    let pricing = load_pricing_for_local_parse().await;
-    let session_grouped = matches!(
-        options.group_by,
-        GroupBy::Session | GroupBy::ClientSession | GroupBy::ClientWorkspaceSession
-    );
-    let mut sink = ModelReportSink::new(&options);
-    let mut sessions = Vec::new();
-    let recovery_active = recovery::applicable(&home_dir);
-    let price_window = PricingWindow::for_model_report(&options, recovery_active);
-    let claude_desktop_cache = if recovery_active || session_grouped {
-        let (messages, coverage) = parse_all_messages_with_coverage(
-            &home_dir,
-            &clients,
-            pricing.as_deref(),
-            options.use_env_roots,
-            &options.scanner_settings,
-            SourceCachePolicy::Persistent,
-            factory_subscription_scope,
-            price_window.as_ref(),
-        );
-        let mut filtered = filter_messages_for_report(messages, &options);
-        resolve_codex_parent_session_ids(&mut filtered);
-        if session_grouped {
-            sessions = aggregate_session_metadata(&filtered);
-        }
-        for message in filtered {
-            sink.accept(message);
-        }
-        coverage
-    } else {
-        let mut custom_sink = CustomPricingSink {
-            sink: &mut sink,
-            pricing: pricing.as_deref(),
-        };
-        parse_all_messages_streaming(
-            &home_dir,
-            &clients,
-            pricing.as_deref(),
-            options.use_env_roots,
-            &options.scanner_settings,
-            SourceCachePolicy::Persistent,
-            price_window.as_ref(),
-            &mut ScopedMessageSink {
-                sink: &mut custom_sink,
-                factory_subscription_scope,
-            },
-        )
-        .coverage
-    };
-    let (entries, undated_tokens) = sink.finish();
-    let workspaces = workspace_metadata_for_entries(&entries, &mut WorkspaceLabeler::default());
-
-    let (total_input, total_output, total_cache_read, total_cache_write) =
-        model_report_token_totals(&entries);
-    let total_messages: i32 = entries.iter().map(|e| e.message_count).sum();
-    // f64's Sum identity is -0.0, so an empty report would serialize as
-    // "totalCost": -0.0; adding +0.0 normalizes the sign without changing
-    // any non-zero total.
-    let total_cost: f64 = entries.iter().map(|e| e.cost).sum::<f64>() + 0.0;
-
-    Ok(ModelReportV2 {
-        undated_tokens,
-        claude_desktop_cache,
-        report: ModelReport {
-            entries,
-            sessions,
-            workspaces,
-            total_input,
-            total_output,
-            total_cache_read,
-            total_cache_write,
-            total_messages,
-            total_cost,
-            processing_time_ms: start.elapsed().as_millis() as u32,
-        },
-    })
+    let mut reports = model_reports_in_scope(
+        &options,
+        std::slice::from_ref(&options),
+        factory_subscription_scope,
+        false,
+    )
+    .await?;
+    Ok(reports.pop().expect("one report per window"))
 }
 
 /// One named date window for [`get_model_reports_v2`].
@@ -7810,8 +7785,8 @@ fn report_window_union(windows: &[ReportWindow]) -> (Option<String>, Option<Stri
 /// path is a function of its key alone, while label disambiguation stays inside
 /// each window's fold.
 ///
-/// The last window takes the parsed messages instead of a copy, so callers should
-/// put their widest window last.
+/// Each matching message is folded directly into its windows. Recovery needs
+/// the complete native history before folding, regardless of window order.
 pub async fn get_model_reports_v2(
     options: ReportOptions,
     windows: &[ReportWindow],
@@ -7824,14 +7799,43 @@ async fn get_model_reports_in_scope(
     windows: &[ReportWindow],
     factory_subscription_scope: FactorySubscriptionScope<'_>,
 ) -> Result<Vec<ModelReportV2>, String> {
-    let start = Instant::now();
     if windows.is_empty() {
         return Ok(Vec::new());
     }
+    let (since, until) = report_window_union(windows);
+    let union = ReportOptions {
+        since,
+        until,
+        year: None,
+        ..options.clone()
+    };
+    let filters: Vec<_> = windows
+        .iter()
+        .map(|w| ReportOptions {
+            since: w.since.clone(),
+            until: w.until.clone(),
+            year: None,
+            ..options.clone()
+        })
+        .collect();
+    model_reports_in_scope(
+        &union,
+        &filters,
+        factory_subscription_scope,
+        union.until.is_none(),
+    )
+    .await
+}
 
+async fn model_reports_in_scope(
+    options: &ReportOptions,
+    filters: &[ReportOptions],
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
+    open_ended_windows: bool,
+) -> Result<Vec<ModelReportV2>, String> {
+    let start = Instant::now();
     let home_dir = get_home_dir_string(&options.home_dir)?;
-
-    let clients: Vec<String> = options.clients.clone().unwrap_or_else(|| {
+    let clients = options.clients.clone().unwrap_or_else(|| {
         let mut clients: Vec<String> = ClientId::ALL
             .iter()
             .map(|c| c.as_str().to_string())
@@ -7839,76 +7843,64 @@ async fn get_model_reports_in_scope(
         clients.push("synthetic".to_string());
         clients
     });
-
     let pricing = load_pricing_for_local_parse().await;
-    let session_grouped = matches!(
-        options.group_by,
-        GroupBy::Session | GroupBy::ClientSession | GroupBy::ClientWorkspaceSession
-    );
-    // Estimated prices only matter inside some window. Pricing the union keeps
-    // that per-call saving without leaving any window's messages unpriced.
-    let (union_since, union_until) = report_window_union(windows);
-    let union = ReportOptions {
-        since: union_since,
-        until: union_until,
-        year: None,
-        ..options.clone()
-    };
-    // An open-ended window usually needs the full cache, so keep the bulk
-    // reader for the combined Today, Month and All Time scan.
-    let price_window = if union.until.is_some() {
-        PricingWindow::for_model_report(&union, recovery::applicable(&home_dir))
+    let recovery_active = recovery::applicable(&home_dir);
+    // A combined open-ended scan reads each payload, including earlier
+    // winners. Keep the union for pricing without retaining history summaries.
+    let price_window = if open_ended_windows {
+        PricingWindow::new(options, &options.scanner_settings)
     } else {
-        PricingWindow::new(&union, &options.scanner_settings)
+        PricingWindow::for_model_report(options, recovery_active)
     };
-    let (mut messages, claude_desktop_cache) = parse_all_messages_with_coverage(
-        &home_dir,
-        &clients,
-        pricing.as_deref(),
-        options.use_env_roots,
-        &options.scanner_settings,
-        SourceCachePolicy::Persistent,
-        factory_subscription_scope,
-        price_window.as_ref(),
-    );
-
-    let mut labeler = WorkspaceLabeler::default();
-    let mut reports = Vec::with_capacity(windows.len());
-    for (index, window) in windows.iter().enumerate() {
-        let window_options = ReportOptions {
-            since: window.since.clone(),
-            until: window.until.clone(),
-            year: None,
-            ..options.clone()
-        };
-        let mut filtered = if index + 1 == windows.len() {
-            filter_messages_for_report(std::mem::take(&mut messages), &window_options)
-        } else {
-            messages
-                .iter()
-                .filter(|message| message_passes_report_filter(message, &window_options))
-                .cloned()
-                .collect()
-        };
-        resolve_codex_parent_session_ids(&mut filtered);
-        let sessions = if session_grouped {
-            aggregate_session_metadata(&filtered)
-        } else {
-            Vec::new()
-        };
-        let mut fold = ModelUsageFold::with_labeler(
-            &options.group_by,
-            options.worktree_rollup,
-            std::mem::take(&mut labeler),
+    let mut sink = ModelReportSink::new(filters);
+    let claude_desktop_cache = if recovery_active {
+        let (messages, coverage) = parse_all_messages_with_coverage(
+            &home_dir,
+            &clients,
+            pricing.as_deref(),
+            options.use_env_roots,
+            &options.scanner_settings,
+            SourceCachePolicy::Persistent,
+            factory_subscription_scope,
+            price_window.as_ref(),
         );
-        let mut undated_tokens = TokenBreakdown::default();
-        for message in &filtered {
-            if claude_desktop::is_undated_balance(message) {
-                undated_tokens.add_assign_saturating(&message.tokens);
-            }
-            fold.add(message);
+        for message in messages {
+            sink.accept(message);
         }
-        drop(filtered);
+        coverage
+    } else {
+        let mut custom_sink = CustomPricingSink {
+            sink: &mut sink,
+            pricing: pricing.as_deref(),
+        };
+        parse_all_messages_streaming(
+            &home_dir,
+            &clients,
+            pricing.as_deref(),
+            options.use_env_roots,
+            &options.scanner_settings,
+            SourceCachePolicy::Persistent,
+            price_window.as_ref(),
+            &mut ScopedMessageSink {
+                sink: &mut custom_sink,
+                factory_subscription_scope,
+            },
+        )
+        .coverage
+    };
+    let ModelReportSink {
+        windows,
+        mut labeler,
+    } = sink;
+    let mut reports = Vec::with_capacity(windows.len());
+    for ModelWindow {
+        fold,
+        sessions,
+        undated_tokens,
+        ..
+    } in windows
+    {
+        let sessions = sessions.map(SessionMetadata::finish).unwrap_or_default();
         let entries = fold.finish_with_labeler(&mut labeler);
         let workspaces = workspace_metadata_for_entries(&entries, &mut labeler);
 
@@ -24271,7 +24263,8 @@ mod tests {
     #[serial]
     fn magpie_confirmed_codex_rows_survive_cache_without_changing_replay_identity() {
         let cache = tempfile::tempdir().unwrap();
-        let _guard = redirect_cache_home(cache.path());
+        let mut guard = redirect_cache_home(cache.path());
+        guard.set("TOKSCALE_PRICING_CACHE_ONLY", "1");
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().to_str().unwrap();
         let sessions = temp.path().join(".codex/sessions");
@@ -24323,7 +24316,8 @@ mod tests {
         // A confirmed response must still be eligible for historical pruning
         // before the user starts recording Magpie usage.
         {
-            let indexed = message_cache::SourceMessageCache::load().with_codex_index(true);
+            let indexed = message_cache::SourceMessageCache::load()
+                .with_codex_mode(message_cache::CodexReadMode::IndexedWithHistory);
             assert!(matches!(
                 indexed.take_codex(&source, Some(|_: &message_cache::CodexHistory, _| true)),
                 message_cache::CodexCacheLookup::History(history) if history.has_response_ids
@@ -24333,6 +24327,23 @@ mod tests {
             "req":"group/auto", "served":"gpt-fixture", "in":300, "out":40, "cache_read":200,
             "reasoning":10, "status":200});
         std::fs::write(&ledger, format!("{row}\n")).unwrap();
+        // Streaming totals must wait for the ledger and all competing copies.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let reported_model = || {
+            let report = runtime
+                .block_on(super::get_model_report_v2(ReportOptions {
+                    home_dir: Some(home.to_owned()),
+                    use_env_roots: false,
+                    clients: Some(clients.clone()),
+                    group_by: GroupBy::ClientSession,
+                    ..Default::default()
+                }))
+                .unwrap()
+                .report;
+            assert_eq!(report.entries.len(), 1);
+            report.entries[0].model.clone()
+        };
+        assert_eq!(reported_model(), "gpt-fixture");
         let warm = scan();
         assert_eq!(warm.len(), 1);
         assert_eq!(warm[0].tokens.total(), 540);
@@ -24366,6 +24377,7 @@ mod tests {
         let conflict = scan();
         assert_eq!(conflict.len(), 1);
         assert_eq!(conflict[0].model_id, "group/auto");
+        assert_eq!(reported_model(), "group/auto");
         assert_eq!(conflict[0].tokens.total(), 540);
     }
 
@@ -37435,7 +37447,8 @@ mod tests {
             assert_same_report(&cold, &collected, "old fallback duplicate wins");
 
             {
-                let cache = message_cache::SourceMessageCache::load().with_codex_index(true);
+                let cache = message_cache::SourceMessageCache::load()
+                    .with_codex_mode(message_cache::CodexReadMode::IndexedWithHistory);
                 let message_cache::CodexCacheLookup::History(history) =
                     cache.take_codex(&old, Some(|_: &message_cache::CodexHistory, _| true))
                 else {
@@ -37492,7 +37505,8 @@ mod tests {
             assert_eq!(day_totals(&cold), (250, 30, 1));
             assert_eq!(cold.report.total_cache_read, 50);
             {
-                let cache = message_cache::SourceMessageCache::load().with_codex_index(true);
+                let cache = message_cache::SourceMessageCache::load()
+                    .with_codex_mode(message_cache::CodexReadMode::IndexedWithHistory);
                 let message_cache::CodexCacheLookup::History(history) =
                     cache.take_codex(&parent, Some(|_: &message_cache::CodexHistory, _| true))
                 else {
@@ -37581,11 +37595,16 @@ mod tests {
             let completion_order = Mutex::new(Vec::new());
             let completed = std::sync::Condvar::new();
             let mut consumed = Vec::new();
+            let in_flight = std::sync::atomic::AtomicUsize::new(0);
+            let max_outcomes = 4 * pool.current_num_threads();
             pool.install(|| {
                 super::super::consume_ordered_parallel(
                     &sources,
                     true,
                     |&index| {
+                        // A slow source must not leave the whole scan pending.
+                        let waiting = in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        assert!(waiting < max_outcomes);
                         let mut order = completion_order.lock().unwrap();
                         if index == 0 {
                             let (recorded, timeout) = completed
@@ -37605,6 +37624,7 @@ mod tests {
                     |&index, outcome| {
                         assert_eq!(index, outcome);
                         consumed.push(index);
+                        in_flight.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     },
                 );
             });
@@ -37723,6 +37743,10 @@ mod tests {
                                     rollup,
                                     (window.since.as_deref(), window.until.as_deref(), None),
                                 );
+                                // Both APIs now share the same fold. Compare to the collected
+                                // path too, including the order of session metadata.
+                                let collected = runtime.block_on(collected_report(&single));
+                                assert_same_report(windowed, &collected, &window.name);
                                 let single = runtime.block_on(get_model_report_v2(single)).unwrap();
                                 let label = format!("{zone} {group_by} {rollup:?} {}", window.name);
                                 assert_same_report(windowed, &single, &label);
@@ -38059,11 +38083,13 @@ mod tests {
                         group_by: group_by.clone(),
                         ..Default::default()
                     };
-                    let mut sink = ModelReportSink::new(&options);
+                    let mut sink = ModelReportSink::new(std::slice::from_ref(&options));
                     for message in messages.clone() {
                         sink.accept(message);
                     }
-                    let (entries, undated_tokens) = sink.finish();
+                    let window = sink.windows.pop().unwrap();
+                    let entries = window.fold.finish_with_labeler(&mut sink.labeler);
+                    let undated_tokens = window.undated_tokens;
 
                     let filtered = filter_messages_for_report(messages.clone(), &options);
                     let mut expected_undated = TokenBreakdown::default();
