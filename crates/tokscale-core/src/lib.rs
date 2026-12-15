@@ -4432,7 +4432,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
     {
         // A skipped winner still suppresses later copies. A kept winner also
         // needs its position so conflicting copies can revoke response evidence.
-        let mut codex_seen: HashMap<String, Option<usize>> = HashMap::new();
+        let mut codex_seen = sessions::codex_dedup::Seen::default();
         consume_ordered_parallel(
             codex_paths,
             codex_report_window.is_some(),
@@ -4492,13 +4492,10 @@ fn parse_all_messages_streaming<S: MessageSink>(
                         }
                         let mut counted_under_codex = false;
                         for row in history.rows {
-                            if row.key.is_none_or(|key| match codex_seen.entry(key) {
-                                std::collections::hash_map::Entry::Vacant(slot) => {
-                                    slot.insert(None);
-                                    true
-                                }
-                                std::collections::hash_map::Entry::Occupied(slot) => {
-                                    if let Some(index) = *slot.get() {
+                            if row.key.is_none_or(|key| match codex_seen.claim(key) {
+                                Ok(_) => true,
+                                Err(position) => {
+                                    if let Some(index) = position {
                                         all_messages[index].codex_response_id = None;
                                     }
                                     false
@@ -4532,6 +4529,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 }
                 let mut owned_thread = None;
                 let mut counted_under_codex = false;
+                let mut last_prefix = None;
                 for message in outcome.messages {
                     if message.client == sessions::codex::OPENCLAW_CLIENT_ID {
                         if owned_thread.is_none() {
@@ -4540,9 +4538,11 @@ fn parse_all_messages_streaming<S: MessageSink>(
                         openclaw_owned_rollouts.push(message);
                     } else {
                         let position = if let Some(key) = &message.dedup_key {
-                            match codex_seen.entry(key.clone()) {
-                                std::collections::hash_map::Entry::Occupied(slot) => {
-                                    if let Some(index) = *slot.get() {
+                            let key =
+                                sessions::codex_dedup::Key::from_message(key, &mut last_prefix);
+                            match codex_seen.claim(key) {
+                                Err(position) => {
+                                    if let Some(index) = position {
                                         let kept = &mut all_messages[index];
                                         if kept.codex_response_id != message.codex_response_id
                                             || kept.tokens != message.tokens
@@ -4552,9 +4552,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                                     }
                                     continue;
                                 }
-                                std::collections::hash_map::Entry::Vacant(slot) => {
-                                    Some(slot.insert(None))
-                                }
+                                Ok(slot) => Some(slot),
                             }
                         } else {
                             None
@@ -37484,7 +37482,7 @@ mod tests {
             let contents = std::fs::read_to_string(&parent)
                 .unwrap()
                 .replace("2026-01-02", "2026-01-01");
-            std::fs::write(parent, contents).unwrap();
+            std::fs::write(&parent, contents).unwrap();
 
             let runtime = runtime();
             let options = codex_day(source_home.path(), "2026-01-02");
@@ -37493,6 +37491,22 @@ mod tests {
                 .unwrap();
             assert_eq!(day_totals(&cold), (250, 30, 1));
             assert_eq!(cold.report.total_cache_read, 50);
+            {
+                let cache = message_cache::SourceMessageCache::load().with_codex_index(true);
+                let message_cache::CodexCacheLookup::History(history) =
+                    cache.take_codex(&parent, Some(|_: &message_cache::CodexHistory, _| true))
+                else {
+                    panic!("expected indexed parent history");
+                };
+                let (
+                    Some(sessions::codex_dedup::Key::Total(first, _)),
+                    Some(sessions::codex_dedup::Key::Total(second, _)),
+                ) = (&history.rows[0].key, &history.rows[1].key)
+                else {
+                    panic!("expected compact cumulative usage keys");
+                };
+                assert!(std::sync::Arc::ptr_eq(first, second));
+            }
             let warm = runtime
                 .block_on(get_model_report_v2(options.clone()))
                 .unwrap();
