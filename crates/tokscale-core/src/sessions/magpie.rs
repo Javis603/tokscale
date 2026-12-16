@@ -84,6 +84,7 @@ fn attribute_client_responses<F>(
     use_env_roots: bool,
     messages: &mut [UnifiedMessage],
     already_attributed: &HashSet<usize>,
+    window: Option<&crate::PricingWindow>,
     agent: &str,
     extract_response_id: F,
 ) -> usize
@@ -92,12 +93,28 @@ where
 {
     let mut wanted = HashMap::new();
     for (index, message) in messages.iter().enumerate() {
+        if window.is_some_and(|window| !window.matches(message)) {
+            continue;
+        }
         // A claimed row still makes a second use of the same ID ambiguous.
         if let Some(id) = extract_response_id(message) {
             wanted
                 .entry(id.to_string())
                 .and_modify(|slot| *slot = None)
                 .or_insert_with(|| (!already_attributed.contains(&index)).then_some(index));
+        }
+    }
+    // Other days can veto a response but never need their own ledger rows.
+    // Revisit all IDs after collecting candidates so file order is irrelevant.
+    if window.is_some() && !wanted.is_empty() {
+        for (index, message) in messages.iter().enumerate() {
+            if let Some(id) = extract_response_id(message) {
+                if let Some(slot) = wanted.get_mut(id) {
+                    if *slot != Some(index) {
+                        *slot = None;
+                    }
+                }
+            }
         }
     }
     if wanted.values().all(Option::is_none) {
@@ -248,12 +265,14 @@ pub(crate) fn attribute_codex_responses(
     use_env_roots: bool,
     messages: &mut [UnifiedMessage],
     already_attributed: &HashSet<usize>,
+    window: Option<&crate::PricingWindow>,
 ) -> usize {
     attribute_client_responses(
         home,
         use_env_roots,
         messages,
         already_attributed,
+        window,
         "codex",
         codex_response_id,
     )
@@ -272,6 +291,7 @@ pub(crate) fn attribute_omp_responses(
         use_env_roots,
         messages,
         &already_attributed,
+        None,
         "omp",
         omp_response_id,
     )
@@ -322,10 +342,80 @@ mod tests {
         for claims in [HashSet::new(), HashSet::from([0]), HashSet::from([1])] {
             let mut rows = vec![row.clone(), row.clone()];
             assert_eq!(
-                attribute_codex_responses(home.path().to_str().unwrap(), false, &mut rows, &claims),
+                attribute_codex_responses(
+                    home.path().to_str().unwrap(),
+                    false,
+                    &mut rows,
+                    &claims,
+                    None
+                ),
                 0
             );
             assert!(rows.iter().all(|row| row.model_id == "group/auto"));
+        }
+    }
+
+    #[test]
+    fn bounded_codex_report_only_attributes_requested_rows_but_counts_all_vetoes() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().to_str().unwrap();
+        let path = ledger_path(home, false);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let ledger = ["today", "older", "shared"].map(|id| {
+            serde_json::json!({"agent":"codex","response_id":id,"provider":"openai",
+                "req":"group/auto","served":"physical","in":100,"out":20,"status":200})
+            .to_string()
+        });
+        std::fs::write(path, ledger.join("\n")).unwrap();
+        let options = crate::ReportOptions {
+            since: Some("2026-12-17".into()),
+            ..Default::default()
+        };
+        let window = crate::PricingWindow::for_model_report(&options, false).unwrap();
+        let make = |id: &str, date: &str| {
+            let mut row = UnifiedMessage::new(
+                "codex",
+                "group/auto",
+                "openai",
+                "session",
+                1,
+                TokenBreakdown {
+                    input: 100,
+                    output: 20,
+                    ..Default::default()
+                },
+                0.0,
+            );
+            row.date = date.into();
+            row.codex_response_id = Some(id.into());
+            row
+        };
+        for reverse in [false, true] {
+            let mut rows = vec![
+                make("today", "2026-12-17"),
+                make("older", "2026-12-16"),
+                make("shared", "2026-12-16"),
+                make("shared", "2026-12-17"),
+            ];
+            if reverse {
+                rows.reverse();
+            }
+            let other = if reverse { 1 } else { 2 };
+            for claims in [HashSet::new(), HashSet::from([other])] {
+                let mut rows = rows.clone();
+                assert_eq!(
+                    attribute_codex_responses(home, false, &mut rows, &claims, Some(&window)),
+                    1
+                );
+                for row in rows {
+                    let expected = if row.codex_response_id.as_deref() == Some("today") {
+                        "physical"
+                    } else {
+                        "group/auto"
+                    };
+                    assert_eq!(row.model_id, expected);
+                }
+            }
         }
     }
 
