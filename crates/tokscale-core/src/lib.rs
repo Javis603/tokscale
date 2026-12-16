@@ -4417,6 +4417,11 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // Only a gateway can turn revocation of a response ID into a different
     // model or price. In its absence a duplicate cannot change report totals.
     let stream_codex = sink.streams_codex_usage() && !check_magpie && opencodex_index.is_none();
+    use sessions::codex_dedup::Winner;
+    // Only model reports can discard out-of-window rows here. Graphs may
+    // still need historical pricing warnings, and recovery needs every row.
+    let model_window = codex_report_window.filter(|_| sink.streams_codex_usage());
+    let mut historical = Vec::<sessions::magpie::HistoricalResponse>::new();
     enum CodexLaneOutcome {
         Full(Box<CodexSourceOutcome>),
         History(message_cache::CodexHistory),
@@ -4491,8 +4496,12 @@ fn parse_all_messages_streaming<S: MessageSink>(
                             if row.key.is_none_or(|key| match codex_seen.claim(key) {
                                 Ok(_) => true,
                                 Err(position) => {
-                                    if let Some(index) = position {
-                                        all_messages[index].codex_response_id = None;
+                                    match position {
+                                        Some(Winner::Message(i)) => {
+                                            all_messages[i].codex_response_id = None
+                                        }
+                                        Some(Winner::Historical(i)) => historical[i].id = None,
+                                        None => {}
                                     }
                                     false
                                 }
@@ -4538,13 +4547,20 @@ fn parse_all_messages_streaming<S: MessageSink>(
                                 sessions::codex_dedup::Key::from_message(key, &mut last_prefix);
                             match codex_seen.claim(key) {
                                 Err(position) => {
-                                    if let Some(index) = position {
-                                        let kept = &mut all_messages[index];
-                                        if kept.codex_response_id != message.codex_response_id
-                                            || kept.tokens != message.tokens
-                                        {
-                                            kept.codex_response_id = None;
+                                    let (id, tokens) = match position {
+                                        Some(Winner::Message(i)) => {
+                                            let kept = &mut all_messages[i];
+                                            (&mut kept.codex_response_id, &kept.tokens)
                                         }
+                                        Some(Winner::Historical(i)) => {
+                                            let kept = &mut historical[i];
+                                            (&mut kept.id, &kept.tokens)
+                                        }
+                                        None => continue,
+                                    };
+                                    if *id != message.codex_response_id || *tokens != message.tokens
+                                    {
+                                        *id = None;
                                     }
                                     continue;
                                 }
@@ -4557,22 +4573,40 @@ fn parse_all_messages_streaming<S: MessageSink>(
                             continue;
                         }
                         counted_under_codex = true;
-                        if codex_report_window.is_none_or(|window| window.matches(&message))
+                        let needed = codex_report_window
+                            .is_none_or(|window| window.matches(&message))
                             || opencodex_index
                                 .as_ref()
-                                .is_some_and(|index| index.may_claim(&message))
-                            || (check_magpie
-                                && sessions::magpie::codex_response_id(&message).is_some())
-                        {
-                            if stream_codex {
-                                flush_retained_message(message, &flush_context, sink, None);
+                                .is_some_and(|index| index.may_claim(&message));
+                        if !needed {
+                            if !check_magpie
+                                || sessions::magpie::codex_response_id(&message).is_none()
+                            {
                                 continue;
                             }
-                            if let Some(position) = position {
-                                *position = Some(all_messages.len());
+                            // Usage records can still supply a fallback ID from the key
+                            // after an explicit confirmation is revoked. Keep those intact.
+                            if model_window.is_some()
+                                && sessions::magpie::codex_key_response_id(&message).is_none()
+                            {
+                                if let Some(position) = position {
+                                    *position = Some(Winner::Historical(historical.len()));
+                                }
+                                historical.push(sessions::magpie::HistoricalResponse {
+                                    id: message.codex_response_id,
+                                    tokens: message.tokens,
+                                });
+                                continue;
                             }
-                            all_messages.push(message);
                         }
+                        if stream_codex {
+                            flush_retained_message(message, &flush_context, sink, None);
+                            continue;
+                        }
+                        if let Some(position) = position {
+                            *position = Some(Winner::Message(all_messages.len()));
+                        }
+                        all_messages.push(message);
                     }
                 }
                 if let Some(thread) = owned_thread {
@@ -4617,16 +4651,16 @@ fn parse_all_messages_streaming<S: MessageSink>(
             &mut all_messages,
         )
     };
-    // Only model reports can discard out-of-window rows here. Graphs may
-    // still need historical pricing warnings, and recovery needs every row.
-    let model_window = codex_report_window.filter(|_| sink.streams_codex_usage());
     let magpie_attributed = if check_magpie {
         sessions::magpie::attribute_codex_responses(
             home_dir,
             use_env_roots,
             &mut all_messages,
             &opencodex_claims,
-            model_window,
+            model_window.map(|window| sessions::magpie::Report {
+                window,
+                historical: &historical,
+            }),
         )
     } else {
         0
@@ -24385,6 +24419,22 @@ mod tests {
             assert_eq!(scan()[0].model_id, "group/auto");
         }
         std::fs::write(&ledger, format!("{row}\n")).unwrap();
+        // A different session on a previous day can veto today's response.
+        // A conflicting replay of that earlier turn then revokes its veto.
+        let older = transcript
+            .replace(r#""session""#, r#""older""#)
+            .replace("2026-10-01", "2026-09-30");
+        let earlier = sessions.join("earlier.jsonl");
+        let replay = sessions.join("replay.jsonl");
+        std::fs::write(&earlier, &older).unwrap();
+        assert_eq!(reported_model(true), "group/auto");
+        std::fs::write(&replay, &older).unwrap();
+        assert_eq!(reported_model(true), "group/auto");
+        std::fs::write(&replay, older.replace("resp-ok", "resp-no")).unwrap();
+        assert_eq!(reported_model(true), "gpt-fixture");
+        std::fs::remove_file(earlier).unwrap();
+        std::fs::remove_file(replay).unwrap();
+
         let copy = sessions.join("copy.jsonl");
         std::fs::write(&copy, transcript).unwrap();
         assert_eq!(scan().len(), 1);
