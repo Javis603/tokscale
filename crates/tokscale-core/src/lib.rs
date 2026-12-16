@@ -4617,16 +4617,23 @@ fn parse_all_messages_streaming<S: MessageSink>(
             &mut all_messages,
         )
     };
+    // Only model reports can discard out-of-window rows here. Graphs may
+    // still need historical pricing warnings, and recovery needs every row.
+    let model_window = codex_report_window.filter(|_| sink.streams_codex_usage());
     let magpie_attributed = if check_magpie {
         sessions::magpie::attribute_codex_responses(
             home_dir,
             use_env_roots,
             &mut all_messages,
             &opencodex_claims,
+            model_window,
         )
     } else {
         0
     };
+    if let Some(window) = model_window {
+        all_messages.retain(|message| window.matches(message));
+    }
     if opencodex_attributed + magpie_attributed > 0 {
         apply_pricing_to_messages(&mut all_messages, pricing);
     }
@@ -11313,7 +11320,8 @@ fn attribute_codex_responses(
 ) -> usize {
     let (attributed, claims) =
         sessions::opencodex::attribute_codex_messages_with_claims(home, use_env_roots, messages);
-    attributed + sessions::magpie::attribute_codex_responses(home, use_env_roots, messages, &claims)
+    attributed
+        + sessions::magpie::attribute_codex_responses(home, use_env_roots, messages, &claims, None)
 }
 
 fn reconcile_omp_responses(
@@ -24329,13 +24337,19 @@ mod tests {
         std::fs::write(&ledger, format!("{row}\n")).unwrap();
         // Streaming totals must wait for the ledger and all competing copies.
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let reported_model = || {
+        let reported_model = |bounded: bool| {
             let report = runtime
                 .block_on(super::get_model_report_v2(ReportOptions {
                     home_dir: Some(home.to_owned()),
                     use_env_roots: false,
                     clients: Some(clients.clone()),
                     group_by: GroupBy::ClientSession,
+                    since: bounded.then(|| "2026-10-01".to_owned()),
+                    until: bounded.then(|| "2026-10-01".to_owned()),
+                    scanner_settings: crate::scanner::ScannerSettings {
+                        bucket_timezone: Some("Asia/Hong_Kong".to_owned()),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 }))
                 .unwrap()
@@ -24343,7 +24357,8 @@ mod tests {
             assert_eq!(report.entries.len(), 1);
             report.entries[0].model.clone()
         };
-        assert_eq!(reported_model(), "gpt-fixture");
+        assert_eq!(reported_model(false), "gpt-fixture");
+        assert_eq!(reported_model(true), "gpt-fixture");
         let warm = scan();
         assert_eq!(warm.len(), 1);
         assert_eq!(warm[0].tokens.total(), 540);
@@ -24377,7 +24392,8 @@ mod tests {
         let conflict = scan();
         assert_eq!(conflict.len(), 1);
         assert_eq!(conflict[0].model_id, "group/auto");
-        assert_eq!(reported_model(), "group/auto");
+        assert_eq!(reported_model(false), "group/auto");
+        assert_eq!(reported_model(true), "group/auto");
         assert_eq!(conflict[0].tokens.total(), 540);
     }
 
