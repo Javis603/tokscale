@@ -2276,12 +2276,11 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
         // and extension logs through the shared `tencent_buddy` module.
         // CodeBuddy v6 carries fork identities across source-cache hits.
         // v7 also retains project/IDE settlement evidence.
-        // v8 excludes inclusive cache writes from CodeBuddy's ordinary input.
-        // WorkBuddy's JSONL copy detection has its own cache version.
-        // v4 adds copy keys, v5 preserves keys from overlapped records.
+        // WorkBuddy v4 adds copy keys, v5 preserves keys from overlapped records.
+        // Both clients exclude inclusive cache writes from ordinary input in v8.
         name: "tencent buddy",
         base: crate::sessions::tencent_buddy::TENCENT_BUDDY_PARSER_BASE_VERSION,
-        members: &[(ClientId::CodeBuddy, 3), (ClientId::WorkBuddy, 2)],
+        members: &[(ClientId::CodeBuddy, 3), (ClientId::WorkBuddy, 3)],
     },
     SharedParserFamily {
         // Codebuff and Freebuff read the same `chat-messages.json` shape;
@@ -9496,6 +9495,55 @@ mod tests {
         }
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn workbuddy_reparses_inclusive_cache_writes_from_v5() {
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(home.path());
+        let path = home.path().join(".workbuddy/projects/demo/session.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let row = serde_json::json!({
+            "type": "function_call", "timestamp": 1720000000000_i64,
+            "providerData": {"messageId": "call", "model": "demo", "rawUsage": {
+                "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                "prompt_cache_hit_tokens": 40, "prompt_cache_write_tokens": 10
+            }}
+        });
+        fs::write(&path, row.to_string()).unwrap();
+        let current = CacheIdentity::for_client(ClientId::WorkBuddy);
+        let old = CacheIdentity {
+            parser_version: 5,
+            ..current
+        };
+        let mut stale = crate::sessions::workbuddy::parse_workbuddy_file(&path);
+        stale[0].tokens.input = 60; // v5 removed the read but counted the write twice.
+        let entry = CachedSourceEntry::new(
+            old,
+            &path,
+            SourceFingerprint::from_path(&path).unwrap(),
+            stale,
+            Vec::new(),
+            None,
+        );
+        let shard = cache_shard_path(current, &path);
+        ensure_cache_dir(shard.parent().unwrap()).unwrap();
+        write_shard_with_limit(&shard, old, &[entry], MAX_CACHE_SHARD_BYTES).unwrap();
+
+        for _ in 0..2 {
+            let rows = crate::parse_all_messages_with_pricing_with_env_strategy(
+                home.path().to_str().unwrap(),
+                &["workbuddy".to_string()],
+                None,
+                false,
+                &crate::scanner::ScannerSettings::default(),
+            );
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].tokens.input, 50);
+            assert_eq!(rows[0].tokens.cache_write, 10);
+            assert_eq!(rows[0].tokens.total(), 120);
+        }
+    }
+
     /// Successive parser changes each need their own version. #1285 took v2
     /// for the compressed-archive decode. #1278 then needed v3, not a reuse of
     /// 2: a warm v2 cache carries neither the dedup keys nor the reasoning
@@ -10167,7 +10215,7 @@ mod tests {
     #[test]
     fn test_tencent_buddy_parser_version_invalidates_previous_entries() {
         assert_eq!(parser_version(ClientId::CodeBuddy), 8);
-        assert_eq!(parser_version(ClientId::WorkBuddy), 7);
+        assert_eq!(parser_version(ClientId::WorkBuddy), 8);
     }
 
     #[test]
@@ -12953,7 +13001,7 @@ mod tests {
             ),
             (
                 "tencent buddy",
-                &[(ClientId::CodeBuddy, 3), (ClientId::WorkBuddy, 2)],
+                &[(ClientId::CodeBuddy, 3), (ClientId::WorkBuddy, 3)],
             ),
             (
                 "codebuff chat",

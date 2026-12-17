@@ -160,7 +160,7 @@ impl BuddyUsage {
         ))
     }
 
-    fn to_breakdown(&self, client: &str) -> Option<TokenBreakdown> {
+    fn to_breakdown(&self) -> Option<TokenBreakdown> {
         let cache_read = first_positive(&[
             self.cache_read_input_tokens,
             self.cache_read_input_tokens_camel,
@@ -184,7 +184,7 @@ impl BuddyUsage {
             self.completion_thinking_tokens_camel,
             self.reasoning_tokens,
         ]);
-        let input = self.input_exclusive(client, cache_read, cache_write, reasoning, output);
+        let input = self.input_exclusive(cache_read, cache_write, reasoning, output);
         let tokens = TokenBreakdown {
             input: input.max(0),
             output,
@@ -203,7 +203,6 @@ impl BuddyUsage {
     /// reported total proves they include the cache buckets.
     fn input_exclusive(
         &self,
-        client: &str,
         cache_read: i64,
         cache_write: i64,
         reasoning: i64,
@@ -238,7 +237,7 @@ impl BuddyUsage {
         } else {
             input
         };
-        if client == "codebuddy" && cache_write > 0 {
+        if cache_write > 0 {
             // Inconsistent buckets cannot justify another subtraction.
             self.inclusive_usage(cache_read, cache_write)
                 .map_or(ordinary, |(_, _, miss)| miss)
@@ -447,7 +446,7 @@ pub(crate) fn parse_jsonl_file(
                     .as_ref()
                     .and_then(|provider| provider.raw_usage.as_ref())
             });
-        let Some(tokens) = usage.and_then(|u| u.to_breakdown(client)) else {
+        let Some(tokens) = usage.and_then(BuddyUsage::to_breakdown) else {
             return;
         };
 
@@ -708,7 +707,7 @@ pub(crate) fn parse_extension_log_file(
             Ok(usage) => usage,
             Err(_) => return,
         };
-        let Some(tokens) = usage.to_breakdown(client) else {
+        let Some(tokens) = usage.to_breakdown() else {
             return;
         };
 
@@ -950,24 +949,23 @@ mod tests {
     }
 
     #[test]
-    fn codebuddy_subtracts_inclusive_writes_with_or_without_reads() {
+    fn subtracts_inclusive_writes_with_or_without_reads() {
         for (read, write, miss) in [(40, 10, 50), (0, 10, 90), (40, 60, 0)] {
             let usage: BuddyUsage = serde_json::from_value(serde_json::json!({
                 "inputTokens": 100, "outputTokens": 20, "totalTokens": 120,
                 "cacheTokens": read, "cachedWriteTokens": write
             }))
             .unwrap();
-            let tokens = usage.to_breakdown("codebuddy").unwrap();
+            let tokens = usage.to_breakdown().unwrap();
             assert_eq!(tokens.input, miss);
             assert_eq!(tokens.cache_read, read);
             assert_eq!(tokens.cache_write, write);
             assert_eq!(tokens.total(), 120);
-            assert_eq!(usage.to_breakdown("workbuddy").unwrap().input, 100 - read);
         }
     }
 
     #[test]
-    fn codebuddy_requires_consistent_totals_before_subtracting_writes() {
+    fn requires_consistent_totals_before_subtracting_writes() {
         let raw = serde_json::json!({
             "input_tokens": 50, "output_tokens": 20,
             "cache_read_input_tokens": 40, "cache_creation_input_tokens": 10
@@ -975,7 +973,7 @@ mod tests {
         let input = |row| {
             serde_json::from_value::<BuddyUsage>(row)
                 .unwrap()
-                .to_breakdown("codebuddy")
+                .to_breakdown()
                 .unwrap()
                 .input
         };
