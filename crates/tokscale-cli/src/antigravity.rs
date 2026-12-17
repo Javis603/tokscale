@@ -4083,10 +4083,15 @@ fn is_missing_trajectory_message(message: &str) -> bool {
 }
 
 fn rpc_status_error(method: &str, status: u16, body: &str, https: bool) -> anyhow::Error {
-    let message = format!(
-        "Antigravity {}RPC {method} failed with status {status}: {body}",
+    let prefix = format!(
+        "Antigravity {}RPC {method} failed with status {status}",
         if https { "HTTPS " } else { "" }
     );
+    let message = if !https || body.trim().is_empty() {
+        prefix
+    } else {
+        format!("{prefix}: {body}")
+    };
     if method == "GetCascadeTrajectoryGeneratorMetadata" && status == 404 {
         if let Ok(response) = serde_json::from_str::<Value>(body) {
             if response.get("code").and_then(Value::as_str) == Some("not_found")
