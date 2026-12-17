@@ -56,6 +56,7 @@ impl From<TimingMessage> for UnifiedMessage {
             parent_session_id: message.parent_session_id.map(Into::into),
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
+            grok_snapshot_updated_at: None,
             billing_identity: crate::sessions::BillingIdentity::Unknown,
             pricing_model_id: None,
             estimate_status: crate::sessions::EstimateStatus::Unpriced,
@@ -96,6 +97,7 @@ impl From<TimingEntry> for CachedSourceEntry {
             micode_metadata: None,
             claude_checkpoint: None,
             billing_identity_generation: 0,
+            droid_checkpoint: None,
         }
     }
 }
@@ -158,6 +160,7 @@ impl From<BillingMessage> for UnifiedMessage {
             billing_identity: message.billing_identity,
             pricing_model_id: message.pricing_model_id.map(Into::into),
             estimate_status: message.estimate_status,
+            grok_snapshot_updated_at: None,
             copilot_context: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
@@ -196,6 +199,7 @@ impl From<BillingEntry> for CachedSourceEntry {
             micode_metadata: None,
             claude_checkpoint: None,
             billing_identity_generation: entry.billing_identity_generation,
+            droid_checkpoint: None,
         }
     }
 }

@@ -2890,7 +2890,6 @@ fn legacy_rpc_request(
         method,
         body,
         rpc_timeout_for_deadline(deadline)?,
-        max_rpc_body_bytes(),
     ) {
         Ok((mut reader, status)) => {
             // Once the peer speaks HTTP, neither an application error nor an
@@ -3412,7 +3411,6 @@ fn read_plain_http_rpc_body(reader: &mut BufReader<TcpStream>) -> Result<String>
     }
 }
 
-
 // Check the server side of this connected socket before writing any bytes.
 fn peer_ownership_query(pid: &str) -> (&'static str, Vec<&str>) {
     #[cfg(not(target_os = "windows"))]
@@ -3803,7 +3801,6 @@ fn parse_chunk_size_line(size_line: &str) -> Result<usize> {
         .with_context(|| format!("Invalid chunk size line: {trimmed}"))
 }
 
-
 fn normalize_trajectory_summaries(response: &Value, fingerprint: &str) -> Vec<TrajectorySummary> {
     let items: Vec<Value> = if let Some(array) = response
         .get("trajectorySummaries")
@@ -4086,10 +4083,15 @@ fn is_missing_trajectory_message(message: &str) -> bool {
 }
 
 fn rpc_status_error(method: &str, status: u16, body: &str, https: bool) -> anyhow::Error {
-    let message = format!(
-        "Antigravity {}RPC {method} failed with status {status}: {body}",
+    let prefix = format!(
+        "Antigravity {}RPC {method} failed with status {status}",
         if https { "HTTPS " } else { "" }
     );
+    let message = if !https || body.trim().is_empty() {
+        prefix
+    } else {
+        format!("{prefix}: {body}")
+    };
     if method == "GetCascadeTrajectoryGeneratorMetadata" && status == 404 {
         if let Ok(response) = serde_json::from_str::<Value>(body) {
             if response.get("code").and_then(Value::as_str) == Some("not_found")
@@ -6380,6 +6382,7 @@ mod tests {
         let connection = AntigravityConnection {
             pid: std::process::id(),
             port,
+            verify_peer: false,
             csrf_token: String::new(),
             fingerprint: format!("http-status-fixture:{port}"),
         };

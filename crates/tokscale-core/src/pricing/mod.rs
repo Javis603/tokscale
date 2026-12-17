@@ -3979,10 +3979,10 @@ mod incomplete_pricing_warning_tests {
         assert_eq!(display_model_id("private/models/local-model"), None);
         assert_eq!(display_model_id("C:relative-path"), None);
     }
+}
 
 static INCOMPLETE_PRICING_WARNING: std::sync::Once = std::sync::Once::new();
 
 pub(crate) fn incomplete_pricing_warned() -> bool {
     INCOMPLETE_PRICING_WARNING.is_completed()
-}
 }

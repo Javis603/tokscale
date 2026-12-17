@@ -1177,11 +1177,17 @@ fn orca_app_data_dirs(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
             data_dirs.push(root);
         }
     }
+    dedup_dbs_by_canonical_path(data_dirs)
+}
 
+pub(crate) const ORCA_ANTIGRAVITY_SESSION_CONTAINERS: [&str; 2] =
+    ["agy-sessions", "antigravity-chat"];
+
+fn orca_conversation_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for dir in dedup_dbs_by_canonical_path(data_dirs) {
+    for orca_dir in orca_app_data_dirs(home_dir, use_env_roots) {
         for container in ORCA_ANTIGRAVITY_SESSION_CONTAINERS {
-            let Ok(entries) = std::fs::read_dir(dir.join(container)) else {
+            let Ok(entries) = std::fs::read_dir(orca_dir.join(container)) else {
                 continue;
             };
             for agent in entries.flatten() {
