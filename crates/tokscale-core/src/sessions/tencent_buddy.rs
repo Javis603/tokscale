@@ -70,6 +70,11 @@ struct BuddyProviderData {
     message_id: Option<String>,
     #[serde(rename = "traceId")]
     trace_id: Option<String>,
+    // Ignore unexpected field types for copy matching without rejecting usage.
+    #[serde(rename = "conversationRequestId")]
+    request_id: Option<serde_json::Value>,
+    #[serde(rename = "stepSeq")]
+    step: Option<serde_json::Value>,
     usage: Option<BuddyUsage>,
     #[serde(rename = "rawUsage")]
     raw_usage: Option<BuddyUsage>,
@@ -215,24 +220,118 @@ fn first_positive(values: &[Option<i64>]) -> i64 {
 }
 
 const WORKBUDDY_COPY_PREFIX: &str = "workbuddy-copy:";
+const CODEBUDDY_COPY_PREFIX: &str = "codebuddy-copy:";
+const CODEBUDDY_ORIGINAL_PREFIX: &str = "codebuddy-original:";
 
-pub(crate) fn split_workbuddy_dedup_key(key: &str) -> (&str, &str) {
+fn is_original_codebuddy_event(key: &str) -> bool {
+    key.starts_with(CODEBUDDY_ORIGINAL_PREFIX)
+}
+
+// Some overlapping exports split cache writes out of ordinary input.
+// Prefer that breakdown only when the accounting envelope agrees.
+fn has_better_split(a: &UnifiedMessage, b: &UnifiedMessage) -> bool {
+    a.client == "codebuddy"
+        && a.timestamp == b.timestamp
+        && a.model_id == b.model_id
+        && a.tokens.cache_write > 0
+        && b.tokens.cache_write == 0
+        && a.tokens.cache_read == b.tokens.cache_read
+        && a.tokens.output == b.tokens.output
+        && a.tokens.reasoning == b.tokens.reasoning
+        && a.tokens.total() == b.tokens.total()
+}
+
+pub(crate) fn prefer_later_row(earlier: &UnifiedMessage, later: &UnifiedMessage) -> bool {
+    if earlier.client == "workbuddy" {
+        return later.tokens.total() > earlier.tokens.total();
+    }
+    if has_better_split(later, earlier) {
+        return true;
+    }
+    if earlier.session_id == later.session_id || has_better_split(earlier, later) {
+        return false;
+    }
+    let original = |m: &UnifiedMessage| {
+        m.dedup_key
+            .as_deref()
+            .is_some_and(is_original_codebuddy_event)
+    };
+    original(later) && !original(earlier)
+}
+
+pub(crate) fn split_buddy_dedup_key(key: &str) -> (&str, &str) {
     key.strip_prefix(WORKBUDDY_COPY_PREFIX)
+        .or_else(|| key.strip_prefix(CODEBUDDY_COPY_PREFIX))
+        .or_else(|| key.strip_prefix(CODEBUDDY_ORIGINAL_PREFIX))
         .and_then(|key| key.split_once('\0'))
         .map_or((key, ""), |(copies, session)| (session, copies))
 }
 
-fn merge_workbuddy_copy_keys(existing_key: String, incoming_key: String) -> String {
-    let (_, existing) = split_workbuddy_dedup_key(&existing_key);
-    let (session, incoming) = split_workbuddy_dedup_key(&incoming_key);
+fn merge_buddy_copy_keys(existing_key: String, incoming_key: String) -> String {
+    let (_, existing) = split_buddy_dedup_key(&existing_key);
+    let (session, incoming) = split_buddy_dedup_key(&incoming_key);
     if existing.is_empty() {
         incoming_key
-    } else if incoming.is_empty() || existing.lines().any(|key| key == incoming) {
+    } else if incoming.is_empty() {
         existing_key
+    } else if existing.lines().any(|key| key == incoming) {
+        if is_original_codebuddy_event(&incoming_key) && !is_original_codebuddy_event(&existing_key)
+        {
+            format!("{CODEBUDDY_ORIGINAL_PREFIX}{existing}\0{session}")
+        } else {
+            existing_key
+        }
     } else {
         // The quoted IDs escape newlines, leaving the separator unambiguous.
-        format!("{WORKBUDDY_COPY_PREFIX}{existing}\n{incoming}\0{session}")
+        let prefix = if existing_key.starts_with(WORKBUDDY_COPY_PREFIX) {
+            WORKBUDDY_COPY_PREFIX
+        } else if is_original_codebuddy_event(&existing_key)
+            || is_original_codebuddy_event(&incoming_key)
+        {
+            CODEBUDDY_ORIGINAL_PREFIX
+        } else {
+            CODEBUDDY_COPY_PREFIX
+        };
+        format!("{prefix}{existing}\n{incoming}\0{session}")
     }
+}
+
+/// Forks regenerate local event and session IDs, but retain the provider call.
+/// A missing native timestamp must never be replaced by the file's mtime here.
+fn codebuddy_copy_key(
+    provider: &BuddyProviderData,
+    event: Option<&str>,
+    at: i64,
+    message: &UnifiedMessage,
+    session_key: &str,
+) -> Option<String> {
+    let id = provider.message_id.as_deref()?;
+    let trace = provider.trace_id.as_deref()?;
+    let request = provider.request_id.as_ref()?.as_str()?;
+    if at <= 0 || [id, trace, request].iter().any(|s| s.trim().is_empty()) {
+        return None;
+    }
+    let step = match &provider.step {
+        Some(value) => Some(value.as_u64()?),
+        None => None,
+    };
+    // Observed forks replace time-ordered UUIDv7 events with UUIDv4 IDs.
+    // This is a tie-breaker only, never evidence of a duplicate.
+    let prefix = if event.is_some_and(|id| id.len() == 36 && id.get(13..15) == Some("-7")) {
+        CODEBUDDY_ORIGINAL_PREFIX
+    } else {
+        CODEBUDDY_COPY_PREFIX
+    };
+    let t = &message.tokens;
+    Some(format!(
+        "{prefix}{id:?}:{trace:?}:{request:?}:{step:?}:{at}:{:?}:{}:{}:{}:{}:{}\0{session_key}",
+        message.model_id.as_str(),
+        t.input,
+        t.output,
+        t.cache_read,
+        t.cache_write,
+        t.reasoning,
+    ))
 }
 
 pub(crate) fn parse_jsonl_file(
@@ -343,8 +442,7 @@ pub(crate) fn parse_jsonl_file(
             .or_else(|| provider_data.and_then(|provider| provider.trace_id.as_deref()))
             .or(item.id.as_deref())
             .map(|key| format!("{client}:{session_id}:{key}"));
-        // Copies retain these three fields. Carry both keys so overlapping
-        // files for the same session still fold by provider message.
+        // Carry both keys so overlapping files still fold by provider message.
         message.dedup_key = match (
             client,
             provider_message_id,
@@ -359,16 +457,20 @@ pub(crate) fn parse_jsonl_file(
                     "{WORKBUDDY_COPY_PREFIX}{at}:{provider_id:?}:{event_id:?}\0{session_key}"
                 ))
             }
+            ("codebuddy", Some(_), event, Some(at), Some(session_key)) => provider_data
+                .and_then(|provider| codebuddy_copy_key(provider, event, at, &message, session_key))
+                .or_else(|| dedup_key.clone()),
             _ => dedup_key.clone(),
         };
 
         if let Some(key) = dedup_key {
             if let Some(existing_index) = keyed_indices.get(&key).copied() {
                 let existing = &mut messages[existing_index];
-                let replace = message.tokens.total() >= existing.tokens.total();
-                if client == "workbuddy" {
-                    // Either row's event ID can match a copy in another file.
-                    let merged_key = merge_workbuddy_copy_keys(
+                let replace = message.tokens.total() >= existing.tokens.total()
+                    && !has_better_split(existing, &message);
+                if matches!(client, "workbuddy" | "codebuddy") {
+                    // Either row can match a copy in another file.
+                    let merged_key = merge_buddy_copy_keys(
                         existing.dedup_key.take().unwrap(),
                         message.dedup_key.take().unwrap(),
                     );
