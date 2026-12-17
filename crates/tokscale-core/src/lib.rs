@@ -6770,7 +6770,8 @@ fn partition_workbuddy_paths(paths: &[PathBuf]) -> (Vec<&PathBuf>, Vec<&PathBuf>
         .partition(|path| sessions::workbuddy::is_detailed_workbuddy_source(path))
 }
 
-fn merge_buddy_transcripts(detailed_messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
+fn merge_buddy_transcripts(mut detailed_messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
+    let settlements = sessions::codebuddy::take_settlements(&mut detailed_messages);
     // A row may connect a same-session overlap to a copy in another file.
     // Group all its keys before dropping any row, including on cache hits.
     let mut parents: Vec<_> = (0..detailed_messages.len()).collect();
@@ -6802,6 +6803,7 @@ fn merge_buddy_transcripts(detailed_messages: Vec<UnifiedMessage>) -> Vec<Unifie
             }
         }
     }
+    sessions::codebuddy::reconcile_settlements(&detailed_messages, settlements, &mut parents);
     detailed_messages
         .into_iter()
         .enumerate()

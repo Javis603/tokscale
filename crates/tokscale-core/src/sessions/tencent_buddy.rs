@@ -120,6 +120,39 @@ struct BuddyUsage {
 }
 
 impl BuddyUsage {
+    /// Both CodeBuddy sources report the same inclusive prompt and total, even
+    /// when only one splits out cache misses or reasoning. Never compare a
+    /// normalized project total with an extension's exclusive input count.
+    fn settlement_key(&self, trace: &str, tokens: &TokenBreakdown) -> Option<String> {
+        let input = self
+            .input_tokens
+            .or(self.input_tokens_camel)
+            .or(self.prompt_tokens)?;
+        let output = self
+            .output_tokens
+            .or(self.output_tokens_camel)
+            .or(self.completion_tokens)?;
+        let total = self.total_tokens.or(self.total_tokens_camel)?;
+        let miss = input
+            .checked_sub(tokens.cache_read)?
+            .checked_sub(tokens.cache_write)?;
+        if trace.trim().is_empty()
+            || miss < 0
+            || output < 0
+            || input.checked_add(output)? != total
+            || self
+                .cached_miss_tokens
+                .or(self.cache_miss_tokens)
+                .is_some_and(|n| n != miss)
+        {
+            return None;
+        }
+        Some(format!(
+            "{trace:?}:{input}:{output}:{}:{}",
+            tokens.cache_read, tokens.cache_write
+        ))
+    }
+
     fn to_breakdown(&self) -> Option<TokenBreakdown> {
         let cache_read = first_positive(&[
             self.cache_read_input_tokens,
@@ -341,6 +374,7 @@ pub(crate) fn parse_jsonl_file(
         .to_string();
     let fallback_timestamp = super::utils::file_modified_timestamp_ms(path);
     let mut keyed_indices: HashMap<String, usize> = HashMap::new();
+    let mut settlements: Vec<Option<String>> = Vec::new();
     let mut messages: Vec<UnifiedMessage> = Vec::new();
     // Indices of the usage rows produced since the current user turn started.
     // `turn-metrics` closes the turn; its duration is spread over these rows.
@@ -458,6 +492,13 @@ pub(crate) fn parse_jsonl_file(
             _ => dedup_key.clone(),
         };
 
+        let settlement = if client == "codebuddy" && item.timestamp.is_some_and(|at| at > 0) {
+            provider_data
+                .and_then(|p| p.trace_id.as_deref())
+                .and_then(|trace| usage?.settlement_key(trace, &message.tokens))
+        } else {
+            None
+        };
         if let Some(key) = dedup_key {
             if let Some(existing_index) = keyed_indices.get(&key).copied() {
                 let existing = &mut messages[existing_index];
@@ -476,6 +517,19 @@ pub(crate) fn parse_jsonl_file(
                     };
                     winner.dedup_key = Some(merged_key);
                 }
+                if client == "codebuddy" {
+                    let same_call = existing.timestamp == message.timestamp
+                        && existing.model_id == message.model_id
+                        && (existing.tokens == message.tokens
+                            || has_better_split(existing, &message)
+                            || has_better_split(&message, existing));
+                    let evidence = &mut settlements[existing_index];
+                    if replace && (!same_call || settlement.is_some())
+                        || same_call && evidence.is_none()
+                    {
+                        *evidence = settlement;
+                    }
+                }
                 if replace {
                     *existing = message;
                 }
@@ -484,10 +538,19 @@ pub(crate) fn parse_jsonl_file(
             keyed_indices.insert(key, messages.len());
         }
 
+        if client == "codebuddy" {
+            settlements.push(settlement);
+        }
         turn_indices.push(messages.len());
         messages.push(message);
     });
 
+    // Attach evidence only after overlapping transcript rows have been folded.
+    for (message, signature) in messages.iter_mut().zip(settlements) {
+        if let Some(signature) = signature {
+            super::codebuddy::mark_settlement(message, &signature, false);
+        }
+    }
     messages
 }
 
@@ -681,6 +744,13 @@ pub(crate) fn parse_extension_log_file(
             message.tokens.cache_write,
             message.tokens.reasoning
         ));
+
+        // The file mtime fallback can date a row, but cannot identify a call.
+        if client == "codebuddy" && parsed_settled_at.is_some_and(|t| t > 0) {
+            if let Some(signature) = usage.settlement_key(&agent_id, &message.tokens) {
+                super::codebuddy::mark_settlement(&mut message, &signature, true);
+            }
+        }
 
         if let Some(workspace_key) = workspace_from_log_path(path) {
             let workspace_label = workspace_label_from_key(&workspace_key);
