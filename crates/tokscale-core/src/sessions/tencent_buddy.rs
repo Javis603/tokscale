@@ -67,6 +67,11 @@ struct BuddyProviderData {
     message_id: Option<String>,
     #[serde(rename = "traceId")]
     trace_id: Option<String>,
+    // Ignore unexpected field types for copy matching without rejecting usage.
+    #[serde(rename = "conversationRequestId")]
+    request_id: Option<serde_json::Value>,
+    #[serde(rename = "stepSeq")]
+    step: Option<serde_json::Value>,
     usage: Option<BuddyUsage>,
     #[serde(rename = "rawUsage")]
     raw_usage: Option<BuddyUsage>,
@@ -115,6 +120,43 @@ struct BuddyUsage {
 }
 
 impl BuddyUsage {
+    /// Recover (prompt, output, uncached input) only when the raw total
+    /// confirms that both cache buckets are part of the prompt.
+    fn inclusive_usage(&self, read: i64, write: i64) -> Option<(i64, i64, i64)> {
+        let input = self
+            .input_tokens
+            .or(self.input_tokens_camel)
+            .or(self.prompt_tokens)?;
+        let output = self
+            .output_tokens
+            .or(self.output_tokens_camel)
+            .or(self.completion_tokens)?;
+        let total = self.total_tokens.or(self.total_tokens_camel)?;
+        let miss = input.checked_sub(read)?.checked_sub(write)?;
+        if miss < 0
+            || output < 0
+            || input.checked_add(output)? != total
+            || self
+                .cached_miss_tokens
+                .or(self.cache_miss_tokens)
+                .is_some_and(|n| n != miss)
+        {
+            return None;
+        }
+        Some((input, output, miss))
+    }
+
+    fn settlement_key(&self, trace: &str, tokens: &TokenBreakdown) -> Option<String> {
+        if trace.trim().is_empty() {
+            return None;
+        }
+        let (input, output, _) = self.inclusive_usage(tokens.cache_read, tokens.cache_write)?;
+        Some(format!(
+            "{trace:?}:{input}:{output}:{}:{}",
+            tokens.cache_read, tokens.cache_write
+        ))
+    }
+
     fn to_breakdown(&self) -> Option<TokenBreakdown> {
         let cache_read = first_positive(&[
             self.cache_read_input_tokens,
@@ -182,10 +224,20 @@ impl BuddyUsage {
             .saturating_add(cache_read)
             .saturating_add(cache_write)
             .saturating_add(reasoning);
-        if cache_read > 0 && total.max(0) == inclusive_total && inclusive_total != exclusive_total {
+        let ordinary = if cache_read > 0
+            && total.max(0) == inclusive_total
+            && inclusive_total != exclusive_total
+        {
             input.saturating_sub(cache_read)
         } else {
             input
+        };
+        if cache_write > 0 {
+            // Inconsistent buckets cannot justify another subtraction.
+            self.inclusive_usage(cache_read, cache_write)
+                .map_or(ordinary.max(0), |(_, _, miss)| miss)
+        } else {
+            ordinary
         }
     }
 }
@@ -210,24 +262,118 @@ fn first_positive(values: &[Option<i64>]) -> i64 {
 }
 
 const WORKBUDDY_COPY_PREFIX: &str = "workbuddy-copy:";
+const CODEBUDDY_COPY_PREFIX: &str = "codebuddy-copy:";
+const CODEBUDDY_ORIGINAL_PREFIX: &str = "codebuddy-original:";
 
-pub(crate) fn split_workbuddy_dedup_key(key: &str) -> (&str, &str) {
+fn is_original_codebuddy_event(key: &str) -> bool {
+    key.starts_with(CODEBUDDY_ORIGINAL_PREFIX)
+}
+
+// Some overlapping exports split cache writes out of ordinary input.
+// Prefer that breakdown only when the accounting envelope agrees.
+fn has_better_split(a: &UnifiedMessage, b: &UnifiedMessage) -> bool {
+    a.client == "codebuddy"
+        && a.timestamp == b.timestamp
+        && a.model_id == b.model_id
+        && a.tokens.cache_write > 0
+        && b.tokens.cache_write == 0
+        && a.tokens.cache_read == b.tokens.cache_read
+        && a.tokens.output == b.tokens.output
+        && a.tokens.reasoning == b.tokens.reasoning
+        && a.tokens.total() == b.tokens.total()
+}
+
+pub(crate) fn prefer_later_row(earlier: &UnifiedMessage, later: &UnifiedMessage) -> bool {
+    if earlier.client == "workbuddy" {
+        return later.tokens.total() > earlier.tokens.total();
+    }
+    if has_better_split(later, earlier) {
+        return true;
+    }
+    if earlier.session_id == later.session_id || has_better_split(earlier, later) {
+        return false;
+    }
+    let original = |m: &UnifiedMessage| {
+        m.dedup_key
+            .as_deref()
+            .is_some_and(is_original_codebuddy_event)
+    };
+    original(later) && !original(earlier)
+}
+
+pub(crate) fn split_buddy_dedup_key(key: &str) -> (&str, &str) {
     key.strip_prefix(WORKBUDDY_COPY_PREFIX)
+        .or_else(|| key.strip_prefix(CODEBUDDY_COPY_PREFIX))
+        .or_else(|| key.strip_prefix(CODEBUDDY_ORIGINAL_PREFIX))
         .and_then(|key| key.split_once('\0'))
         .map_or((key, ""), |(copies, session)| (session, copies))
 }
 
-fn merge_workbuddy_copy_keys(existing_key: String, incoming_key: String) -> String {
-    let (_, existing) = split_workbuddy_dedup_key(&existing_key);
-    let (session, incoming) = split_workbuddy_dedup_key(&incoming_key);
+fn merge_buddy_copy_keys(existing_key: String, incoming_key: String) -> String {
+    let (_, existing) = split_buddy_dedup_key(&existing_key);
+    let (session, incoming) = split_buddy_dedup_key(&incoming_key);
     if existing.is_empty() {
         incoming_key
-    } else if incoming.is_empty() || existing.lines().any(|key| key == incoming) {
+    } else if incoming.is_empty() {
         existing_key
+    } else if existing.lines().any(|key| key == incoming) {
+        if is_original_codebuddy_event(&incoming_key) && !is_original_codebuddy_event(&existing_key)
+        {
+            format!("{CODEBUDDY_ORIGINAL_PREFIX}{existing}\0{session}")
+        } else {
+            existing_key
+        }
     } else {
         // The quoted IDs escape newlines, leaving the separator unambiguous.
-        format!("{WORKBUDDY_COPY_PREFIX}{existing}\n{incoming}\0{session}")
+        let prefix = if existing_key.starts_with(WORKBUDDY_COPY_PREFIX) {
+            WORKBUDDY_COPY_PREFIX
+        } else if is_original_codebuddy_event(&existing_key)
+            || is_original_codebuddy_event(&incoming_key)
+        {
+            CODEBUDDY_ORIGINAL_PREFIX
+        } else {
+            CODEBUDDY_COPY_PREFIX
+        };
+        format!("{prefix}{existing}\n{incoming}\0{session}")
     }
+}
+
+/// Forks regenerate local event and session IDs, but retain the provider call.
+/// A missing native timestamp must never be replaced by the file's mtime here.
+fn codebuddy_copy_key(
+    provider: &BuddyProviderData,
+    event: Option<&str>,
+    at: i64,
+    message: &UnifiedMessage,
+    session_key: &str,
+) -> Option<String> {
+    let id = provider.message_id.as_deref()?;
+    let trace = provider.trace_id.as_deref()?;
+    let request = provider.request_id.as_ref()?.as_str()?;
+    if at <= 0 || [id, trace, request].iter().any(|s| s.trim().is_empty()) {
+        return None;
+    }
+    let step = match &provider.step {
+        Some(value) => Some(value.as_u64()?),
+        None => None,
+    };
+    // Observed forks replace time-ordered UUIDv7 events with UUIDv4 IDs.
+    // This is a tie-breaker only, never evidence of a duplicate.
+    let prefix = if event.is_some_and(|id| id.len() == 36 && id.get(13..15) == Some("-7")) {
+        CODEBUDDY_ORIGINAL_PREFIX
+    } else {
+        CODEBUDDY_COPY_PREFIX
+    };
+    let t = &message.tokens;
+    Some(format!(
+        "{prefix}{id:?}:{trace:?}:{request:?}:{step:?}:{at}:{:?}:{}:{}:{}:{}:{}\0{session_key}",
+        message.model_id.as_str(),
+        t.input,
+        t.output,
+        t.cache_read,
+        t.cache_write,
+        t.reasoning,
+    ))
 }
 
 pub(crate) fn parse_jsonl_file(
@@ -242,6 +388,7 @@ pub(crate) fn parse_jsonl_file(
         .to_string();
     let fallback_timestamp = super::utils::file_modified_timestamp_ms(path);
     let mut keyed_indices: HashMap<String, usize> = HashMap::new();
+    let mut settlements: Vec<Option<String>> = Vec::new();
     let mut messages: Vec<UnifiedMessage> = Vec::new();
     // Indices of the usage rows produced since the current user turn started.
     // `turn-metrics` closes the turn; its duration is spread over these rows.
@@ -338,8 +485,7 @@ pub(crate) fn parse_jsonl_file(
             .or_else(|| provider_data.and_then(|provider| provider.trace_id.as_deref()))
             .or(item.id.as_deref())
             .map(|key| format!("{client}:{session_id}:{key}"));
-        // Copies retain these three fields. Carry both keys so overlapping
-        // files for the same session still fold by provider message.
+        // Carry both keys so overlapping files still fold by provider message.
         message.dedup_key = match (
             client,
             provider_message_id,
@@ -354,16 +500,27 @@ pub(crate) fn parse_jsonl_file(
                     "{WORKBUDDY_COPY_PREFIX}{at}:{provider_id:?}:{event_id:?}\0{session_key}"
                 ))
             }
+            ("codebuddy", Some(_), event, Some(at), Some(session_key)) => provider_data
+                .and_then(|provider| codebuddy_copy_key(provider, event, at, &message, session_key))
+                .or_else(|| dedup_key.clone()),
             _ => dedup_key.clone(),
         };
 
+        let settlement = if client == "codebuddy" && item.timestamp.is_some_and(|at| at > 0) {
+            provider_data
+                .and_then(|p| p.trace_id.as_deref())
+                .and_then(|trace| usage?.settlement_key(trace, &message.tokens))
+        } else {
+            None
+        };
         if let Some(key) = dedup_key {
             if let Some(existing_index) = keyed_indices.get(&key).copied() {
                 let existing = &mut messages[existing_index];
-                let replace = message.tokens.total() >= existing.tokens.total();
-                if client == "workbuddy" {
-                    // Either row's event ID can match a copy in another file.
-                    let merged_key = merge_workbuddy_copy_keys(
+                let replace = message.tokens.total() >= existing.tokens.total()
+                    && !has_better_split(existing, &message);
+                if matches!(client, "workbuddy" | "codebuddy") {
+                    // Either row can match a copy in another file.
+                    let merged_key = merge_buddy_copy_keys(
                         existing.dedup_key.take().unwrap(),
                         message.dedup_key.take().unwrap(),
                     );
@@ -374,6 +531,19 @@ pub(crate) fn parse_jsonl_file(
                     };
                     winner.dedup_key = Some(merged_key);
                 }
+                if client == "codebuddy" {
+                    let same_call = existing.timestamp == message.timestamp
+                        && existing.model_id == message.model_id
+                        && (existing.tokens == message.tokens
+                            || has_better_split(existing, &message)
+                            || has_better_split(&message, existing));
+                    let evidence = &mut settlements[existing_index];
+                    if replace && (!same_call || settlement.is_some())
+                        || same_call && evidence.is_none()
+                    {
+                        *evidence = settlement;
+                    }
+                }
                 if replace {
                     *existing = message;
                 }
@@ -382,10 +552,19 @@ pub(crate) fn parse_jsonl_file(
             keyed_indices.insert(key, messages.len());
         }
 
+        if client == "codebuddy" {
+            settlements.push(settlement);
+        }
         turn_indices.push(messages.len());
         messages.push(message);
     });
 
+    // Attach evidence only after overlapping transcript rows have been folded.
+    for (message, signature) in messages.iter_mut().zip(settlements) {
+        if let Some(signature) = signature {
+            super::codebuddy::mark_settlement(message, &signature, false);
+        }
+    }
     messages
 }
 
@@ -580,6 +759,13 @@ pub(crate) fn parse_extension_log_file(
             message.tokens.reasoning
         ));
 
+        // The file mtime fallback can date a row, but cannot identify a call.
+        if client == "codebuddy" && parsed_settled_at.is_some_and(|t| t > 0) {
+            if let Some(signature) = usage.settlement_key(&agent_id, &message.tokens) {
+                super::codebuddy::mark_settlement(&mut message, &signature, true);
+            }
+        }
+
         if let Some(workspace_key) = workspace_from_log_path(path) {
             let workspace_label = workspace_label_from_key(&workspace_key);
             message.set_workspace(Some(workspace_key), workspace_label);
@@ -755,6 +941,51 @@ mod tests {
         assert_eq!(message.tokens.cache_read, 112224);
         // Provider-billed total (114405), not input + cache_read + output (226629).
         assert_eq!(message.tokens.total(), 114405);
+    }
+
+    #[test]
+    fn subtracts_inclusive_writes_with_or_without_reads() {
+        for (read, write, miss) in [(40, 10, 50), (0, 10, 90), (40, 60, 0)] {
+            let usage: BuddyUsage = serde_json::from_value(serde_json::json!({
+                "inputTokens": 100, "outputTokens": 20, "totalTokens": 120,
+                "cacheTokens": read, "cachedWriteTokens": write
+            }))
+            .unwrap();
+            let tokens = usage.to_breakdown().unwrap();
+            assert_eq!(tokens.input, miss);
+            assert_eq!(tokens.cache_read, read);
+            assert_eq!(tokens.cache_write, write);
+            assert_eq!(tokens.total(), 120);
+        }
+    }
+
+    #[test]
+    fn requires_consistent_totals_before_subtracting_writes() {
+        let raw = serde_json::json!({
+            "input_tokens": 50, "output_tokens": 20,
+            "cache_read_input_tokens": 40, "cache_creation_input_tokens": 10
+        });
+        let input = |row| {
+            serde_json::from_value::<BuddyUsage>(row)
+                .unwrap()
+                .to_breakdown()
+                .unwrap()
+                .input
+        };
+        assert_eq!(input(raw.clone()), 50);
+        let mut row = raw;
+        row["total_tokens"] = 120.into();
+        assert_eq!(input(row.clone()), 50);
+        row["total_tokens"] = 70.into();
+        row["cache_creation_input_tokens"] = 11.into();
+        // The existing read split still fits. The write does not.
+        assert_eq!(input(row.clone()), 10);
+        row["cache_read_input_tokens"] = 51.into();
+        assert_eq!(input(row.clone()), 0);
+        row["cache_read_input_tokens"] = 40.into();
+        row["cache_creation_input_tokens"] = 5.into();
+        row["cachedMissTokens"] = 0.into();
+        assert_eq!(input(row), 0);
     }
 
     #[test]

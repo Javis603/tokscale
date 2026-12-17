@@ -6625,18 +6625,15 @@ fn parse_all_messages_streaming<S: MessageSink>(
             outcome
         })
         .collect();
-    let mut codebuddy_seen: HashSet<String> = HashSet::new();
+    let mut codebuddy_messages = Vec::new();
     for outcome in codebuddy_outcomes {
-        all_messages.extend(outcome.messages.into_iter().filter(|message| {
-            message
-                .dedup_key
-                .as_ref()
-                .is_none_or(|key| codebuddy_seen.insert(key.clone()))
-        }));
+        codebuddy_messages.extend(outcome.messages);
         if let Some(entry) = outcome.cache_entry {
             source_cache.insert(entry);
         }
     }
+
+    all_messages.extend(merge_buddy_transcripts(codebuddy_messages));
 
     let (workbuddy_detailed_paths, workbuddy_fallback_paths) =
         partition_workbuddy_paths(scan_result.get(ClientId::WorkBuddy));
@@ -6773,6 +6770,47 @@ fn partition_workbuddy_paths(paths: &[PathBuf]) -> (Vec<&PathBuf>, Vec<&PathBuf>
         .partition(|path| sessions::workbuddy::is_detailed_workbuddy_source(path))
 }
 
+fn merge_buddy_transcripts(mut detailed_messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
+    let settlements = sessions::codebuddy::take_settlements(&mut detailed_messages);
+    // A row may connect a same-session overlap to a copy in another file.
+    // Group all its keys before dropping any row, including on cache hits.
+    let mut parents: Vec<_> = (0..detailed_messages.len()).collect();
+    let mut sessions = HashMap::new();
+    let mut copies = HashMap::new();
+    for (index, message) in detailed_messages.iter().enumerate() {
+        let Some(key) = message.dedup_key.as_deref() else {
+            continue;
+        };
+        let (session_key, copy_keys) = sessions::tencent_buddy::split_buddy_dedup_key(key);
+        let by_session = *sessions.entry(session_key).or_insert(index);
+        let by_copy = copy_keys
+            .lines()
+            .map(|key| *copies.entry(key).or_insert(index));
+        for previous in std::iter::once(by_session).chain(by_copy) {
+            let left = sessions::utils::disjoint_set_root(&mut parents, previous);
+            let right = sessions::utils::disjoint_set_root(&mut parents, index);
+            if left == right {
+                continue;
+            }
+            let (earlier, later) = (left.min(right), left.max(right));
+            if sessions::tencent_buddy::prefer_later_row(
+                &detailed_messages[earlier],
+                &detailed_messages[later],
+            ) {
+                parents[earlier] = later;
+            } else {
+                parents[later] = earlier;
+            }
+        }
+    }
+    sessions::codebuddy::reconcile_settlements(&detailed_messages, settlements, &mut parents);
+    detailed_messages
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, message)| (parents[index] == index).then_some(message))
+        .collect()
+}
+
 fn merge_workbuddy_messages(
     detailed_messages: Vec<UnifiedMessage>,
     fallback_messages: Vec<UnifiedMessage>,
@@ -6792,41 +6830,7 @@ fn merge_workbuddy_messages(
         .filter(|message| !message.session_id.is_empty())
         .map(|message| message.session_id.clone())
         .collect();
-    // Group by session key and every copy key. The largest row represents
-    // the group, with scan order breaking ties.
-    let mut parents: Vec<_> = (0..detailed_messages.len()).collect();
-    let mut sessions = HashMap::new();
-    let mut copies = HashMap::new();
-    let completeness = |index: usize| {
-        (
-            detailed_messages[index].tokens.total(),
-            std::cmp::Reverse(index),
-        )
-    };
-    for (index, message) in detailed_messages.iter().enumerate() {
-        let Some(key) = message.dedup_key.as_deref() else {
-            continue;
-        };
-        let (session_key, copy_keys) = sessions::tencent_buddy::split_workbuddy_dedup_key(key);
-        let by_session = *sessions.entry(session_key).or_insert(index);
-        let by_copy = copy_keys
-            .lines()
-            .map(|key| *copies.entry(key).or_insert(index));
-        for previous in std::iter::once(by_session).chain(by_copy) {
-            let left = sessions::utils::disjoint_set_root(&mut parents, previous);
-            let right = sessions::utils::disjoint_set_root(&mut parents, index);
-            if completeness(left) >= completeness(right) {
-                parents[right] = left;
-            } else {
-                parents[left] = right;
-            }
-        }
-    }
-    let mut merged: Vec<_> = detailed_messages
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, message)| (parents[index] == index).then_some(message))
-        .collect();
+    let mut merged = merge_buddy_transcripts(detailed_messages);
 
     let mut seen = HashSet::new();
     merged.extend(fallback_messages.into_iter().filter(|message| {
@@ -11051,15 +11055,8 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
         .par_iter()
         .flat_map(|path| sessions::codebuddy::parse_codebuddy_file(path))
         .collect();
-    let mut codebuddy_seen: HashSet<String> = HashSet::new();
-    let codebuddy_msgs: Vec<ParsedMessage> = codebuddy_msgs_raw
+    let codebuddy_msgs: Vec<ParsedMessage> = merge_buddy_transcripts(codebuddy_msgs_raw)
         .into_iter()
-        .filter(|message| {
-            message
-                .dedup_key
-                .as_ref()
-                .is_none_or(|key| codebuddy_seen.insert(key.clone()))
-        })
         .map(|msg| unified_to_parsed(&msg))
         .collect();
     let codebuddy_count = summed_parsed_message_count(&codebuddy_msgs);

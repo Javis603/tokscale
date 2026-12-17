@@ -5,6 +5,7 @@
 //! extension writes final agent usage into extension logs.
 
 use super::UnifiedMessage;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const DEFAULT_MODEL: &str = "codebuddy";
@@ -17,9 +18,339 @@ pub fn parse_codebuddy_file(path: &Path) -> Vec<UnifiedMessage> {
     super::tencent_buddy::parse_jsonl_file("codebuddy", DEFAULT_MODEL, path)
 }
 
+// The cache already persists dedup_key per source. Carry the cross-source
+// evidence alongside that key until all project and IDE files are available.
+const PROJECT: &str = "codebuddy-project:";
+const IDE: &str = "codebuddy-ide:";
+const MAX_SKEW_MS: i64 = 2;
+
+pub(super) fn mark_settlement(message: &mut UnifiedMessage, signature: &str, ide: bool) {
+    if let Some(key) = message.dedup_key.take() {
+        let prefix = if ide { IDE } else { PROJECT };
+        message.dedup_key = Some(format!("{prefix}{signature}\0{key}"));
+    }
+}
+
+pub(crate) struct Settlement {
+    index: usize,
+    signature: String,
+    ide: bool,
+}
+
+/// Restore the original keys for grouping transcript copies and IDE mirrors.
+pub(crate) fn take_settlements(rows: &mut [UnifiedMessage]) -> Vec<Settlement> {
+    if !rows.first().is_some_and(|row| row.client == "codebuddy") {
+        return Vec::new();
+    }
+    rows.iter_mut()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let key = row.dedup_key.as_mut()?;
+            let ide = key.starts_with(IDE);
+            let prefix = if ide { IDE } else { PROJECT };
+            let (signature, original) = key.strip_prefix(prefix)?.split_once('\0')?;
+            let signature = signature.to_owned();
+            *key = original.to_owned();
+            Some(Settlement {
+                index,
+                signature,
+                ide,
+            })
+        })
+        .collect()
+}
+
+/// A trace can span many calls. Match only one project group to one IDE
+/// group, considering every mirror timestamp before discarding any rows.
+pub(crate) fn reconcile_settlements(
+    rows: &[UnifiedMessage],
+    settlements: Vec<Settlement>,
+    parents: &mut [usize],
+) {
+    use super::utils::disjoint_set_root;
+    if !settlements.iter().any(|s| s.ide) {
+        return;
+    }
+    let mut projects = HashMap::new();
+    for s in settlements.iter().filter(|s| !s.ide) {
+        let row = &rows[s.index];
+        projects
+            .entry((&s.signature, row.timestamp))
+            .or_insert_with(Vec::new)
+            .push((disjoint_set_root(parents, s.index), row.tokens.reasoning));
+    }
+
+    let mut by_ide = HashMap::<usize, HashSet<usize>>::new();
+    let mut by_project = HashMap::<usize, HashSet<usize>>::new();
+    for s in settlements.iter().filter(|s| s.ide) {
+        let row = &rows[s.index];
+        let ide = disjoint_set_root(parents, s.index);
+        for offset in -MAX_SKEW_MS..=MAX_SKEW_MS {
+            let Some(at) = row.timestamp.checked_add(offset) else {
+                continue;
+            };
+            let Some(calls) = projects.get(&(&s.signature, at)) else {
+                continue;
+            };
+            for &(project, reasoning) in calls {
+                // Some loggers omit the reasoning subset of output.
+                if reasoning != 0 && row.tokens.reasoning != 0 && reasoning != row.tokens.reasoning
+                {
+                    continue;
+                }
+                by_ide.entry(ide).or_default().insert(project);
+                by_project.entry(project).or_default().insert(ide);
+            }
+        }
+    }
+    for (ide, calls) in by_ide {
+        if calls.len() == 1 {
+            let project = *calls.iter().next().unwrap();
+            if by_project[&project].len() == 1 {
+                parents[ide] = project;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call() -> serde_json::Value {
+        serde_json::json!({
+            "type": "function_call", "sessionId": "original",
+            "id": "01900000-0000-7000-8000-000000000000", "timestamp": 1720000000000_i64,
+            "providerData": {
+                "model": "demo", "messageId": "provider-message",
+                "traceId": "trace", "conversationRequestId": "request", "stepSeq": 1,
+                "usage": {"input_tokens": 100, "output_tokens": 20}
+            }
+        })
+    }
+
+    fn parse(rows: &[serde_json::Value]) -> Vec<UnifiedMessage> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fork.jsonl");
+        let lines = rows.iter().map(ToString::to_string).collect::<Vec<_>>();
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        parse_codebuddy_file(&path)
+    }
+
+    #[test]
+    fn codebuddy_forks_keep_new_calls_and_standalone_history() {
+        for explicit in [false, true] {
+            let mut copy = call();
+            copy["id"] = "regenerated".into();
+            copy["sessionId"] = if explicit {
+                "branch".into()
+            } else {
+                serde_json::Value::Null
+            };
+            let mut next = copy.clone();
+            next["providerData"]["messageId"] = "next".into();
+            next["providerData"]["usage"]["input_tokens"] = 10.into();
+            let branch = parse(&[copy, next]);
+            assert_eq!(crate::merge_buddy_transcripts(branch.clone()).len(), 2);
+            let original = parse(&[call()]);
+            for sources in [[&original, &branch], [&branch, &original]] {
+                let rows = crate::merge_buddy_transcripts(
+                    sources.into_iter().flatten().cloned().collect(),
+                );
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows.iter().map(|m| m.tokens.total()).sum::<i64>(), 150);
+                assert!(rows
+                    .iter()
+                    .any(|m| m.session_id == "original" && m.tokens.total() == 120));
+            }
+        }
+    }
+
+    #[test]
+    fn codebuddy_does_not_infer_copies_from_partial_or_conflicting_evidence() {
+        for (field, value) in [
+            ("/providerData/traceId", "other".into()),
+            ("/providerData/conversationRequestId", " ".into()),
+            ("/providerData/conversationRequestId", "other".into()),
+            ("/providerData/stepSeq", 2.into()),
+            ("/providerData/model", "other".into()),
+            ("/providerData/messageId", "another".into()),
+            ("/providerData/usage/output_tokens", 21.into()),
+            ("/timestamp", 1720000000001_i64.into()),
+            ("/timestamp", serde_json::Value::Null),
+        ] {
+            let mut copy = call();
+            copy["sessionId"] = "branch".into();
+            *copy.pointer_mut(field).unwrap() = value;
+            assert_eq!(
+                crate::merge_buddy_transcripts(parse(&[call(), copy])).len(),
+                2,
+                "{field}"
+            );
+        }
+        let mut weak = call();
+        weak["providerData"]["traceId"] = serde_json::Value::Null;
+        let mut second = weak.clone();
+        second["sessionId"] = "other".into();
+        assert_eq!(
+            crate::merge_buddy_transcripts(parse(&[weak, second])).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn codebuddy_preserves_first_session_observation_on_conflicting_usage() {
+        let mut later = call();
+        later["providerData"]["usage"] =
+            serde_json::json!({"cache_creation_input_tokens": 40, "output_tokens": 20});
+        let mut rows = parse(&[call()]);
+        rows.extend(parse(&[later]));
+        let merged = crate::merge_buddy_transcripts(rows);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].tokens.total(), 120);
+    }
+
+    #[test]
+    fn codebuddy_overlapping_rows_link_the_fork_without_losing_cache_usage() {
+        let mut copy = call();
+        copy["sessionId"] = "branch".into();
+        copy["id"] = "new-event".into();
+        let mut split = call();
+        split["providerData"]["traceId"] = serde_json::Value::Null;
+        split["providerData"]["usage"] = serde_json::json!({
+            "input_tokens": 60, "output_tokens": 20, "cache_creation_input_tokens": 40
+        });
+        let mut rows = parse(std::slice::from_ref(&copy));
+        rows.extend(parse(&[call()]));
+        rows.extend(parse(std::slice::from_ref(&split)));
+        for group in [
+            rows,
+            parse(&[call(), split.clone(), copy.clone()]),
+            parse(&[split, call(), copy]),
+        ] {
+            let kept = crate::merge_buddy_transcripts(group);
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].session_id, "original");
+            assert_eq!(kept[0].tokens.cache_write, 40);
+        }
+    }
+
+    fn ide(agent: &str, at: &str) -> UnifiedMessage {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.log");
+        let usage = serde_json::json!({
+            "inputTokens": 100, "outputTokens": 20, "totalTokens": 120,
+            "cacheTokens": 40, "cachedMissTokens": 50, "cachedWriteTokens": 10
+        });
+        std::fs::write(
+            &path,
+            format!(
+            "[{at}] [info] [AgentReporter] [{agent}] Agent execution successful with usage: {usage}"
+        ),
+        )
+        .unwrap();
+        parse_codebuddy_file(&path).pop().unwrap()
+    }
+
+    fn project(at: i64) -> serde_json::Value {
+        let mut row = call();
+        row["timestamp"] = at.into();
+        row["providerData"]["usage"] = serde_json::json!({
+            "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+            "prompt_cache_hit_tokens": 40, "prompt_cache_write_tokens": 10,
+            "completion_thinking_tokens": 5
+        });
+        row
+    }
+
+    #[test]
+    fn codebuddy_keeps_the_project_call_with_mirrored_ide_sinks_and_a_fork() {
+        let report = ide("trace", "2025/1/15 12:00:00.999");
+        let mirror = ide("trace", "2025/1/15 12:00:00.990");
+        for skew in [-2, 0, 1, 2] {
+            let source = project(report.timestamp + skew);
+            let mut copy = source.clone();
+            copy["sessionId"] = "fork".into();
+            copy["id"] = "regenerated".into();
+            let mut rows = parse(&[source, copy]);
+            let original = rows[0].clone();
+            assert_eq!(original.tokens.input, 50);
+            assert_eq!(original.tokens.reasoning, 5);
+            rows.extend([report.clone(), mirror.clone()]);
+            for _ in 0..2 {
+                let merged = crate::merge_buddy_transcripts(rows.clone());
+                assert_eq!(merged.len(), 1);
+                assert_eq!(merged[0].session_id, "original");
+                assert_eq!(merged[0].tokens, original.tokens);
+                assert_eq!(merged[0].model_id, original.model_id);
+                rows.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn codebuddy_requires_an_unambiguous_settlement_with_matching_components() {
+        let report = ide("trace", "2025/1/15 12:00:00.100");
+        let source = project(report.timestamp);
+        for (field, value) in [
+            ("/timestamp", (report.timestamp + 3).into()),
+            ("/timestamp", serde_json::Value::Null),
+            ("/providerData/traceId", "different".into()),
+            ("/providerData/usage/prompt_cache_hit_tokens", 39.into()),
+            ("/providerData/usage/prompt_cache_write_tokens", 9.into()),
+            ("/providerData/usage/total_tokens", 119.into()),
+        ] {
+            let mut row = source.clone();
+            *row.pointer_mut(field).unwrap() = value;
+            let mut rows = parse(&[row]);
+            rows.push(report.clone());
+            assert_eq!(crate::merge_buddy_transcripts(rows).len(), 2, "{field}");
+        }
+        let mut second = source.clone();
+        second["providerData"]["messageId"] = "different".into();
+        let mut rows = parse(&[source.clone(), second]);
+        rows.push(report.clone());
+        assert_eq!(crate::merge_buddy_transcripts(rows).len(), 3);
+
+        let mut mixed = parse(&[source]);
+        mixed.extend([report, ide("unrelated", "2025/1/15 12:00:00.100")]);
+        let merged = crate::merge_buddy_transcripts(mixed);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|row| row.session_id == "unrelated"));
+    }
+
+    #[test]
+    fn codebuddy_matches_logical_groups_instead_of_individual_files() {
+        let report = ide("trace", "2025/1/15 12:00:00.100");
+        let mut mirror = report.clone();
+        // The other log sink has the native key but no raw total.
+        take_settlements(std::slice::from_mut(&mut mirror));
+        let source = project(report.timestamp);
+        let mut partial = source.clone();
+        partial["providerData"]["conversationRequestId"] = serde_json::Value::Null;
+        let mut rows = parse(&[source.clone()]);
+        rows.extend(parse(&[partial]));
+        rows.extend([mirror, report.clone()]);
+        let merged = crate::merge_buddy_transcripts(rows);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].session_id, "original");
+
+        let mut other = source.clone();
+        other["providerData"]["traceId"] = "other".into();
+        let mut rows = parse(&[source]);
+        rows.extend(parse(&[other]));
+        rows.extend([report, ide("other", "2025/1/15 12:00:00.100")]);
+        assert_eq!(crate::merge_buddy_transcripts(rows).len(), 3);
+    }
+
+    #[test]
+    fn codebuddy_does_not_match_two_ide_executions_to_one_project_call() {
+        let before = ide("trace", "2025/1/15 12:00:00.999");
+        let after = ide("trace", "2025/1/15 12:00:01.001");
+        let mut rows = parse(&[project(before.timestamp + 1)]);
+        rows.extend([before, after]);
+        assert_eq!(crate::merge_buddy_transcripts(rows).len(), 3);
+    }
 
     #[test]
     fn parse_codebuddy_file_reads_message_usage() {
