@@ -1521,6 +1521,12 @@ impl<'a> PricingWindow<'a> {
         Some(window)
     }
 
+    // The local graph emits this diagnostic once per process. Until then,
+    // even a historical gateway rewrite could uncover a gap in pricing.
+    fn needs_historical_pricing(&self) -> bool {
+        self.preserve_pricing_warning && !pricing::incomplete_pricing_warned()
+    }
+
     fn matches(&self, message: &UnifiedMessage) -> bool {
         let pinned_date = self
             .timezone
@@ -2593,8 +2599,14 @@ fn parse_all_messages_streaming<S: MessageSink>(
             message.refresh_derived_fields();
             if pricing.is_some()
                 && !message.has_authoritative_cost()
-                && price_window
-                    .is_none_or(|window| window.preserve_pricing_warning || window.matches(message))
+                && price_window.is_none_or(|window| {
+                    // Only Codex has a matching cross-day deduplication path.
+                    if message.client == "codex" {
+                        window.needs_historical_pricing() || window.matches(message)
+                    } else {
+                        window.preserve_pricing_warning || window.matches(message)
+                    }
+                })
             {
                 apply_pricing_if_available(message, pricing);
             }
@@ -4521,9 +4533,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // model or price. In its absence a duplicate cannot change report totals.
     let stream_codex = sink.streams_codex_usage() && !check_magpie && opencodex_index.is_none();
     use sessions::codex_dedup::Winner;
-    // Only model reports can discard out-of-window rows here. Graphs may
-    // still need historical pricing warnings, and recovery needs every row.
-    let model_window = codex_report_window.filter(|_| sink.streams_codex_usage());
+    // A pricing warning can be emitted while loading a batch. Once emitted,
+    // earlier full rows and later compact witnesses can veto the same ID.
+    let compact_window = || codex_report_window.filter(|window| !window.needs_historical_pricing());
     let mut historical = Vec::<sessions::magpie::HistoricalResponse>::new();
     enum CodexLaneOutcome {
         Full(Box<CodexSourceOutcome>),
@@ -4550,9 +4562,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                         // A metadata-only hit cannot check historical prices.
                         // With a pricing service, only skip it once this
                         // process has already reported incomplete pricing.
-                        (!window.preserve_pricing_warning
-                            || pricing.is_none()
-                            || pricing::incomplete_pricing_warned())
+                        (pricing.is_none() || !window.needs_historical_pricing())
                             && history.rows.iter().all(|row| {
                                 let timestamp = row.timestamp.unwrap_or(fallback_timestamp);
                                 let identity = &history.identities[row.identity];
@@ -4689,7 +4699,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                             }
                             // Usage records can still supply a fallback ID from the key
                             // after an explicit confirmation is revoked. Keep those intact.
-                            if model_window.is_some()
+                            if compact_window().is_some()
                                 && sessions::magpie::codex_key_response_id(&message).is_none()
                             {
                                 if let Some(position) = position {
@@ -4754,13 +4764,14 @@ fn parse_all_messages_streaming<S: MessageSink>(
             &mut all_messages,
         )
     };
+    let compact_window = compact_window();
     let magpie_attributed = if check_magpie {
         sessions::magpie::attribute_codex_responses(
             home_dir,
             use_env_roots,
             &mut all_messages,
             &opencodex_claims,
-            model_window.map(|window| sessions::magpie::Report {
+            compact_window.map(|window| sessions::magpie::Report {
                 window,
                 historical: &historical,
             }),
@@ -4769,7 +4780,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         0
     };
     drop(historical);
-    if let Some(window) = model_window {
+    if let Some(window) = compact_window {
         all_messages.retain(|message| window.matches(message));
     }
     if opencodex_attributed + magpie_attributed > 0 {
