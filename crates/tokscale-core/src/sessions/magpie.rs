@@ -43,6 +43,10 @@ pub(crate) fn codex_response_id(message: &UnifiedMessage) -> Option<&str> {
     if let Some(id) = message.codex_response_id.as_deref() {
         return Some(id);
     }
+    codex_key_response_id(message)
+}
+
+pub(crate) fn codex_key_response_id(message: &UnifiedMessage) -> Option<&str> {
     let key = message
         .dedup_key
         .as_deref()?
@@ -79,12 +83,25 @@ pub(crate) fn has_ledger(home: &str, use_env_roots: bool) -> bool {
     ledger_path(home, use_env_roots).is_file()
 }
 
+// Outside the report, a winning response can only veto an ambiguous ID.
+// Keep its counters until all competing copies have been checked.
+pub(crate) struct HistoricalResponse {
+    pub(crate) id: Option<String>,
+    pub(crate) tokens: crate::TokenBreakdown,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Report<'a> {
+    pub(crate) window: &'a crate::PricingWindow<'a>,
+    pub(crate) historical: &'a [HistoricalResponse],
+}
+
 fn attribute_client_responses<F>(
     home: &str,
     use_env_roots: bool,
     messages: &mut [UnifiedMessage],
     already_attributed: &HashSet<usize>,
-    window: Option<&crate::PricingWindow>,
+    report: Option<Report<'_>>,
     agent: &str,
     extract_response_id: F,
 ) -> usize
@@ -93,7 +110,7 @@ where
 {
     let mut wanted = HashMap::new();
     for (index, message) in messages.iter().enumerate() {
-        if window.is_some_and(|window| !window.matches(message)) {
+        if report.is_some_and(|report| !report.window.matches(message)) {
             continue;
         }
         // A claimed row still makes a second use of the same ID ambiguous.
@@ -104,15 +121,22 @@ where
                 .or_insert_with(|| (!already_attributed.contains(&index)).then_some(index));
         }
     }
-    // Other days can veto a response but never need their own ledger rows.
-    // Revisit all IDs after collecting candidates so file order is irrelevant.
-    if window.is_some() && !wanted.is_empty() {
+    if let Some(report) = report {
+        // Other days can veto a response but never need their own ledger rows.
+        // Check compact and full rows after deduplication, in either file order.
+        wanted.retain(|_, slot| slot.is_some());
+        if wanted.is_empty() {
+            return 0;
+        }
+        for row in report.historical {
+            if let Some(id) = &row.id {
+                wanted.remove(id);
+            }
+        }
         for (index, message) in messages.iter().enumerate() {
             if let Some(id) = extract_response_id(message) {
-                if let Some(slot) = wanted.get_mut(id) {
-                    if *slot != Some(index) {
-                        *slot = None;
-                    }
+                if wanted.get(id).is_some_and(|slot| *slot != Some(index)) {
+                    wanted.remove(id);
                 }
             }
         }
@@ -265,14 +289,14 @@ pub(crate) fn attribute_codex_responses(
     use_env_roots: bool,
     messages: &mut [UnifiedMessage],
     already_attributed: &HashSet<usize>,
-    window: Option<&crate::PricingWindow>,
+    report: Option<Report<'_>>,
 ) -> usize {
     attribute_client_responses(
         home,
         use_env_roots,
         messages,
         already_attributed,
-        window,
+        report,
         "codex",
         codex_response_id,
     )
@@ -404,7 +428,16 @@ mod tests {
             for claims in [HashSet::new(), HashSet::from([other])] {
                 let mut rows = rows.clone();
                 assert_eq!(
-                    attribute_codex_responses(home, false, &mut rows, &claims, Some(&window)),
+                    attribute_codex_responses(
+                        home,
+                        false,
+                        &mut rows,
+                        &claims,
+                        Some(Report {
+                            window: &window,
+                            historical: &[]
+                        })
+                    ),
                     1
                 );
                 for row in rows {

@@ -74,20 +74,26 @@ impl Key {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Winner {
+    Message(usize),
+    Historical(usize),
+}
+
 // Keep counters grouped by rollout so a growing table never has to move
 // the entire corpus of historical keys at once.
 #[derive(Default)]
 pub(crate) struct Seen {
-    totals: HashMap<Arc<str>, HashMap<[u32; 4], Option<usize>>>,
-    other: HashMap<String, Option<usize>>,
+    totals: HashMap<Arc<str>, HashMap<[u32; 4], Option<Winner>>>,
+    other: HashMap<String, Option<Winner>>,
 }
 
 impl Seen {
     // An earlier winner can be outside the report window (no position).
-    pub(crate) fn claim(&mut self, key: Key) -> Result<&mut Option<usize>, Option<usize>> {
+    pub(crate) fn claim(&mut self, key: Key) -> Result<&mut Option<Winner>, Option<Winner>> {
         fn claim_slot<K>(
-            entry: Entry<'_, K, Option<usize>>,
-        ) -> Result<&mut Option<usize>, Option<usize>> {
+            entry: Entry<'_, K, Option<Winner>>,
+        ) -> Result<&mut Option<Winner>, Option<Winner>> {
             match entry {
                 Entry::Vacant(slot) => Ok(slot.insert(None)),
                 Entry::Occupied(slot) => Err(*slot.get()),
@@ -129,8 +135,8 @@ mod tests {
         assert_eq!(seen.claim(live), Err(None));
 
         let mut seen = Seen::default();
-        *seen.claim(Key::from_message(text, &mut None)).unwrap() = Some(0);
-        assert_eq!(seen.claim(indexed(text)), Err(Some(0)));
+        *seen.claim(Key::from_message(text, &mut None)).unwrap() = Some(Winner::Message(0));
+        assert_eq!(seen.claim(indexed(text)), Err(Some(Winner::Message(0))));
     }
 
     #[test]
@@ -159,8 +165,12 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            *seen.claim(Key::from_message(text, &mut last)).unwrap() = Some(i);
-            assert_eq!(seen.claim(indexed(text)), Err(Some(i)), "{text}");
+            *seen.claim(Key::from_message(text, &mut last)).unwrap() = Some(Winner::Message(i));
+            assert_eq!(
+                seen.claim(indexed(text)),
+                Err(Some(Winner::Message(i))),
+                "{text}"
+            );
         }
     }
 }
