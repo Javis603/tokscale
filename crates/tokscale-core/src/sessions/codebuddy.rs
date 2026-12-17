@@ -274,6 +274,8 @@ mod tests {
             copy["id"] = "regenerated".into();
             let mut rows = parse(&[source, copy]);
             let original = rows[0].clone();
+            assert_eq!(original.tokens.input, 50);
+            assert_eq!(original.tokens.reasoning, 5);
             rows.extend([report.clone(), mirror.clone()]);
             for _ in 0..2 {
                 let merged = crate::merge_buddy_transcripts(rows.clone());
