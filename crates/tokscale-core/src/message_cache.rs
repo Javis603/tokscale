@@ -2275,11 +2275,12 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
         // CodeBuddy and WorkBuddy parse their detailed JSONL transcripts
         // and extension logs through the shared `tencent_buddy` module.
         // CodeBuddy v6 carries fork identities across source-cache hits.
+        // v7 also retains project/IDE settlement evidence.
         // WorkBuddy's JSONL copy detection has its own cache version.
         // v4 adds copy keys, v5 preserves keys from overlapped records.
         name: "tencent buddy",
         base: crate::sessions::tencent_buddy::TENCENT_BUDDY_PARSER_BASE_VERSION,
-        members: &[(ClientId::CodeBuddy, 1), (ClientId::WorkBuddy, 2)],
+        members: &[(ClientId::CodeBuddy, 2), (ClientId::WorkBuddy, 2)],
     },
     SharedParserFamily {
         // Codebuff and Freebuff read the same `chat-messages.json` shape;
@@ -9368,6 +9369,54 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn codebuddy_reconciles_cached_settlements_only_while_both_sources_exist() {
+        let cache = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(cache.path());
+        let project = home.path().join(".codebuddy/projects/demo");
+        let logs = home
+            .path()
+            .join("AppData/Local/CodeBuddyExtension/Logs/CodeBuddyIDE");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        let usage = serde_json::json!({"inputTokens": 100, "outputTokens": 20, "totalTokens": 120});
+        let log = logs.join("demo.log");
+        std::fs::write(&log, format!(
+            "[2025/1/15 12:00:00.000] [info] [AgentReporter] [trace] Agent execution successful with usage: {usage}"
+        )).unwrap();
+        let scan = || {
+            let rows = crate::parse_all_messages_with_pricing_with_env_strategy(
+                home.path().to_str().unwrap(),
+                &["codebuddy".to_string()],
+                None,
+                false,
+                &crate::scanner::ScannerSettings::default(),
+            );
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].tokens.total(), 120);
+            rows.into_iter().next().unwrap()
+        };
+        let extension = scan();
+        assert_eq!(extension.session_id, "trace");
+        let source = project.join("source.jsonl");
+        std::fs::write(
+            &source,
+            serde_json::json!({
+                "type": "message", "role": "assistant", "timestamp": extension.timestamp,
+                "providerData": {"traceId": "trace", "messageId": "m", "model": "demo"},
+                "message": {"usage": usage}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(scan().session_id, "source");
+        assert_eq!(scan().session_id, "source");
+        std::fs::remove_file(source).unwrap();
+        assert_eq!(scan().session_id, "trace");
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn workbuddy_rebuilds_cached_session_keys_before_deduping_copies() {
         let cache_home = TempDir::new().unwrap();
         let home = TempDir::new().unwrap();
@@ -10116,7 +10165,7 @@ mod tests {
 
     #[test]
     fn test_tencent_buddy_parser_version_invalidates_previous_entries() {
-        assert_eq!(parser_version(ClientId::CodeBuddy), 6);
+        assert_eq!(parser_version(ClientId::CodeBuddy), 7);
         assert_eq!(parser_version(ClientId::WorkBuddy), 7);
     }
 
@@ -12903,7 +12952,7 @@ mod tests {
             ),
             (
                 "tencent buddy",
-                &[(ClientId::CodeBuddy, 1), (ClientId::WorkBuddy, 2)],
+                &[(ClientId::CodeBuddy, 2), (ClientId::WorkBuddy, 2)],
             ),
             (
                 "codebuff chat",
