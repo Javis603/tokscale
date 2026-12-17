@@ -1510,6 +1510,85 @@ fn bounded_graph_keeps_warm_historical_codex_pricing_warning() {
     );
 }
 
+#[test]
+fn bounded_graph_preserves_magpie_vetoes_and_historical_price_warnings() {
+    let home = TempDir::new().unwrap();
+    prime_pricing_cache_with_a_priced_model(home.path());
+    let sessions = home.path().join(".codex/sessions");
+    let ledger = home.path().join(".config/magpie/usage.jsonl");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    let transcript = concat!(
+        r#"{"type":"session_meta","payload":{"id":"session","model_provider":"openai"}}"#,
+        "\n",
+        r#"{"type":"turn_context","payload":{"turn_id":"t","model":"group/auto"}}"#,
+        "\n",
+        r#"{"type":"token_usage_record","payload":{"turn_id":"t","thread_id":"session","response_id":"resp-ok","usage":{"input_tokens":500,"cached_input_tokens":200,"output_tokens":40,"reasoning_output_tokens":10}}}"#,
+        "\n",
+        r#"{"type":"event_msg","timestamp":"2026-01-02T00:00:01Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500,"cached_input_tokens":200,"output_tokens":40,"reasoning_output_tokens":10}}}}"#,
+        "\n"
+    );
+    let scan = || {
+        cmd_with_home(home.path())
+            .args([
+                "--offline",
+                "graph",
+                "--client",
+                "codex",
+                "--bucket-timezone",
+                "UTC",
+                "--since",
+                "2026-01-02",
+                "--until",
+                "2026-01-02",
+                "--no-spinner",
+            ])
+            .assert()
+            .success()
+    };
+    let row = serde_json::json!({"agent":"codex","response_id":"resp-ok","provider":"openai",
+        "req":"group/auto","served":"gpt-4o","in":300,"out":40,"cache_read":200,
+        "reasoning":10,"status":200});
+    fs::write(&ledger, format!("{row}\n")).unwrap();
+    let current = sessions.join("current.jsonl");
+    fs::write(&current, transcript).unwrap();
+    scan().stdout(predicate::str::contains("gpt-4o"));
+    let earlier = transcript
+        .replace(r#""session""#, r#""older""#)
+        .replace("2026-01-02", "2026-01-01");
+    let history = sessions.join("history.jsonl");
+    fs::write(&history, &earlier).unwrap();
+    for _ in 0..2 {
+        scan().stdout(predicate::str::contains("group/auto"));
+    }
+    fs::write(
+        sessions.join("replay.jsonl"),
+        earlier.replace("resp-ok", "resp-no"),
+    )
+    .unwrap();
+    scan().stdout(predicate::str::contains("gpt-4o"));
+
+    // The only pricing gap is the historical gateway rewrite. It must still
+    // warn even though neither the original nor the rewritten row is displayed.
+    fs::remove_file(sessions.join("replay.jsonl")).unwrap();
+    fs::write(&history, earlier.replace("group/auto", "gpt-4o")).unwrap();
+    fs::write(
+        &current,
+        transcript
+            .replace("group/auto", "gpt-4o")
+            .replace("resp-ok", "resp-other"),
+    )
+    .unwrap();
+    let mut rewrite = row;
+    rewrite["req"] = "gpt-4o".into();
+    rewrite["served"] = "fixture-unpriced".into();
+    fs::write(&ledger, format!("{rewrite}\n")).unwrap();
+    let warning = "some usage is partial, unpriced, or has stale pricing";
+    scan().stderr(predicate::str::contains(warning));
+    fs::remove_file(&ledger).unwrap();
+    scan().stderr(predicate::str::contains(warning).not());
+}
+
 /// The V1 Cherry Studio transcript root under a sandboxed home, spelled the
 /// way `PathRoot::AppData` resolves it per platform.
 ///
