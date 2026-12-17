@@ -2276,11 +2276,12 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
         // and extension logs through the shared `tencent_buddy` module.
         // CodeBuddy v6 carries fork identities across source-cache hits.
         // v7 also retains project/IDE settlement evidence.
+        // v8 excludes inclusive cache writes from CodeBuddy's ordinary input.
         // WorkBuddy's JSONL copy detection has its own cache version.
         // v4 adds copy keys, v5 preserves keys from overlapped records.
         name: "tencent buddy",
         base: crate::sessions::tencent_buddy::TENCENT_BUDDY_PARSER_BASE_VERSION,
-        members: &[(ClientId::CodeBuddy, 2), (ClientId::WorkBuddy, 2)],
+        members: &[(ClientId::CodeBuddy, 3), (ClientId::WorkBuddy, 2)],
     },
     SharedParserFamily {
         // Codebuff and Freebuff read the same `chat-messages.json` shape;
@@ -10165,7 +10166,7 @@ mod tests {
 
     #[test]
     fn test_tencent_buddy_parser_version_invalidates_previous_entries() {
-        assert_eq!(parser_version(ClientId::CodeBuddy), 7);
+        assert_eq!(parser_version(ClientId::CodeBuddy), 8);
         assert_eq!(parser_version(ClientId::WorkBuddy), 7);
     }
 
@@ -12952,7 +12953,7 @@ mod tests {
             ),
             (
                 "tencent buddy",
-                &[(ClientId::CodeBuddy, 2), (ClientId::WorkBuddy, 2)],
+                &[(ClientId::CodeBuddy, 3), (ClientId::WorkBuddy, 2)],
             ),
             (
                 "codebuff chat",

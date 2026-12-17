@@ -123,10 +123,9 @@ struct BuddyUsage {
 }
 
 impl BuddyUsage {
-    /// Both CodeBuddy sources report the same inclusive prompt and total, even
-    /// when only one splits out cache misses or reasoning. Never compare a
-    /// normalized project total with an extension's exclusive input count.
-    fn settlement_key(&self, trace: &str, tokens: &TokenBreakdown) -> Option<String> {
+    /// Recover (prompt, output, uncached input) only when the raw total
+    /// confirms that both cache buckets are part of the prompt.
+    fn inclusive_usage(&self, read: i64, write: i64) -> Option<(i64, i64, i64)> {
         let input = self
             .input_tokens
             .or(self.input_tokens_camel)
@@ -136,11 +135,8 @@ impl BuddyUsage {
             .or(self.output_tokens_camel)
             .or(self.completion_tokens)?;
         let total = self.total_tokens.or(self.total_tokens_camel)?;
-        let miss = input
-            .checked_sub(tokens.cache_read)?
-            .checked_sub(tokens.cache_write)?;
-        if trace.trim().is_empty()
-            || miss < 0
+        let miss = input.checked_sub(read)?.checked_sub(write)?;
+        if miss < 0
             || output < 0
             || input.checked_add(output)? != total
             || self
@@ -150,13 +146,21 @@ impl BuddyUsage {
         {
             return None;
         }
+        Some((input, output, miss))
+    }
+
+    fn settlement_key(&self, trace: &str, tokens: &TokenBreakdown) -> Option<String> {
+        if trace.trim().is_empty() {
+            return None;
+        }
+        let (input, output, _) = self.inclusive_usage(tokens.cache_read, tokens.cache_write)?;
         Some(format!(
             "{trace:?}:{input}:{output}:{}:{}",
             tokens.cache_read, tokens.cache_write
         ))
     }
 
-    fn to_breakdown(&self) -> Option<TokenBreakdown> {
+    fn to_breakdown(&self, client: &str) -> Option<TokenBreakdown> {
         let cache_read = first_positive(&[
             self.cache_read_input_tokens,
             self.cache_read_input_tokens_camel,
@@ -180,7 +184,7 @@ impl BuddyUsage {
             self.completion_thinking_tokens_camel,
             self.reasoning_tokens,
         ]);
-        let input = self.input_exclusive(cache_read, cache_write, reasoning, output);
+        let input = self.input_exclusive(client, cache_read, cache_write, reasoning, output);
         let tokens = TokenBreakdown {
             input: input.max(0),
             output,
@@ -199,6 +203,7 @@ impl BuddyUsage {
     /// reported total proves they include the cache buckets.
     fn input_exclusive(
         &self,
+        client: &str,
         cache_read: i64,
         cache_write: i64,
         reasoning: i64,
@@ -225,10 +230,20 @@ impl BuddyUsage {
             .saturating_add(cache_read)
             .saturating_add(cache_write)
             .saturating_add(reasoning);
-        if cache_read > 0 && total.max(0) == inclusive_total && inclusive_total != exclusive_total {
+        let ordinary = if cache_read > 0
+            && total.max(0) == inclusive_total
+            && inclusive_total != exclusive_total
+        {
             input.saturating_sub(cache_read)
         } else {
             input
+        };
+        if client == "codebuddy" && cache_write > 0 {
+            // Inconsistent buckets cannot justify another subtraction.
+            self.inclusive_usage(cache_read, cache_write)
+                .map_or(ordinary, |(_, _, miss)| miss)
+        } else {
+            ordinary
         }
     }
 }
@@ -432,7 +447,7 @@ pub(crate) fn parse_jsonl_file(
                     .as_ref()
                     .and_then(|provider| provider.raw_usage.as_ref())
             });
-        let Some(tokens) = usage.and_then(BuddyUsage::to_breakdown) else {
+        let Some(tokens) = usage.and_then(|u| u.to_breakdown(client)) else {
             return;
         };
 
@@ -693,7 +708,7 @@ pub(crate) fn parse_extension_log_file(
             Ok(usage) => usage,
             Err(_) => return,
         };
-        let Some(tokens) = usage.to_breakdown() else {
+        let Some(tokens) = usage.to_breakdown(client) else {
             return;
         };
 
@@ -932,6 +947,52 @@ mod tests {
         assert_eq!(message.tokens.cache_read, 112224);
         // Provider-billed total (114405), not input + cache_read + output (226629).
         assert_eq!(message.tokens.total(), 114405);
+    }
+
+    #[test]
+    fn codebuddy_subtracts_inclusive_writes_with_or_without_reads() {
+        for (read, write, miss) in [(40, 10, 50), (0, 10, 90), (40, 60, 0)] {
+            let usage: BuddyUsage = serde_json::from_value(serde_json::json!({
+                "inputTokens": 100, "outputTokens": 20, "totalTokens": 120,
+                "cacheTokens": read, "cachedWriteTokens": write
+            }))
+            .unwrap();
+            let tokens = usage.to_breakdown("codebuddy").unwrap();
+            assert_eq!(tokens.input, miss);
+            assert_eq!(tokens.cache_read, read);
+            assert_eq!(tokens.cache_write, write);
+            assert_eq!(tokens.total(), 120);
+            assert_eq!(usage.to_breakdown("workbuddy").unwrap().input, 100 - read);
+        }
+    }
+
+    #[test]
+    fn codebuddy_requires_consistent_totals_before_subtracting_writes() {
+        let raw = serde_json::json!({
+            "input_tokens": 50, "output_tokens": 20,
+            "cache_read_input_tokens": 40, "cache_creation_input_tokens": 10
+        });
+        let input = |row| {
+            serde_json::from_value::<BuddyUsage>(row)
+                .unwrap()
+                .to_breakdown("codebuddy")
+                .unwrap()
+                .input
+        };
+        assert_eq!(input(raw.clone()), 50);
+        let mut row = raw;
+        row["total_tokens"] = 120.into();
+        assert_eq!(input(row.clone()), 50);
+        row["total_tokens"] = 70.into();
+        row["cache_creation_input_tokens"] = 11.into();
+        // The existing read split still fits. The write does not.
+        assert_eq!(input(row.clone()), 10);
+        row["cache_read_input_tokens"] = 51.into();
+        assert_eq!(input(row.clone()), 0);
+        row["cache_read_input_tokens"] = 40.into();
+        row["cache_creation_input_tokens"] = 5.into();
+        row["cachedMissTokens"] = 0.into();
+        assert_eq!(input(row), 0);
     }
 
     #[test]
