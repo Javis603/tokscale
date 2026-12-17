@@ -2198,11 +2198,12 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
     SharedParserFamily {
         // CodeBuddy and WorkBuddy parse their detailed JSONL transcripts
         // and extension logs through the shared `tencent_buddy` module.
+        // CodeBuddy v4 carries fork identities across source-cache hits.
         // WorkBuddy's JSONL copy detection has its own cache version.
         // v4 adds copy keys, v5 preserves keys from overlapped records.
         name: "tencent buddy",
         base: crate::sessions::tencent_buddy::TENCENT_BUDDY_PARSER_BASE_VERSION,
-        members: &[(ClientId::CodeBuddy, 0), (ClientId::WorkBuddy, 2)],
+        members: &[(ClientId::CodeBuddy, 1), (ClientId::WorkBuddy, 2)],
     },
     SharedParserFamily {
         // Codebuff and Freebuff read the same `chat-messages.json` shape;
@@ -8842,6 +8843,43 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn codebuddy_reconciles_cached_forks_when_the_parent_appears_or_disappears() {
+        let cache = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(cache.path());
+        let project = home.path().join(".codebuddy/projects/demo");
+        std::fs::create_dir_all(&project).unwrap();
+        let record = |event: &str| {
+            serde_json::json!({
+                "id": event, "type": "function_call", "timestamp": 1720000000000_i64,
+                "providerData": {
+                    "messageId": "m", "traceId": "t", "conversationRequestId": "r",
+                    "model": "demo", "usage": {"inputTokens": 10}
+                }
+            })
+            .to_string()
+        };
+        let scan = || {
+            crate::parse_all_messages_with_pricing_with_env_strategy(
+                home.path().to_str().unwrap(),
+                &["codebuddy".to_string()],
+                None,
+                false,
+                &crate::scanner::ScannerSettings::default(),
+            )
+        };
+        std::fs::write(project.join("branch.jsonl"), record("copy")).unwrap();
+        let parent = project.join("parent.jsonl");
+        assert_eq!(scan().len(), 1);
+        std::fs::write(&parent, record("source")).unwrap();
+        assert_eq!(scan().len(), 1);
+        assert_eq!(scan().len(), 1);
+        std::fs::remove_file(parent).unwrap();
+        assert_eq!(scan().len(), 1);
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn workbuddy_rebuilds_cached_session_keys_before_deduping_copies() {
         let cache_home = TempDir::new().unwrap();
         let home = TempDir::new().unwrap();
@@ -9591,7 +9629,7 @@ mod tests {
         // Extension logs and JSONL transcripts are append-only and keep their
         // fingerprints forever, so only the family version retires the v2 rows
         // that were cached before either duration source was read.
-        assert_eq!(parser_version(ClientId::CodeBuddy), 3);
+        assert_eq!(parser_version(ClientId::CodeBuddy), 4);
         assert_eq!(parser_version(ClientId::WorkBuddy), 5);
     }
 
@@ -12292,7 +12330,7 @@ mod tests {
             ),
             (
                 "tencent buddy",
-                &[(ClientId::CodeBuddy, 0), (ClientId::WorkBuddy, 2)],
+                &[(ClientId::CodeBuddy, 1), (ClientId::WorkBuddy, 2)],
             ),
             (
                 "codebuff chat",
