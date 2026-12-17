@@ -4665,6 +4665,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
     } else {
         0
     };
+    drop(historical);
     if let Some(window) = model_window {
         all_messages.retain(|message| window.matches(message));
     }
@@ -24301,6 +24302,19 @@ mod tests {
         }
     }
 
+    const MAGPIE_COMPACTION: &str = concat!(
+        r#"{"timestamp":"2026-10-01T00:00:00Z","type":"session_meta","payload":{"id":"fixture-session","source":"vscode","model_provider":"openai"}}"#,
+        "\n",
+        r#"{"timestamp":"2026-10-01T00:00:01Z","type":"turn_context","payload":{"turn_id":"turn-1","model":"group/auto"}}"#,
+        "\n",
+        r#"{"timestamp":"2026-10-01T00:00:02Z","type":"token_usage_record","payload":{"thread_id":"fixture-session","turn_id":"turn-1","response_id":"resp-compaction","usage":{"input_tokens":500,"cached_input_tokens":200,"output_tokens":40,"reasoning_output_tokens":10,"total_tokens":540}}}"#,
+        "\n",
+        r#"{"timestamp":"2026-10-01T00:00:03Z","type":"compacted","payload":{"message":"","replacement_history":[]}}"#,
+        "\n",
+        r#"{"timestamp":"2026-10-01T00:00:04Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0},"last_token_usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}}"#,
+        "\n"
+    );
+
     #[test]
     #[serial]
     fn magpie_confirmed_codex_rows_survive_cache_without_changing_replay_identity() {
@@ -24432,8 +24446,15 @@ mod tests {
         assert_eq!(reported_model(true), "group/auto");
         std::fs::write(&replay, older.replace("resp-ok", "resp-no")).unwrap();
         assert_eq!(reported_model(true), "gpt-fixture");
-        std::fs::remove_file(earlier).unwrap();
         std::fs::remove_file(replay).unwrap();
+
+        // A previous day's compaction can veto the match through its usage-record key alone.
+        let compacted = MAGPIE_COMPACTION
+            .replace("2026-10-01", "2026-09-30")
+            .replace("resp-compaction", "resp-ok");
+        std::fs::write(&earlier, compacted).unwrap();
+        assert_eq!(reported_model(true), "group/auto");
+        std::fs::remove_file(earlier).unwrap();
 
         let copy = sessions.join("copy.jsonl");
         std::fs::write(&copy, transcript).unwrap();
@@ -24456,13 +24477,7 @@ mod tests {
         let home = source_home.path();
         let sessions = home.join(".codex/sessions");
         std::fs::create_dir_all(&sessions).unwrap();
-        std::fs::write(sessions.join("rollout.jsonl"), concat!(
-            r#"{"timestamp":"2026-10-01T00:00:00Z","type":"session_meta","payload":{"id":"fixture-session","source":"vscode","model_provider":"openai"}}"#, "\n",
-            r#"{"timestamp":"2026-10-01T00:00:01Z","type":"turn_context","payload":{"turn_id":"turn-1","model":"group/auto"}}"#, "\n",
-            r#"{"timestamp":"2026-10-01T00:00:02Z","type":"token_usage_record","payload":{"thread_id":"fixture-session","turn_id":"turn-1","response_id":"resp-compaction","usage":{"input_tokens":500,"cached_input_tokens":200,"output_tokens":40,"reasoning_output_tokens":10,"total_tokens":540}}}"#, "\n",
-            r#"{"timestamp":"2026-10-01T00:00:03Z","type":"compacted","payload":{"message":"","replacement_history":[]}}"#, "\n",
-            r#"{"timestamp":"2026-10-01T00:00:04Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0},"last_token_usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}}"#, "\n"
-        )).unwrap();
+        std::fs::write(sessions.join("rollout.jsonl"), MAGPIE_COMPACTION).unwrap();
         let ledger = home.join(".config/magpie");
         std::fs::create_dir_all(&ledger).unwrap();
         std::fs::write(ledger.join("usage.jsonl"), concat!(
