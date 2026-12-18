@@ -23,6 +23,7 @@
 //! upstream lane runs as before, and the supplement runs wherever that lane
 //! does, filtered or not, so the id means the same data in every scan.
 
+mod autoclaw;
 mod catpaw;
 mod js;
 mod mcode;
@@ -53,6 +54,10 @@ const CLIENTS: &[Client] = &[
     Client {
         id: qodercn::CLIENT_ID,
         parse: |scope| qodercn::parse(scope.home_dir, scope.use_env_roots),
+    },
+    Client {
+        id: autoclaw::CLIENT_ID,
+        parse: autoclaw::parse,
     },
 ];
 
