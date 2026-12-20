@@ -11659,18 +11659,14 @@ fn orca_replica_names(scan: &scanner::ScanResult) -> HashSet<&std::ffi::OsStr> {
         if !seen.insert(name) {
             duplicates.insert(name);
         }
-        if path.ancestors().nth(3).is_some_and(|p| {
-            p.parent().is_some_and(|parent| parent.ends_with("orca"))
-                && p.file_name().is_some_and(|name| {
+        if path.parent().is_some_and(|p| p.ends_with("conversations"))
+            && path.ancestors().any(|ancestor| {
+                ancestor.file_name().is_some_and(|name| {
                     scanner::ORCA_ANTIGRAVITY_SESSION_CONTAINERS
                         .iter()
                         .any(|container| name == *container)
                 })
-        }) || (path.parent().is_some_and(|p| p.ends_with("conversations"))
-            && path
-                .ancestors()
-                .nth(3)
-                .is_some_and(|p| p.ends_with("agy-sessions")))
+            })
         {
             orca.insert(name);
         }
