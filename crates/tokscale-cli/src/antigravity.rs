@@ -2895,10 +2895,16 @@ fn legacy_rpc_request(
             // Once the peer speaks HTTP, neither an application error nor an
             // invalid response body is a reason to resend the RPC over TLS.
             remember_rpc_transport(connection.pid, connection.port, RpcTransport::PlainHttp);
-            let response_body = read_plain_http_rpc_body(&mut reader)?;
             if status != 200 {
+                let response_body =
+                    if status == 404 && method == "GetCascadeTrajectoryGeneratorMetadata" {
+                        read_plain_http_rpc_body(&mut reader).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                 return Err(rpc_status_error(method, status, &response_body, false));
             }
+            let response_body = read_plain_http_rpc_body(&mut reader)?;
             Ok(serde_json::from_str(&response_body)?)
         }
         Err(http_err) => {
@@ -3718,7 +3724,13 @@ fn read_chunked_body_prefix(
     let mut body = Vec::new();
     while body.len() < max_body_bytes {
         let mut size_line = String::new();
-        reader.read_line(&mut size_line)?;
+        let read = reader
+            .by_ref()
+            .take(MAX_RPC_HEADER_BYTES)
+            .read_line(&mut size_line)?;
+        if read == 0 || !size_line.ends_with('\n') {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
         let chunk_size = parse_chunk_size_line(&size_line)?;
         if chunk_size == 0 {
             break;
@@ -3749,17 +3761,26 @@ fn read_chunked_body_with_cap(
     let mut body = Vec::new();
     loop {
         let mut size_line = String::new();
-        reader.read_line(&mut size_line)?;
+        let mut chunk_header = reader.by_ref().take(MAX_RPC_HEADER_BYTES);
+        chunk_header.read_line(&mut size_line)?;
         if !size_line.ends_with('\n') {
+            if chunk_header.limit() == 0 {
+                anyhow::bail!("Oversized chunk header from Antigravity RPC");
+            }
             return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
         }
         let chunk_size = parse_chunk_size_line(&size_line)?;
         if chunk_size == 0 {
             if consume_trailers {
                 // Leave the reader at the start of the next response.
+                let mut trailers = reader.by_ref().take(MAX_RPC_HEADER_BYTES);
                 loop {
                     size_line.clear();
-                    if reader.read_line(&mut size_line)? == 0 {
+                    trailers.read_line(&mut size_line)?;
+                    if !size_line.ends_with('\n') {
+                        if trailers.limit() == 0 {
+                            anyhow::bail!("Oversized chunk trailers from Antigravity RPC");
+                        }
                         return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
                     }
                     if size_line == "\r\n" {

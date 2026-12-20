@@ -81,17 +81,19 @@ const LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V12: u32 = 12;
 // Billing fields change CachedSourceEntry's positional layout. Copilot's
 // released v12 envelope must reparse rather than decode it as the new layout.
 // Copilot is dispatched by namespace before the other envelope versions.
-const COPILOT_CACHE_FORMAT_VERSION: u32 = 16;
+const COPILOT_CACHE_FORMAT_VERSION: u32 = 22;
 const HINDSIGHT_CACHE_FORMAT_VERSION: u32 = 19;
 // Store confirmed response IDs outside the shared message layout. This
 // preserves unrelated clients' shards, especially retained Claude history.
 const CODEX_CACHE_FORMAT_VERSION: u32 = 21;
-const GROK_CACHE_FORMAT_VERSION: u32 = 19;
+const GROK_CACHE_FORMAT_VERSION: u32 = 23;
 const _: () = assert!(CODEX_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
 // Store the append checkpoint only on Droid shards.
-const DROID_CACHE_FORMAT_VERSION: u32 = 20;
+const DROID_CACHE_FORMAT_VERSION: u32 = 24;
 const _: () = assert!(DROID_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
 const _: () = assert!(DROID_CACHE_FORMAT_VERSION != CODEX_CACHE_FORMAT_VERSION);
+const _: () = assert!(GROK_CACHE_FORMAT_VERSION > CODEX_CACHE_FORMAT_VERSION);
+const _: () = assert!(COPILOT_CACHE_FORMAT_VERSION > CODEX_CACHE_FORMAT_VERSION);
 // Gemini appends the headless request scope beside each entry's messages.
 const GEMINI_CACHE_FORMAT_VERSION: u32 = 18;
 const _: () = assert!(GEMINI_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
@@ -14702,11 +14704,8 @@ mod tests {
             agent: ContextOrigin::Record,
             workspace: None,
         });
-        // Claude's v16 decoder shares Copilot's current number.
-        assert_eq!(
-            LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V16,
-            COPILOT_CACHE_FORMAT_VERSION
-        );
+        // Claude's legacy v16 envelope must remain readable by Claude while
+        // being stale for the current Copilot namespace.
         let legacy_claude = dir.path().join("claude-v13.bin");
         let legacy_envelope = CachedShardEnvelope {
             format_version: LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V16,
