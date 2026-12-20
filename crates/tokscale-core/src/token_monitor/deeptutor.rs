@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 use tracing::warn;
@@ -27,6 +27,11 @@ const MAX_ROWS: usize = 100_000;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const CACHE_VERSION: u32 = 1;
+
+// Machine-readable stderr lines for Token Monitor. Never include the ledger
+// path, account, error text, or usage data. A successful scan stays silent.
+const STALE: &[u8] = b"TOKSCALE_DEEPTUTOR_STATUS=stale\n";
+const UNAVAILABLE: &[u8] = b"TOKSCALE_DEEPTUTOR_STATUS=unavailable\n";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Row {
@@ -74,11 +79,15 @@ fn configured_path(enabled: bool, db: Option<String>, home: Option<String>) -> O
 /// cache. No configured source returns no messages; failed reads may return the
 /// last complete snapshot with a warning rather than claim fresh zero usage.
 pub fn parse(scope: &Scope) -> Vec<UnifiedMessage> {
-    let Some(db) = configured_path(
-        scope.use_env_roots,
-        std::env::var("TOKEN_MONITOR_DEEPTUTOR_DB_PATH").ok(),
-        std::env::var("DEEPTUTOR_HOME").ok(),
-    ) else {
+    let db = std::env::var("TOKEN_MONITOR_DEEPTUTOR_DB_PATH").ok();
+    let home = std::env::var("DEEPTUTOR_HOME").ok();
+    let configured = db.iter().chain(&home).any(|value| !value.trim().is_empty());
+    let Some(db) = configured_path(scope.use_env_roots, db, home) else {
+        if scope.use_env_roots && configured {
+            // An invalid path is not an empty ledger. Unconfigured and isolated
+            // scans should not report a failure for an intentionally absent source.
+            let _ = io::stderr().write_all(UNAVAILABLE);
+        }
         return Vec::new();
     };
     let cache = crate::paths::get_cache_dir()
@@ -153,6 +162,12 @@ fn lock_cache(cache: &Path) -> io::Result<File> {
 /// Source failures retain the last compatible cache; a valid empty ledger clears
 /// it. A concurrent source change or unavailable lock suppresses cache writes.
 fn parse_with(db: &Path, cache: &Path) -> Vec<UnifiedMessage> {
+    parse_reporting(db, cache, io::stderr())
+}
+
+/// Reports a failed source read once per shared scan, independently of logging.
+/// Cache publication errors do not downgrade a successful read.
+fn parse_reporting(db: &Path, cache: &Path, mut status: impl Write) -> Vec<UnifiedMessage> {
     let cache_lock = match lock_cache(cache) {
         Ok(file) => Some(file),
         Err(error) => {
@@ -189,7 +204,8 @@ fn parse_with(db: &Path, cache: &Path) -> Vec<UnifiedMessage> {
         Ok(Some(snapshot)) => Some(snapshot),
         Ok(None) => saved,
         Err(error) => {
-            warn!(%error, "DeepTutor usage read failed; retaining last complete snapshot");
+            let _ = status.write_all(if saved.is_some() { STALE } else { UNAVAILABLE });
+            warn!(%error, "DeepTutor usage read failed; retaining last complete snapshot if available");
             saved
         }
     };
@@ -585,6 +601,32 @@ mod tests {
     }
 
     #[test]
+    fn source_status_distinguishes_stale_and_unavailable_from_a_valid_empty_ledger() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("private-account.sqlite3");
+        let cache = temp.path().join("cache.json");
+        let mut status = Vec::new();
+        assert!(parse_reporting(&db, &cache, &mut status).is_empty());
+        assert_eq!(status, b"TOKSCALE_DEEPTUTOR_STATUS=unavailable\n");
+
+        status.clear();
+        let conn = fixture(&db);
+        assert!(parse_reporting(&db, &cache, &mut status).is_empty());
+        assert!(parse_reporting(&db, &cache, &mut status).is_empty());
+        assert!(status.is_empty());
+        insert(&conn, "a", false);
+        insert(&conn, "b", true);
+        let complete = parse_reporting(&db, &cache, &mut status);
+        assert_eq!(complete.len(), 2);
+        assert!(status.is_empty());
+        drop(conn);
+
+        std::fs::write(&db, b"invalid ledger").unwrap();
+        assert_eq!(parse_reporting(&db, &cache, &mut status), complete);
+        assert_eq!(status, b"TOKSCALE_DEEPTUTOR_STATUS=stale\n");
+    }
+
+    #[test]
     fn temporarily_missing_ledger_retains_last_complete_read() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().join("usage.sqlite3");
@@ -655,7 +697,9 @@ mod tests {
             ["x".repeat(MAX_JSON_BYTES + 1)],
         )
         .unwrap();
-        assert_eq!(parse_with(&db, &cache), complete);
+        let mut status = Vec::new();
+        assert_eq!(parse_reporting(&db, &cache, &mut status), complete);
+        assert_eq!(status, STALE);
         assert_eq!(std::fs::read(&cache).unwrap(), cached_bytes);
     }
 
