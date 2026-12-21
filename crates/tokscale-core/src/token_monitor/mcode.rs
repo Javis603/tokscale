@@ -23,6 +23,7 @@
 //!
 //! A turn that upstream already counted from a headless capture is skipped
 //! for main-model assistant rows; advisor calls under that turn stay counted.
+//! Captured calls also cover matching SQLite rows if history is unavailable.
 //! What upstream counted is taken from its lane's own output, recorded right
 //! after it parsed, never by reading the captures again.
 //!
@@ -224,11 +225,66 @@ impl AdvisorUsageKey {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CaptureUsageKey {
+    turn: String,
+    provider: String,
+    model: String,
+    buckets: [i64; 4],
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct CapturedUsage(HashMap<String, HashMap<CaptureUsageKey, usize>>);
+
+impl CapturedUsage {
+    pub(super) fn record(&mut self, message: &UnifiedMessage, dedup_key: &str) {
+        if message.agent.as_deref() != Some("headless") {
+            return;
+        }
+        let Some((session, turn)) = headless_turn(dedup_key) else {
+            return;
+        };
+        let tokens = &message.tokens;
+        let key = CaptureUsageKey {
+            turn,
+            provider: message.provider_id.to_string(),
+            model: message.model_id.to_string(),
+            buckets: [
+                tokens.input,
+                tokens.output,
+                tokens.cache_read,
+                tokens.cache_write,
+            ],
+        };
+        *self.0.entry(session).or_default().entry(key).or_default() += 1;
+    }
+
+    fn consume(&mut self, session: &str, row: &Row) -> bool {
+        let Some(counts) = self.0.get_mut(session) else {
+            return false;
+        };
+        // Capture timestamps can describe the completed turn rather than the
+        // assistant call. Require the same turn, model and four token buckets.
+        let key = CaptureUsageKey {
+            turn: row.turn_id.clone(),
+            provider: row.provider.clone(),
+            model: row.model.clone(),
+            buckets: [row.input, row.output, row.cache_read, row.cache_write],
+        };
+        let Some(count) = counts.get_mut(&key).filter(|count| **count > 0) else {
+            return false;
+        };
+        *count -= 1;
+        true
+    }
+}
+
 #[derive(Default)]
 struct UsageMessages {
     messages: Vec<UnifiedMessage>,
     seen: HashSet<String>,
     assistant_counts: HashMap<String, HashMap<AssistantUsageKey, usize>>,
+    captures: CapturedUsage,
     sqlite_advisors: HashMap<AdvisorUsageKey, usize>,
     history_advisors: Vec<(AdvisorUsageKey, UnifiedMessage)>,
 }
@@ -287,7 +343,10 @@ fn parse_with(scope: &Scope, cache_path: &Path) -> Vec<UnifiedMessage> {
     .filter(|(_, root)| root.ends_with("v2/sessions"))
     .filter_map(|(_, root)| std::fs::canonicalize(root).ok())
     .collect();
-    let mut messages = UsageMessages::default();
+    let mut messages = UsageMessages {
+        captures: scope.counted.mcode_captures.clone(),
+        ..UsageMessages::default()
+    };
     let mut projections = Vec::new();
     for data_dir in data_dirs(scope.home_dir, scope.use_env_roots) {
         let sessions_root = data_dir.join(SESSIONS_PATH);
@@ -726,6 +785,9 @@ fn append_history(
         }
         if first_copy {
             *counts.entry(row.assistant_usage_key()).or_insert(0) += 1;
+            // History and capture can describe the same call. Use its exact
+            // history match first and leave only extra captures as fallback.
+            messages.captures.consume(session_id, &row);
         }
         if captured.contains(&(session_id.to_string(), row.turn_id.clone())) {
             continue;
@@ -761,6 +823,9 @@ fn append_projection(
             .filter(|count| **count > 0)
         {
             *count -= 1;
+            continue;
+        }
+        if messages.captures.consume(session_id, &row) {
             continue;
         }
         let key = AdvisorUsageKey::new(session_id, &row);
@@ -947,7 +1012,7 @@ mod tests {
             .iter()
             .flat_map(|path| crate::sessions::mcode::parse_mcode_file(path))
             .collect();
-        Counted::from_messages(&messages)
+        Counted::from_messages(&crate::sessions::mcode::runtime::reconcile(messages))
     }
 
     fn scan_with(home: &Path, use_env_roots: bool, counted: &Counted) -> Vec<UnifiedMessage> {
@@ -1454,6 +1519,57 @@ mod tests {
             .dedup_key
             .as_deref()
             .is_some_and(|k| k.starts_with(&format!("mcode:usage:{SESSION}:")))));
+    }
+
+    #[test]
+    #[serial]
+    fn headless_mcode_capture_covers_main_sqlite_usage_without_history() {
+        let _env = clear_env();
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join(".minimax");
+        let session = session_dir(&store);
+        write_capture(home.path(), "turn-1");
+        let db_dir = store.join("v2/sqlite");
+        fs::create_dir_all(&db_dir).unwrap();
+        let db = rusqlite::Connection::open(db_dir.join("runtime-state.sqlite")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TABLE local_runtime_token_usage (id INTEGER PRIMARY KEY, session_id TEXT, turn_id TEXT, model TEXT, ts INTEGER, input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER DEFAULT 0, cache_read_tokens INTEGER DEFAULT 0, cache_write_tokens INTEGER DEFAULT 0);
+             INSERT INTO local_runtime_token_usage (session_id, turn_id, model, ts, input_tokens, output_tokens, cache_read_tokens) VALUES
+               ('{SESSION}','turn-1','minimax/MiniMax-M2.5',1791050552000,704,20,300),
+               ('{SESSION}','turn-1','custom_provider:openai-codex/gpt-6.1-sol',1791050552001,704,20,300),
+               ('{SESSION}','turn-1','minimax/MiniMax-M2.5',1791050552002,50,20,200);"
+        )).unwrap();
+        let summaries = || {
+            scan(home.path(), true)
+                .into_iter()
+                .map(|message| {
+                    (
+                        message.model_id,
+                        message.tokens.input,
+                        message.message_count,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = vec![
+            ("gpt-6.1-sol".into(), 704, 0),
+            ("MiniMax-M2.5".into(), 50, 0),
+        ];
+        assert_eq!(summaries(), expected);
+
+        // A history row already explains the capture. An extra SQLite-only
+        // call with the same counters must still survive as its own record.
+        let mut history: serde_json::Value =
+            serde_json::from_str(&assistant("main", "turn-1", 1791050552000, 704)).unwrap();
+        history["message"]["usage"]["cacheWrite"] = 0.into();
+        fs::write(session.join("messages.jsonl"), history.to_string()).unwrap();
+        db.execute(
+            "INSERT INTO local_runtime_token_usage (session_id, turn_id, model, ts, input_tokens, output_tokens, cache_read_tokens) VALUES (?1, 'turn-1', 'minimax/MiniMax-M2.5', 1791050552003, 704, 20, 300)",
+            [SESSION],
+        ).unwrap();
+        let mut expected = expected;
+        expected.push(("MiniMax-M2.5".into(), 704, 0));
+        assert_eq!(summaries(), expected);
     }
 
     #[test]
