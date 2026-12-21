@@ -10628,14 +10628,13 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
         .par_iter()
         .flat_map(|path| sessions::mcode::parse_mcode_file(path))
         .collect();
+    let token_monitor_counted = token_monitor::Counted::from_messages(&mcode_raw);
     let mut mcode_seen = HashSet::new();
     let mcode = mcode_raw
         .into_iter()
         .filter(|message| should_keep_deduped_message(&mut mcode_seen, message))
         .collect();
-    let mcode = sessions::mcode::runtime::reconcile(mcode);
-    let token_monitor_counted = token_monitor::Counted::from_messages(&mcode);
-    let mcode_msgs: Vec<ParsedMessage> = mcode
+    let mcode_msgs: Vec<ParsedMessage> = sessions::mcode::runtime::reconcile(mcode)
         .into_iter()
         .map(|message| unified_to_parsed(&message))
         .collect();

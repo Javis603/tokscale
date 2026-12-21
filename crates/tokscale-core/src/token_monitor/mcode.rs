@@ -171,6 +171,10 @@ struct Row {
 type AssistantUsageKey = (String, i64, i64, i64, i64, i64);
 
 impl Row {
+    fn usage_buckets(&self) -> UsageBuckets {
+        [self.input, self.output, self.cache_read, self.cache_write]
+    }
+
     fn assistant_usage_key(&self) -> AssistantUsageKey {
         (
             self.turn_id.clone(),
@@ -226,52 +230,132 @@ impl AdvisorUsageKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CaptureUsageKey {
+struct CaptureModelKey {
     turn: String,
     provider: String,
     model: String,
-    buckets: [i64; 4],
+}
+
+impl CaptureModelKey {
+    fn from_row(row: &Row) -> Self {
+        Self {
+            turn: row.turn_id.clone(),
+            provider: row.provider.clone(),
+            model: row.model.clone(),
+        }
+    }
+}
+
+type UsageBuckets = [i64; 4];
+
+fn add_buckets(total: &mut UsageBuckets, buckets: UsageBuckets) {
+    for (total, value) in total.iter_mut().zip(buckets) {
+        *total = total.saturating_add(value);
+    }
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct CapturedUsage(HashMap<String, HashMap<CaptureUsageKey, usize>>);
+struct CaptureUsage {
+    remaining: HashMap<UsageBuckets, usize>,
+    captured_total: UsageBuckets,
+    projected_total: UsageBuckets,
+    projected_count: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct CapturedUsage(HashMap<String, HashMap<CaptureModelKey, CaptureUsage>>);
 
 impl CapturedUsage {
-    pub(super) fn record(&mut self, message: &UnifiedMessage, dedup_key: &str) {
-        if message.agent.as_deref() != Some("headless") {
-            return;
-        }
-        let Some((session, turn)) = headless_turn(dedup_key) else {
-            return;
+    pub(super) fn from_messages(messages: &[UnifiedMessage]) -> Self {
+        let is_capture = |message: &UnifiedMessage| {
+            message.client == CLIENT_ID && message.agent.as_deref() == Some("headless")
         };
-        let tokens = &message.tokens;
-        let key = CaptureUsageKey {
-            turn,
-            provider: message.provider_id.to_string(),
-            model: message.model_id.to_string(),
-            buckets: [
+        let sessions: HashSet<_> = messages
+            .iter()
+            .filter(|message| is_capture(message))
+            .map(|message| message.session_id.as_str())
+            .collect();
+        let mut result = Self::default();
+        if sessions.is_empty() {
+            return result;
+        }
+        // The local-client hook receives raw rows. Reuse upstream's selection
+        // within captured sessions so both hooks supply the same evidence.
+        let mut seen = HashSet::new();
+        let candidates = messages
+            .iter()
+            .filter(|message| {
+                message.client == CLIENT_ID && sessions.contains(message.session_id.as_str())
+            })
+            .filter(|message| crate::should_keep_deduped_message(&mut seen, message))
+            .cloned()
+            .collect();
+        for message in crate::sessions::mcode::runtime::reconcile(candidates) {
+            if !is_capture(&message) {
+                continue;
+            }
+            let Some((session, turn)) = message.dedup_key.as_deref().and_then(headless_turn) else {
+                continue;
+            };
+            let key = CaptureModelKey {
+                turn,
+                provider: message.provider_id.to_string(),
+                model: message.model_id.to_string(),
+            };
+            let tokens = &message.tokens;
+            let buckets = [
                 tokens.input,
                 tokens.output,
                 tokens.cache_read,
                 tokens.cache_write,
-            ],
-        };
-        *self.0.entry(session).or_default().entry(key).or_default() += 1;
+            ];
+            let usage = result.0.entry(session).or_default().entry(key).or_default();
+            *usage.remaining.entry(buckets).or_default() += 1;
+            add_buckets(&mut usage.captured_total, buckets);
+        }
+        result
+    }
+
+    fn record_projection(&mut self, session: &str, row: &Row) {
+        let buckets = row.usage_buckets();
+        if buckets == [0; 4] {
+            return;
+        }
+        if let Some(usage) = self
+            .0
+            .get_mut(session)
+            .and_then(|models| models.get_mut(&CaptureModelKey::from_row(row)))
+        {
+            add_buckets(&mut usage.projected_total, buckets);
+            usage.projected_count += 1;
+        }
+    }
+
+    fn covers_projection(&self, session: &str, row: &Row) -> bool {
+        // An exec.completed capture can aggregate multiple calls. Compare all
+        // distinct projections for the model and turn, never a guessed subset.
+        row.usage_buckets() != [0; 4]
+            && self
+                .0
+                .get(session)
+                .and_then(|models| models.get(&CaptureModelKey::from_row(row)))
+                .is_some_and(|usage| {
+                    usage.projected_count > 1
+                        && usage.captured_total == usage.projected_total
+                        && usage.remaining.values().any(|count| *count > 0)
+                })
     }
 
     fn consume(&mut self, session: &str, row: &Row) -> bool {
-        let Some(counts) = self.0.get_mut(session) else {
-            return false;
-        };
         // Capture timestamps can describe the completed turn rather than the
-        // assistant call. Require the same turn, model and four token buckets.
-        let key = CaptureUsageKey {
-            turn: row.turn_id.clone(),
-            provider: row.provider.clone(),
-            model: row.model.clone(),
-            buckets: [row.input, row.output, row.cache_read, row.cache_write],
-        };
-        let Some(count) = counts.get_mut(&key).filter(|count| **count > 0) else {
+        // assistant call. Require the same turn, provider, model and buckets.
+        let Some(count) = self
+            .0
+            .get_mut(session)
+            .and_then(|models| models.get_mut(&CaptureModelKey::from_row(row)))
+            .and_then(|usage| usage.remaining.get_mut(&row.usage_buckets()))
+            .filter(|count| **count > 0)
+        else {
             return false;
         };
         *count -= 1;
@@ -367,7 +451,15 @@ fn parse_with(scope: &Scope, cache_path: &Path) -> Vec<UnifiedMessage> {
                 .into_iter()
                 .flat_map(|path| cached_rows(&path, &loaded, &mut next));
             append_history(&session_id, &session, rows, &captured, &mut messages);
-            if let Some(db_rows) = usage.remove(&session_id) {
+            if let Some(mut db_rows) = usage.remove(&session_id) {
+                db_rows.retain(|row| {
+                    // Copies of a projection contribute only one set of tokens.
+                    if !messages.seen.insert(projection_key(&session_id, row)) {
+                        return false;
+                    }
+                    messages.captures.record_projection(&session_id, row);
+                    true
+                });
                 projections.push((session_id, session, db_rows));
             }
         }
@@ -801,6 +893,13 @@ fn append_history(
     }
 }
 
+fn projection_key(session_id: &str, row: &Row) -> String {
+    format!(
+        "mcode:usage:{session_id}:{}:{}",
+        row.message_id, row.timestamp
+    )
+}
+
 fn append_projection(
     session_id: &str,
     session: &SessionMetadata,
@@ -809,14 +908,6 @@ fn append_projection(
 ) {
     let mut counts = messages.assistant_counts.get_mut(session_id);
     for row in rows {
-        let dedup_key = format!(
-            "mcode:usage:{session_id}:{}:{}",
-            row.message_id, row.timestamp
-        );
-        // A copied SQLite row must only consume one history match.
-        if !messages.seen.insert(dedup_key.clone()) {
-            continue;
-        }
         if let Some(count) = counts
             .as_mut()
             .and_then(|counts| counts.get_mut(&row.assistant_usage_key()))
@@ -825,10 +916,13 @@ fn append_projection(
             *count -= 1;
             continue;
         }
-        if messages.captures.consume(session_id, &row) {
+        if messages.captures.covers_projection(session_id, &row)
+            || messages.captures.consume(session_id, &row)
+        {
             continue;
         }
         let key = AdvisorUsageKey::new(session_id, &row);
+        let dedup_key = projection_key(session_id, &row);
         let mut message = session.usage_message(session_id, row, dedup_key);
         message.message_count = 0;
         message.is_turn_start = false;
@@ -1012,7 +1106,7 @@ mod tests {
             .iter()
             .flat_map(|path| crate::sessions::mcode::parse_mcode_file(path))
             .collect();
-        Counted::from_messages(&crate::sessions::mcode::runtime::reconcile(messages))
+        Counted::from_messages(&messages)
     }
 
     fn scan_with(home: &Path, use_env_roots: bool, counted: &Counted) -> Vec<UnifiedMessage> {
@@ -1570,6 +1664,31 @@ mod tests {
         let mut expected = expected;
         expected.push(("MiniMax-M2.5".into(), 704, 0));
         assert_eq!(summaries(), expected);
+    }
+
+    #[test]
+    #[serial]
+    fn mcode_aggregate_capture_covers_multiple_sqlite_calls_without_history() {
+        let _env = clear_env();
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join(".minimax");
+        session_dir(&store);
+        write_capture(home.path(), "turn-1");
+        let db_dir = store.join("v2/sqlite");
+        fs::create_dir_all(&db_dir).unwrap();
+        let db = rusqlite::Connection::open(db_dir.join("runtime-state.sqlite")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TABLE local_runtime_token_usage (id INTEGER PRIMARY KEY, session_id TEXT, turn_id TEXT, model TEXT, ts INTEGER, input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER DEFAULT 0, cache_read_tokens INTEGER DEFAULT 0, cache_write_tokens INTEGER DEFAULT 0);
+             INSERT INTO local_runtime_token_usage (session_id, turn_id, model, ts, input_tokens, output_tokens, cache_read_tokens) VALUES
+               ('{SESSION}','turn-1','minimax/MiniMax-M2.5',1791050552000,100,5,100),
+               ('{SESSION}','turn-1','minimax/MiniMax-M2.5',1791050552100,604,15,200),
+               ('{SESSION}','turn-1','custom_provider:openai-codex/gpt-6.1-sol',1791050552200,50,20,200);"
+        )).unwrap();
+        let messages = scan(home.path(), true);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].model_id, "gpt-6.1-sol");
+        assert_eq!(messages[0].tokens.total(), 270);
+        assert_eq!(messages[0].message_count, 0);
     }
 
     #[test]

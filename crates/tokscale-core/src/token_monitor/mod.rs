@@ -71,7 +71,6 @@ impl Counted {
     /// clients' messages in the same buffer are ignored.
     pub fn from_messages(messages: &[UnifiedMessage]) -> Self {
         let mut dedup_keys: HashMap<String, Vec<String>> = HashMap::new();
-        let mut mcode_captures = mcode::CapturedUsage::default();
         for message in messages {
             if !SUPPLEMENTS
                 .iter()
@@ -80,7 +79,6 @@ impl Counted {
                 continue;
             }
             if let Some(key) = &message.dedup_key {
-                mcode_captures.record(message, key);
                 dedup_keys
                     .entry(message.client.to_string())
                     .or_default()
@@ -89,7 +87,7 @@ impl Counted {
         }
         Self {
             dedup_keys,
-            mcode_captures,
+            mcode_captures: mcode::CapturedUsage::from_messages(messages),
         }
     }
 
