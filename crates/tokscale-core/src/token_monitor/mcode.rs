@@ -17,7 +17,8 @@
 //! advisor calls (`tool`, `proactive`, and `final` review modes), though early
 //! releases left `model` empty. Main turns come from `messages.jsonl`;
 //! `local_runtime_token_usage` supplements advisor calls after subtracting
-//! main-model rows already present in `messages.jsonl`. Advisor tool results
+//! main-model rows already present in `messages.jsonl`, across copies of the
+//! same session in scanned stores. Advisor tool results
 //! supply usage missing from SQLite, including older stores with empty models.
 //!
 //! A turn that upstream already counted from a headless capture is skipped
@@ -166,6 +167,21 @@ struct Row {
     reasoning: i64,
 }
 
+type AssistantUsageKey = (String, i64, i64, i64, i64, i64);
+
+impl Row {
+    fn assistant_usage_key(&self) -> AssistantUsageKey {
+        (
+            self.turn_id.clone(),
+            self.timestamp,
+            self.input,
+            self.output,
+            self.cache_read,
+            self.cache_write,
+        )
+    }
+}
+
 /// File length and mtime.
 type Fingerprint = (u64, u128);
 
@@ -212,6 +228,7 @@ impl AdvisorUsageKey {
 struct UsageMessages {
     messages: Vec<UnifiedMessage>,
     seen: HashSet<String>,
+    assistant_counts: HashMap<String, HashMap<AssistantUsageKey, usize>>,
     sqlite_advisors: HashMap<AdvisorUsageKey, usize>,
     history_advisors: Vec<(AdvisorUsageKey, UnifiedMessage)>,
 }
@@ -271,6 +288,7 @@ fn parse_with(scope: &Scope, cache_path: &Path) -> Vec<UnifiedMessage> {
     .filter_map(|(_, root)| std::fs::canonicalize(root).ok())
     .collect();
     let mut messages = UsageMessages::default();
+    let mut projections = Vec::new();
     for data_dir in data_dirs(scope.home_dir, scope.use_env_roots) {
         let sessions_root = data_dir.join(SESSIONS_PATH);
         // `.mavis` is often a link to `.minimax`; read each store once.
@@ -289,20 +307,19 @@ fn parse_with(scope: &Scope, cache_path: &Path) -> Vec<UnifiedMessage> {
             let rows = history_files(&session_dir)
                 .into_iter()
                 .flat_map(|path| cached_rows(&path, &loaded, &mut next));
-            let db_rows = usage.remove(&session_id).unwrap_or_default();
-            append_session_messages(
-                &session_id,
-                &session,
-                rows,
-                db_rows,
-                &captured,
-                &mut messages,
-            );
+            append_history(&session_id, &session, rows, &captured, &mut messages);
+            if let Some(db_rows) = usage.remove(&session_id) {
+                projections.push((session_id, session, db_rows));
+            }
         }
     }
     // Rewrite only on a change; most scans find every file unchanged.
     if next != loaded {
         save_cache(cache_path, &next);
+    }
+    // All copies contribute their history before any SQLite row is classified.
+    for (session_id, session, rows) in projections {
+        append_projection(&session_id, &session, rows, &mut messages);
     }
     messages.finish()
 }
@@ -343,7 +360,36 @@ fn session_dirs(sessions_root: &Path) -> Vec<PathBuf> {
 #[derive(Debug, Default, Clone)]
 struct SessionMetadata {
     title: Option<String>,
-    workspace: Option<String>,
+    workspace_key: Option<String>,
+    workspace_label: Option<String>,
+}
+
+impl SessionMetadata {
+    fn usage_message(&self, session_id: &str, row: Row, dedup_key: String) -> UnifiedMessage {
+        let tokens = TokenBreakdown {
+            input: row.input,
+            output: row.output,
+            cache_read: row.cache_read,
+            cache_write: row.cache_write,
+            cache_write_1h: 0,
+            reasoning: row.reasoning,
+        };
+        let mut message = UnifiedMessage::new_with_dedup(
+            CLIENT_ID,
+            row.model,
+            row.provider,
+            session_id,
+            row.timestamp,
+            tokens,
+            0.0,
+            Some(dedup_key),
+        );
+        message.session_title = self.title.clone().map(Into::into);
+        if self.workspace_key.is_some() {
+            message.set_workspace(self.workspace_key.clone(), self.workspace_label.clone());
+        }
+        message
+    }
 }
 
 /// Session labels and runtime usage projection from `runtime-state.sqlite`.
@@ -370,7 +416,16 @@ fn runtime_db(data_dir: &Path) -> (HashMap<String, SessionMetadata>, HashMap<Str
             let session_id: String = row.get(0)?;
             let title = non_empty(row.get::<_, Option<String>>(1)?);
             let workspace: Option<String> = row.get(2)?;
-            metadata.insert(session_id, SessionMetadata { title, workspace });
+            let workspace_key = workspace.as_deref().and_then(normalize_workspace_key);
+            let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
+            metadata.insert(
+                session_id,
+                SessionMetadata {
+                    title,
+                    workspace_key,
+                    workspace_label,
+                },
+            );
             Ok(())
         },
     );
@@ -640,102 +695,80 @@ fn normalize_timestamp(timestamp: i64) -> i64 {
     }
 }
 
-fn append_session_messages(
+fn append_history(
     session_id: &str,
     session: &SessionMetadata,
     rows: impl Iterator<Item = Row>,
-    db_rows: Vec<Row>,
     captured: &HashSet<(String, String)>,
     messages: &mut UsageMessages,
 ) {
-    let workspace_key = session
-        .workspace
-        .as_deref()
-        .and_then(normalize_workspace_key);
-    let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
-    let assistant_key = |r: &Row| {
-        (
-            r.turn_id.clone(),
-            r.timestamp,
-            r.input,
-            r.output,
-            r.cache_read,
-            r.cache_write,
-        )
-    };
+    let counts = messages
+        .assistant_counts
+        .entry(session_id.to_string())
+        .or_default();
     let mut seen = HashSet::new();
     let mut started_turns = HashSet::new();
-    let mut assistant_counts = HashMap::new();
-    let mut push = |row: Row, dedup_key: String, from_sqlite: bool| {
-        let advisor_key =
-            (row.advisor_result || from_sqlite).then(|| AdvisorUsageKey::new(session_id, &row));
-        let tokens = TokenBreakdown {
-            input: row.input,
-            output: row.output,
-            cache_read: row.cache_read,
-            cache_write: row.cache_write,
-            cache_write_1h: 0,
-            reasoning: row.reasoning,
-        };
-        let mut message = UnifiedMessage::new_with_dedup(
-            CLIENT_ID,
-            row.model,
-            row.provider,
-            session_id,
-            row.timestamp,
-            tokens,
-            0.0,
-            Some(dedup_key.clone()),
-        );
-        if advisor_key.is_some() {
-            message.message_count = 0;
-            message.is_turn_start = false;
-        } else {
-            message.is_turn_start = started_turns.insert(row.turn_id);
-        }
-        if !messages.seen.insert(dedup_key) {
-            return;
-        }
-        message.session_title = session.title.clone().map(Into::into);
-        if workspace_key.is_some() {
-            message.set_workspace(workspace_key.clone(), workspace_label.clone());
-        }
-        if let Some(key) = advisor_key {
-            if row.advisor_result {
-                messages.history_advisors.push((key, message));
-                return;
-            }
-            *messages.sqlite_advisors.entry(key).or_default() += 1;
-        }
-        messages.messages.push(message);
-    };
-
     for row in rows {
         if !seen.insert(row.message_id.clone()) {
             continue;
         }
-        if !row.advisor_result {
-            *assistant_counts.entry(assistant_key(&row)).or_insert(0) += 1;
-            if captured.contains(&(session_id.to_string(), row.turn_id.clone())) {
-                continue;
-            }
-        }
         let dedup_key = format!("mcode:store:{session_id}:{}", row.message_id);
-        push(row, dedup_key, false);
-    }
-    for row in db_rows {
-        if let Some(n) = assistant_counts
-            .get_mut(&assistant_key(&row))
-            .filter(|n| **n > 0)
-        {
-            *n -= 1;
+        let first_copy = messages.seen.insert(dedup_key.clone());
+        if row.advisor_result {
+            if first_copy {
+                let key = AdvisorUsageKey::new(session_id, &row);
+                let mut message = session.usage_message(session_id, row, dedup_key);
+                message.message_count = 0;
+                message.is_turn_start = false;
+                messages.history_advisors.push((key, message));
+            }
             continue;
         }
+        if first_copy {
+            *counts.entry(row.assistant_usage_key()).or_insert(0) += 1;
+        }
+        if captured.contains(&(session_id.to_string(), row.turn_id.clone())) {
+            continue;
+        }
+        let is_turn_start = started_turns.insert(row.turn_id.clone());
+        if first_copy {
+            let mut message = session.usage_message(session_id, row, dedup_key);
+            message.is_turn_start = is_turn_start;
+            messages.messages.push(message);
+        }
+    }
+}
+
+fn append_projection(
+    session_id: &str,
+    session: &SessionMetadata,
+    rows: Vec<Row>,
+    messages: &mut UsageMessages,
+) {
+    let mut counts = messages.assistant_counts.get_mut(session_id);
+    for row in rows {
         let dedup_key = format!(
             "mcode:usage:{session_id}:{}:{}",
             row.message_id, row.timestamp
         );
-        push(row, dedup_key, true);
+        // A copied SQLite row must only consume one history match.
+        if !messages.seen.insert(dedup_key.clone()) {
+            continue;
+        }
+        if let Some(count) = counts
+            .as_mut()
+            .and_then(|counts| counts.get_mut(&row.assistant_usage_key()))
+            .filter(|count| **count > 0)
+        {
+            *count -= 1;
+            continue;
+        }
+        let key = AdvisorUsageKey::new(session_id, &row);
+        let mut message = session.usage_message(session_id, row, dedup_key);
+        message.message_count = 0;
+        message.is_turn_start = false;
+        *messages.sqlite_advisors.entry(key).or_default() += 1;
+        messages.messages.push(message);
     }
 }
 
@@ -1464,8 +1497,8 @@ mod tests {
         };
         check(vec![(250, 0), (250, 0)]);
 
-        // The projection and the history can survive in different copies of
-        // the same store. SQLite covers one of the two equal consultations.
+        // History and projection can survive in different copies of a store.
+        // SQLite repeats the captured assistant and covers one consultation.
         let copied_store = home.path().join(".minimax-copy");
         session_dir(&copied_store);
         let db_dir = copied_store.join("v2/sqlite");
@@ -1475,9 +1508,26 @@ mod tests {
             "CREATE TABLE local_runtime_token_usage (id INTEGER PRIMARY KEY, session_id TEXT, turn_id TEXT, model TEXT, ts INTEGER, input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER DEFAULT 0, cache_read_tokens INTEGER DEFAULT 0, cache_write_tokens INTEGER DEFAULT 0);",
         ).unwrap();
         db.execute(
+            "INSERT INTO local_runtime_token_usage (session_id, turn_id, model, ts, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) VALUES (?1, 'turn-1', 'minimax/MiniMax-M2.5', 1796286644078, 1000, 20, 300, 5)",
+            [SESSION],
+        ).unwrap();
+        db.execute(
             "INSERT INTO local_runtime_token_usage (session_id, turn_id, model, ts, input_tokens, output_tokens, cache_read_tokens) VALUES (?1, 'turn-1', ?2, 1796286644292, 50, 20, 200)",
             [SESSION, "custom_provider:openai-codex/gpt-6.1-sol"],
         ).unwrap();
+        check(vec![(50, 200), (250, 0)]);
+
+        // Replaying the same projection from another copy consumes no matches.
+        drop(db);
+        let second_copy = home.path().join(".minimax-second-copy");
+        session_dir(&second_copy);
+        let second_db_dir = second_copy.join("v2/sqlite");
+        fs::create_dir_all(&second_db_dir).unwrap();
+        fs::copy(
+            db_dir.join("runtime-state.sqlite"),
+            second_db_dir.join("runtime-state.sqlite"),
+        )
+        .unwrap();
         check(vec![(50, 200), (250, 0)]);
     }
 }
