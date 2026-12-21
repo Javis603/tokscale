@@ -798,3 +798,56 @@ fn antigravity_null_trajectory_metadata_keeps_warm_usage_current() {
         assert_eq!(total(scan(home.path(), &clients)), 300);
     }
 }
+
+#[test]
+#[serial_test::serial]
+fn antigravity_local_graph_reuses_source_cache() {
+    let home = tempfile::TempDir::new().unwrap();
+    let _env = cache_env(home.path());
+    let mut recovery_env = paths::test_env::EnvGuard::capture(&["TOKSCALE_RECOVERY_DISABLE"]);
+    recovery_env.remove("TOKSCALE_RECOVERY_DISABLE");
+    let (path, conn) = database(home.path(), "antigravity", "graph-cached");
+    drop(conn);
+    let home_str = home.path().to_string_lossy().into_owned();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let run = |req| {
+        rt.block_on(generate_graph_with_loaded_pricing(
+            ReportOptions {
+                home_dir: Some(home_str.clone()),
+                clients: Some(vec!["antigravity-extension".into()]),
+                use_env_roots: false,
+                ..Default::default()
+            },
+            None,
+            req,
+            None,
+            FactorySubscriptionScope::LocalSidecar,
+        ))
+        .unwrap()
+    };
+    let tokens = |req| run(req).summary.total_tokens;
+
+    assert_eq!(tokens(GraphPricingRequirement::Lenient), 120);
+    let mut cache = SourceMessageCache::load();
+    let mut entry = cache
+        .take(
+            CacheIdentity::for_client(ClientId::AntigravityExtension),
+            &path,
+        )
+        .expect("local graph must populate Antigravity cache");
+    entry.messages[0].tokens.input = 777;
+    cache.insert(entry);
+    cache.save_if_dirty();
+
+    assert_eq!(tokens(GraphPricingRequirement::Lenient), 797);
+    let marker = format!(
+        r#"{{"version":1,"home":{}}}"#,
+        serde_json::to_string(&home_str).unwrap()
+    );
+    fs::write(recovery::path(), marker).unwrap();
+    assert_eq!(tokens(GraphPricingRequirement::Lenient), 797);
+
+    let verified = run(GraphPricingRequirement::LenientSourceOnly);
+    assert_eq!(verified.summary.total_tokens, 120);
+    assert!(verified.source_reads["antigravity-extension"].complete());
+}
