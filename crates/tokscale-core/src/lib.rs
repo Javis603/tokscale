@@ -1649,8 +1649,8 @@ trait MessageSink {
     fn factory_subscription_scope(&self) -> FactorySubscriptionScope<'_> {
         FactorySubscriptionScope::LocalSidecar
     }
-    // Graph and submission expose native read completeness and legacy totals.
-    // The model-report cache carries current messages only.
+    // Submission and source-verification graphs expose native read completeness
+    // and legacy totals. Local reports and local graphs reuse the source cache.
     fn needs_antigravity_recount(&self) -> bool {
         true
     }
@@ -1709,6 +1709,10 @@ struct GraphMessageCollector {
 impl MessageSink for GraphMessageCollector {
     fn uses_observed_zed_usage(&self) -> bool {
         true
+    }
+
+    fn needs_antigravity_recount(&self) -> bool {
+        false
     }
 
     fn accept(&mut self, message: UnifiedMessage) {
@@ -8757,6 +8761,10 @@ impl<'a> GraphSink<'a> {
 impl MessageSink for GraphSink<'_> {
     fn uses_observed_zed_usage(&self) -> bool {
         matches!(self.requirement, GraphPricingRequirement::Lenient)
+    }
+
+    fn needs_antigravity_recount(&self) -> bool {
+        !matches!(self.requirement, GraphPricingRequirement::Lenient)
     }
 
     fn accept(&mut self, message: UnifiedMessage) {
@@ -34567,7 +34575,7 @@ mod tests {
                     scanner_settings: scanner::ScannerSettings::default(),
                 },
                 None,
-                GraphPricingRequirement::Lenient,
+                GraphPricingRequirement::LenientSourceOnly,
                 None,
                 FactorySubscriptionScope::LocalSidecar,
             ))
