@@ -12,14 +12,18 @@
 //!   was before each compaction. Compaction keeps the identity of every message
 //!   it retains, so a message id is counted once across the chain.
 //!
-//! The runtime also projects usage into the SQLite `local_runtime_token_usage`
-//! table, but that projection is best effort (write failures are swallowed)
-//! and usually leaves the model empty, so it is read only for Session metadata.
+//! The runtime also projects usage into SQLite `local_runtime_token_usage`
+//! with split cache buckets and `"<provider>/<model>"` for main turns and
+//! advisor calls (`tool`, `proactive`, and `final` review modes), though early
+//! releases left `model` empty. Main turns come from `messages.jsonl`;
+//! `local_runtime_token_usage` supplements advisor calls after subtracting
+//! main-model rows already present in `messages.jsonl`. Advisor tool results
+//! supply usage missing from SQLite, including older stores with empty models.
 //!
 //! A turn that upstream already counted from a headless capture is skipped
-//! here: the capture and the store carry the same Session and turn ids. What
-//! upstream counted is taken from its lane's own output, recorded right after
-//! it parsed, never by reading the captures again.
+//! for main-model assistant rows; advisor calls under that turn stay counted.
+//! What upstream counted is taken from its lane's own output, recorded right
+//! after it parsed, never by reading the captures again.
 //!
 //! History files hold whole conversations, tool output included, and Token
 //! Monitor scans several times a minute, so the usage rows of each file are
@@ -28,16 +32,17 @@
 //! races a write is never cached; the last complete read is served instead.
 
 use super::{js, Scope};
-use crate::sessions::utils::open_readonly_sqlite_opt;
+use crate::sessions::utils::{open_readonly_sqlite_snapshot, sqlite_for_each_row_on, SqliteScan};
 use crate::sessions::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::TokenBreakdown;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const CLIENT_ID: &str = "mcode";
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 const SESSIONS_PATH: &str = "v2/sessions";
 const SESSION_DEPTH: usize = 4;
 const ACTIVE_HISTORY: &str = "messages.jsonl";
@@ -150,6 +155,7 @@ fn named_data_dirs(root: &Path) -> Vec<PathBuf> {
 struct Row {
     message_id: String,
     turn_id: String,
+    advisor_result: bool,
     provider: String,
     model: String,
     timestamp: i64,
@@ -174,6 +180,62 @@ struct Cache {
     version: u32,
     /// Keyed by history file path.
     files: BTreeMap<String, CachedFile>,
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct AdvisorUsageKey {
+    session: String,
+    turn: String,
+    provider: String,
+    model: String,
+    input_with_cache: i64,
+    output: i64,
+}
+
+impl AdvisorUsageKey {
+    fn new(session: &str, row: &Row) -> Self {
+        Self {
+            session: session.to_string(),
+            turn: row.turn_id.clone(),
+            provider: row.provider.clone(),
+            model: row.model.clone(),
+            input_with_cache: row
+                .input
+                .saturating_add(row.cache_read)
+                .saturating_add(row.cache_write),
+            output: row.output,
+        }
+    }
+}
+
+#[derive(Default)]
+struct UsageMessages {
+    messages: Vec<UnifiedMessage>,
+    seen: HashSet<String>,
+    sqlite_advisors: HashMap<AdvisorUsageKey, usize>,
+    history_advisors: Vec<(AdvisorUsageKey, UnifiedMessage)>,
+}
+
+impl UsageMessages {
+    fn finish(self) -> Vec<UnifiedMessage> {
+        let Self {
+            mut messages,
+            mut sqlite_advisors,
+            history_advisors,
+            ..
+        } = self;
+        // The tool result folds cache buckets into input and is recorded later
+        // than the usage projection. Match counts within a turn, including
+        // across copied stores, so two equal calls still count twice.
+        for (key, message) in history_advisors {
+            if let Some(count) = sqlite_advisors.get_mut(&key).filter(|count| **count > 0) {
+                *count -= 1;
+            } else {
+                messages.push(message);
+            }
+        }
+        messages
+    }
 }
 
 pub fn parse(scope: &Scope) -> Vec<UnifiedMessage> {
@@ -208,8 +270,7 @@ fn parse_with(scope: &Scope, cache_path: &Path) -> Vec<UnifiedMessage> {
     .filter(|(_, root)| root.ends_with("v2/sessions"))
     .filter_map(|(_, root)| std::fs::canonicalize(root).ok())
     .collect();
-    let mut seen_messages = HashSet::new();
-    let mut messages = Vec::new();
+    let mut messages = UsageMessages::default();
     for data_dir in data_dirs(scope.home_dir, scope.use_env_roots) {
         let sessions_root = data_dir.join(SESSIONS_PATH);
         // `.mavis` is often a link to `.minimax`; read each store once.
@@ -219,7 +280,7 @@ fn parse_with(scope: &Scope, cache_path: &Path) -> Vec<UnifiedMessage> {
         if !seen_roots.insert(canonical) {
             continue;
         }
-        let metadata = session_metadata(&data_dir);
+        let (metadata, mut usage) = runtime_db(&data_dir);
         for session_dir in session_dirs(&sessions_root) {
             let Some(session_id) = manifest_session_id(&session_dir) else {
                 continue;
@@ -228,19 +289,22 @@ fn parse_with(scope: &Scope, cache_path: &Path) -> Vec<UnifiedMessage> {
             let rows = history_files(&session_dir)
                 .into_iter()
                 .flat_map(|path| cached_rows(&path, &loaded, &mut next));
-            for message in session_messages(&session_id, &session, rows, &captured) {
-                let key = message.dedup_key.clone().unwrap_or_default();
-                if seen_messages.insert(key) {
-                    messages.push(message);
-                }
-            }
+            let db_rows = usage.remove(&session_id).unwrap_or_default();
+            append_session_messages(
+                &session_id,
+                &session,
+                rows,
+                db_rows,
+                &captured,
+                &mut messages,
+            );
         }
     }
     // Rewrite only on a change; most scans find every file unchanged.
     if next != loaded {
         save_cache(cache_path, &next);
     }
-    messages
+    messages.finish()
 }
 
 /// Read the session and turn from the upstream JSON tuple. Older cached
@@ -282,41 +346,95 @@ struct SessionMetadata {
     workspace: Option<String>,
 }
 
-/// Session titles and workspaces from the runtime database. Usage never comes
-/// from here; a missing or unreadable database only loses these labels.
-fn session_metadata(data_dir: &Path) -> HashMap<String, SessionMetadata> {
+/// Session labels and runtime usage projection from `runtime-state.sqlite`.
+fn runtime_db(data_dir: &Path) -> (HashMap<String, SessionMetadata>, HashMap<String, Vec<Row>>) {
+    let mut metadata = HashMap::new();
+    let mut usage: HashMap<String, Vec<Row>> = HashMap::new();
     let path = data_dir
         .join("v2")
         .join("sqlite")
         .join("runtime-state.sqlite");
-    let mut metadata = HashMap::new();
-    let Some(conn) = open_readonly_sqlite_opt(&path) else {
-        return metadata;
+    let Some(conn) = open_readonly_sqlite_snapshot(&path) else {
+        return (metadata, usage);
     };
-    let Ok(mut stmt) = conn.prepare(
+    let _ = conn.busy_timeout(Duration::from_secs(3));
+    let _ = sqlite_for_each_row_on(
+        &conn,
+        &path,
         "SELECT session_id, title, \
          CASE WHEN is_default_workspace = 1 THEN NULL \
               ELSE COALESCE(NULLIF(project_workspace_dir, ''), workspace_dir) END \
          FROM local_runtime_sessions",
-    ) else {
-        return metadata;
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<String>>(2)?,
-        ))
-    }) else {
-        return metadata;
-    };
-    for (session_id, title, workspace) in rows.flatten() {
-        let title = title
-            .map(|title| title.trim().to_string())
-            .filter(|title| !title.is_empty());
-        metadata.insert(session_id, SessionMetadata { title, workspace });
+        None,
+        &mut |row| {
+            let session_id: String = row.get(0)?;
+            let title = non_empty(row.get::<_, Option<String>>(1)?);
+            let workspace: Option<String> = row.get(2)?;
+            metadata.insert(session_id, SessionMetadata { title, workspace });
+            Ok(())
+        },
+    );
+    let usage_scan = sqlite_for_each_row_on(
+        &conn,
+        &path,
+        "SELECT id, session_id, turn_id, model, ts, input_tokens, output_tokens, \
+                reasoning_tokens, cache_read_tokens, cache_write_tokens \
+         FROM local_runtime_token_usage \
+         WHERE model IS NOT NULL AND TRIM(model) != '' \
+         ORDER BY ts, id",
+        None,
+        &mut |row| {
+            let col = |i| {
+                row.get::<_, f64>(i)
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map_or(0, count)
+            };
+            let id: i64 = row.get(0)?;
+            let session_id = row.get::<_, String>(1)?.trim().to_string();
+            let turn_id = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let model_key: String = row.get(3)?;
+            let timestamp = normalize_timestamp(col(4));
+            let (input, output, raw_reasoning, cache_read, cache_write) =
+                (col(5), col(6), col(7), col(8), col(9));
+            let reasoning = if raw_reasoning > output {
+                raw_reasoning
+            } else {
+                0
+            };
+            let Some((provider, model)) = split_model_key(&model_key) else {
+                return Ok(());
+            };
+            if session_id.is_empty()
+                || timestamp <= 0
+                || (input == 0
+                    && output == 0
+                    && cache_read == 0
+                    && cache_write == 0
+                    && reasoning == 0)
+            {
+                return Ok(());
+            }
+            usage.entry(session_id).or_default().push(Row {
+                message_id: id.to_string(),
+                turn_id,
+                advisor_result: false,
+                provider,
+                model,
+                timestamp,
+                input,
+                output,
+                cache_read,
+                cache_write,
+                reasoning,
+            });
+            Ok(())
+        },
+    );
+    if matches!(usage_scan, SqliteScan::Incomplete) {
+        usage.clear();
     }
-    metadata
+    (metadata, usage)
 }
 
 #[derive(Deserialize)]
@@ -335,6 +453,9 @@ struct Envelope {
 #[derive(Deserialize)]
 struct HistoryMessage {
     role: String,
+    #[serde(rename = "toolName")]
+    tool_name: Option<String>,
+    details: Option<serde_json::Value>,
     #[serde(default)]
     provider: Option<String>,
     #[serde(default)]
@@ -422,18 +543,50 @@ fn read_rows(path: &Path) -> std::io::Result<Vec<Row>> {
         // An invalid byte costs only its own line.
         let line = String::from_utf8_lossy(&buf);
         let line = line.trim_start_matches('\u{feff}');
-        // Only assistant messages carry usage; skip parsing the rest.
-        if !line.contains("\"assistant\"") {
+        if !line.contains("\"assistant\"") && !line.contains("\"advisor\"") {
             continue;
         }
         let Ok(envelope) = serde_json::from_str::<Envelope>(line) else {
             continue;
         };
         let message = envelope.message;
-        if message.role != "assistant" {
-            continue;
-        }
-        let Some(tokens) = message.usage.as_ref().map(tokens_from_usage) else {
+        let advisor_result =
+            message.role == "toolResult" && message.tool_name.as_deref() == Some("advisor");
+        let (provider, model, tokens) = if advisor_result {
+            let Some(details) = message.details.as_ref() else {
+                continue;
+            };
+            let identity = |key| {
+                details
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            };
+            let (Some(provider), Some(model)) = (identity("providerId"), identity("modelId"))
+            else {
+                continue;
+            };
+            let tokens = |key| details.get(key).and_then(number).map_or(0, count);
+            (
+                provider.to_string(),
+                model.to_string(),
+                TokenBreakdown {
+                    input: tokens("inputTokens"),
+                    output: tokens("outputTokens"),
+                    ..TokenBreakdown::default()
+                },
+            )
+        } else if message.role == "assistant" {
+            let Some(tokens) = message.usage.as_ref().map(tokens_from_usage) else {
+                continue;
+            };
+            (
+                non_empty(message.provider).unwrap_or_default(),
+                non_empty(message.model).unwrap_or_else(|| "unknown".into()),
+                tokens,
+            )
+        } else {
             continue;
         };
         let timestamp = normalize_timestamp(
@@ -450,8 +603,9 @@ fn read_rows(path: &Path) -> std::io::Result<Vec<Row>> {
         rows.push(Row {
             message_id: envelope.message_id,
             turn_id: envelope.turn_id,
-            provider: non_empty(message.provider).unwrap_or_default(),
-            model: non_empty(message.model).unwrap_or_else(|| "unknown".into()),
+            advisor_result,
+            provider,
+            model,
             timestamp,
             input: tokens.input,
             output: tokens.output,
@@ -463,6 +617,20 @@ fn read_rows(path: &Path) -> std::io::Result<Vec<Row>> {
     Ok(rows)
 }
 
+fn split_model_key(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.split_once('/') {
+        Some((provider, model)) => {
+            let model = model.trim();
+            (!model.is_empty()).then(|| (provider.trim().to_string(), model.to_string()))
+        }
+        None => Some((String::new(), trimmed.to_string())),
+    }
+}
+
 /// Seconds to milliseconds, as upstream's headless parser does.
 fn normalize_timestamp(timestamp: i64) -> i64 {
     if timestamp > 0 && timestamp < 10_000_000_000 {
@@ -472,26 +640,35 @@ fn normalize_timestamp(timestamp: i64) -> i64 {
     }
 }
 
-fn session_messages(
+fn append_session_messages(
     session_id: &str,
     session: &SessionMetadata,
     rows: impl Iterator<Item = Row>,
+    db_rows: Vec<Row>,
     captured: &HashSet<(String, String)>,
-) -> Vec<UnifiedMessage> {
+    messages: &mut UsageMessages,
+) {
     let workspace_key = session
         .workspace
         .as_deref()
         .and_then(normalize_workspace_key);
     let workspace_label = workspace_key.as_deref().and_then(workspace_label_from_key);
+    let assistant_key = |r: &Row| {
+        (
+            r.turn_id.clone(),
+            r.timestamp,
+            r.input,
+            r.output,
+            r.cache_read,
+            r.cache_write,
+        )
+    };
     let mut seen = HashSet::new();
     let mut started_turns = HashSet::new();
-    let mut messages = Vec::new();
-    for row in rows {
-        if !seen.insert(row.message_id.clone())
-            || captured.contains(&(session_id.to_string(), row.turn_id.clone()))
-        {
-            continue;
-        }
+    let mut assistant_counts = HashMap::new();
+    let mut push = |row: Row, dedup_key: String, from_sqlite: bool| {
+        let advisor_key =
+            (row.advisor_result || from_sqlite).then(|| AdvisorUsageKey::new(session_id, &row));
         let tokens = TokenBreakdown {
             input: row.input,
             output: row.output,
@@ -508,16 +685,58 @@ fn session_messages(
             row.timestamp,
             tokens,
             0.0,
-            Some(format!("mcode:store:{session_id}:{}", row.message_id)),
+            Some(dedup_key.clone()),
         );
-        message.is_turn_start = started_turns.insert(row.turn_id);
+        if advisor_key.is_some() {
+            message.message_count = 0;
+            message.is_turn_start = false;
+        } else {
+            message.is_turn_start = started_turns.insert(row.turn_id);
+        }
+        if !messages.seen.insert(dedup_key) {
+            return;
+        }
         message.session_title = session.title.clone().map(Into::into);
         if workspace_key.is_some() {
             message.set_workspace(workspace_key.clone(), workspace_label.clone());
         }
-        messages.push(message);
+        if let Some(key) = advisor_key {
+            if row.advisor_result {
+                messages.history_advisors.push((key, message));
+                return;
+            }
+            *messages.sqlite_advisors.entry(key).or_default() += 1;
+        }
+        messages.messages.push(message);
+    };
+
+    for row in rows {
+        if !seen.insert(row.message_id.clone()) {
+            continue;
+        }
+        if !row.advisor_result {
+            *assistant_counts.entry(assistant_key(&row)).or_insert(0) += 1;
+            if captured.contains(&(session_id.to_string(), row.turn_id.clone())) {
+                continue;
+            }
+        }
+        let dedup_key = format!("mcode:store:{session_id}:{}", row.message_id);
+        push(row, dedup_key, false);
     }
-    messages
+    for row in db_rows {
+        if let Some(n) = assistant_counts
+            .get_mut(&assistant_key(&row))
+            .filter(|n| **n > 0)
+        {
+            *n -= 1;
+            continue;
+        }
+        let dedup_key = format!(
+            "mcode:usage:{session_id}:{}:{}",
+            row.message_id, row.timestamp
+        );
+        push(row, dedup_key, true);
+    }
 }
 
 fn load_cache(path: &Path) -> Cache {
@@ -649,6 +868,25 @@ mod tests {
         format!(
             r#"{{"message_id":"{message_id}","turn_id":"{turn_id}","message":{{"role":"user","content":"hi assistant","timestamp":1791050552261}}}}"#
         )
+    }
+
+    fn advisor(message_id: &str, tool: &str, timestamp: i64) -> String {
+        serde_json::json!({
+            "message_id": message_id,
+            "turn_id": "turn-1",
+            "message": {
+                "role": "toolResult",
+                "toolName": tool,
+                "timestamp": timestamp,
+                "details": {
+                    "providerId": "custom_provider:openai-codex",
+                    "modelId": "gpt-6.1-sol",
+                    "inputTokens": 250,
+                    "outputTokens": 20,
+                },
+            },
+        })
+        .to_string()
     }
 
     fn session_dir(data_dir: &Path) -> PathBuf {
@@ -1109,5 +1347,137 @@ mod tests {
         // --home scans ignore host TOKSCALE_EXTRA_DIRS just like MINIMAX_DATA_DIR.
         let scoped = data_dirs(home.path().to_str().unwrap(), false);
         assert!(!scoped.contains(&extra));
+    }
+
+    #[test]
+    #[serial]
+    fn counts_advisor_usage_from_sqlite_without_double_counting() {
+        let _env = clear_env();
+        let home = tempfile::tempdir().unwrap();
+        let data_dir = home.path().join(".minimax");
+        fs::write(
+            session_dir(&data_dir).join("messages.jsonl"),
+            [
+                assistant("msg-a", "turn-1", 1796286644078, 26990),
+                assistant("msg-b", "turn-2", 1796286645000, 704),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let db_dir = data_dir.join("v2/sqlite");
+        fs::create_dir_all(&db_dir).unwrap();
+        rusqlite::Connection::open(db_dir.join("runtime-state.sqlite"))
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE local_runtime_token_usage (id INTEGER PRIMARY KEY, session_id TEXT, turn_id TEXT, model TEXT, ts INTEGER, input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER DEFAULT 0, cache_read_tokens INTEGER DEFAULT 0, cache_write_tokens INTEGER DEFAULT 0);
+                 INSERT INTO local_runtime_token_usage (session_id, turn_id, model, ts, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) VALUES
+                   ('{SESSION}','turn-1','minimax/MiniMax-M2.5',1796286644078,26990,20,300,5),
+                   ('{SESSION}','turn-1','custom_provider:openai-codex/gpt-6.1-sol',1796286644292,50,20,200,0),
+                   ('{SESSION}','turn-2','minimax/MiniMax-M2.5',1796286645000,704,20,300,5),
+                   ('{SESSION}','turn-2','custom_provider:cc-switch-open-code-go/deepseek-v4.1-flash',1796286774059,49021.0,1477,2560,0),
+                   ('{SESSION}','turn-old',NULL,1791050552000,9,1,0,0),
+                   ('mvs_deleted_peek','turn-1','minimax/MiniMax-M3.1-Flash',1796286850000,500,50,0,0);"
+            ))
+            .unwrap();
+        write_capture(home.path(), "turn-2");
+
+        let messages = scan(home.path(), true);
+        let summary: Vec<_> = messages
+            .iter()
+            .map(|m| {
+                (
+                    m.provider_id.as_str(),
+                    m.model_id.as_str(),
+                    m.tokens.input,
+                    m.tokens.cache_read,
+                    m.message_count,
+                    m.is_turn_start,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("minimax", "MiniMax-M2.5", 26990, 300, 1, true),
+                (
+                    "custom_provider:openai-codex",
+                    "gpt-6.1-sol",
+                    50,
+                    200,
+                    0,
+                    false
+                ),
+                (
+                    "custom_provider:cc-switch-open-code-go",
+                    "deepseek-v4.1-flash",
+                    49021,
+                    2560,
+                    0,
+                    false
+                ),
+            ]
+        );
+        assert!(messages[1..].iter().all(|m| m
+            .dedup_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with(&format!("mcode:usage:{SESSION}:")))));
+    }
+
+    #[test]
+    #[serial]
+    fn uses_advisor_history_for_calls_missing_from_sqlite() {
+        let _env = clear_env();
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join(".minimax");
+        let session = session_dir(&store);
+        let first = advisor("advisor-a", "advisor", 1796286644500);
+        fs::write(
+            session.join("messages.jsonl"),
+            [
+                assistant("main", "turn-1", 1796286644078, 1000),
+                first.clone(),
+                advisor("advisor-b", "advisor", 1796286644600),
+                advisor("unrelated", "other-tool", 1796286644700),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        fs::write(session.join("snapshots/g000000000000--copy.jsonl"), first).unwrap();
+        write_capture(home.path(), "turn-1");
+
+        let check = |expected| {
+            let messages = scan(home.path(), true);
+            assert!(messages.iter().all(|message| {
+                message.model_id == "gpt-6.1-sol"
+                    && message.provider_id == "custom_provider:openai-codex"
+                    && message.tokens.output == 20
+                    && message.message_count == 0
+                    && !message.is_turn_start
+            }));
+            assert_eq!(
+                messages
+                    .iter()
+                    .map(|m| (m.tokens.input, m.tokens.cache_read))
+                    .collect::<Vec<_>>(),
+                expected,
+            );
+        };
+        check(vec![(250, 0), (250, 0)]);
+
+        // The projection and the history can survive in different copies of
+        // the same store. SQLite covers one of the two equal consultations.
+        let copied_store = home.path().join(".minimax-copy");
+        session_dir(&copied_store);
+        let db_dir = copied_store.join("v2/sqlite");
+        fs::create_dir_all(&db_dir).unwrap();
+        let db = rusqlite::Connection::open(db_dir.join("runtime-state.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE local_runtime_token_usage (id INTEGER PRIMARY KEY, session_id TEXT, turn_id TEXT, model TEXT, ts INTEGER, input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER DEFAULT 0, cache_read_tokens INTEGER DEFAULT 0, cache_write_tokens INTEGER DEFAULT 0);",
+        ).unwrap();
+        db.execute(
+            "INSERT INTO local_runtime_token_usage (session_id, turn_id, model, ts, input_tokens, output_tokens, cache_read_tokens) VALUES (?1, 'turn-1', ?2, 1796286644292, 50, 20, 200)",
+            [SESSION, "custom_provider:openai-codex/gpt-6.1-sol"],
+        ).unwrap();
+        check(vec![(50, 200), (250, 0)]);
     }
 }
