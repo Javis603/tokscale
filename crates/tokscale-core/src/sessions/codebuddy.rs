@@ -4,12 +4,20 @@
 //! `~/.codebuddy/projects/<project-key>/*.jsonl`, and the IDE / VS Code
 //! extension writes final agent usage into extension logs.
 
+pub(crate) mod history;
+
 use super::UnifiedMessage;
 use std::path::Path;
 
 const DEFAULT_MODEL: &str = "codebuddy";
 
 pub fn parse_codebuddy_file(path: &Path) -> Vec<UnifiedMessage> {
+    let mut rows = parse_raw(path);
+    history::enrich([(path, &mut rows)]);
+    rows
+}
+
+pub(crate) fn parse_raw(path: &Path) -> Vec<UnifiedMessage> {
     if super::tencent_buddy::is_extension_log_source(path) {
         return super::tencent_buddy::parse_extension_log_file("codebuddy", DEFAULT_MODEL, path);
     }
