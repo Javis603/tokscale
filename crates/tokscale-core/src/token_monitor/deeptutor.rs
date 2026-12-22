@@ -316,7 +316,8 @@ fn normalize(id: String, stamp: f64, session: String, turn: String, raw: &str) -
 
 /// Reads only usage columns through one read-only SQLite query, including WAL
 /// commits. Row or byte exhaustion fails the whole scan; malformed usage rows
-/// are counted and omitted. Valid calls are deduplicated and sorted in memory.
+/// are counted and omitted. A nonempty ledger with no usable rows fails the
+/// scan. Valid calls are deduplicated and sorted in memory.
 fn read_db(db: &Path, max_rows: usize, max_bytes: usize) -> Result<Vec<Row>, String> {
     let conn = open_readonly_sqlite(db).map_err(|e| e.to_string())?;
     conn.busy_timeout(Duration::from_millis(250))
@@ -366,6 +367,9 @@ fn read_db(db: &Path, max_rows: usize, max_bytes: usize) -> Result<Vec<Row>, Str
         } else {
             skipped += 1;
         }
+    }
+    if rows > 0 && output.is_empty() {
+        return Err(format!("no usable usage rows ({skipped} omitted)"));
     }
     if skipped > 0 {
         warn!(
@@ -680,6 +684,53 @@ mod tests {
             .unwrap();
         assert!(parse_with(&db, &cache).is_empty());
         assert!(parse_with(&db, &cache).is_empty());
+    }
+
+    #[test]
+    fn a_nonempty_ledger_with_no_usable_rows_does_not_replace_the_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("usage.sqlite3");
+        let cache = temp.path().join("cache.json");
+        let conn = fixture(&db);
+        insert(&conn, "a", false);
+        insert(&conn, "b", true);
+        let mut missing_precision = usage(false);
+        missing_precision
+            .as_object_mut()
+            .unwrap()
+            .remove("estimated");
+        let missing_precision = missing_precision.to_string();
+        conn.execute(
+            "UPDATE llm_calls SET usage_json=? WHERE call_id='a'",
+            [&missing_precision],
+        )
+        .unwrap();
+        let mut status = Vec::new();
+        let complete = parse_reporting(&db, &cache, &mut status);
+        assert_eq!(complete.len(), 1);
+        assert_eq!(complete[0].client, ESTIMATED_CLIENT_ID);
+        assert!(status.is_empty());
+        let cached_bytes = std::fs::read(&cache).unwrap();
+
+        conn.execute(
+            "UPDATE llm_calls SET usage_json=? WHERE call_id='b'",
+            [&missing_precision],
+        )
+        .unwrap();
+        assert_eq!(parse_reporting(&db, &cache, &mut status), complete);
+        assert_eq!(status, STALE);
+        assert_eq!(std::fs::read(&cache).unwrap(), cached_bytes);
+
+        let cold_cache = temp.path().join("cold-cache.json");
+        status.clear();
+        assert!(parse_reporting(&db, &cold_cache, &mut status).is_empty());
+        assert_eq!(status, UNAVAILABLE);
+        assert!(!cold_cache.exists());
+
+        conn.execute_batch("DELETE FROM llm_calls;").unwrap();
+        status.clear();
+        assert!(parse_reporting(&db, &cache, &mut status).is_empty());
+        assert!(status.is_empty());
     }
 
     #[test]
