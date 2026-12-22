@@ -67,13 +67,6 @@ fn decide_initial_data(load_result: CacheResult) -> (Option<UsageData>, bool) {
     (cached_data, true)
 }
 
-fn owned_scan_clients(clients: Option<&[String]>) -> Vec<String> {
-    tokscale_core::token_monitor::client_ids()
-        .filter(|id| clients.is_some_and(|clients| clients.iter().any(|client| client == id)))
-        .map(str::to_owned)
-        .collect()
-}
-
 fn background_data_loader(
     since: Option<String>,
     until: Option<String>,
@@ -324,15 +317,11 @@ pub fn run(
     // silently invalidate the cache on every launch after `submit`.
     let initial_group_by = TUI_DEFAULT_GROUP_BY;
     let initial_report_scope = background_cache_scope(&since, &until, &year);
-    // The aggregate TUI cache is keyed by canonical filters. Owned-client
-    // launches use their source caches and leave the canonical cache alone.
-    let use_tui_cache = owned_scan_clients(clients.as_deref()).is_empty();
-    let cache = if use_tui_cache {
-        load_cache(&enabled_clients, &initial_group_by, &initial_report_scope)
-    } else {
-        CacheResult::Miss
-    };
-    let (cached_data, needs_background_load) = decide_initial_data(cache);
+    let (cached_data, needs_background_load) = decide_initial_data(load_cache(
+        &enabled_clients,
+        &initial_group_by,
+        &initial_report_scope,
+    ));
 
     let original_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
@@ -430,20 +419,16 @@ pub fn run(
         let cache_group_by = bg_group_by.clone();
         let bg_report_scope = background_cache_scope(&since, &until, &year);
         let bg_minutely_enabled = app.settings.minutely_tab_enabled;
-        let owned_clients = app.data_loader.owned_clients.clone();
 
         background_loader.start(spawn_background_loader(
             tx,
             move || {
                 let loader =
-                    background_data_loader(bg_since, bg_until, bg_year, bg_minutely_enabled)
-                        .with_owned_clients(owned_clients);
+                    background_data_loader(bg_since, bg_until, bg_year, bg_minutely_enabled);
                 loader.load_deferred(&bg_clients, &bg_group_by, bg_include_synthetic)
             },
             move |data| {
-                if use_tui_cache {
-                    save_cached_data(data, &bg_enabled_clients, &cache_group_by, &bg_report_scope);
-                }
+                save_cached_data(data, &bg_enabled_clients, &cache_group_by, &bg_report_scope);
             },
         ));
     }
@@ -554,8 +539,6 @@ fn run_loop_with_background(
             let tx = bg_tx.clone();
             // Boundary projection: see [`run`] above for the shape rationale.
             let clients = app.scan_clients();
-            let owned_clients = app.data_loader.owned_clients.clone();
-            let use_tui_cache = owned_clients.is_empty();
             let include_synthetic = app.include_synthetic();
             let since = app.data_loader.since.clone();
             let until = app.data_loader.until.clone();
@@ -571,15 +554,14 @@ fn run_loop_with_background(
                 tx,
                 move || {
                     let loader = background_data_loader(since, until, year, minutely_enabled)
-                        .with_worktree_rollup(worktree_rollup)
-                        .with_owned_clients(owned_clients);
+                        .with_worktree_rollup(worktree_rollup);
                     loader.load_deferred(&clients, &group_by, include_synthetic)
                 },
                 move |data| {
                     // Rolled-up rows are a different aggregation of the same
                     // messages, so caching them under the plain workspace scope
                     // would serve merged rows to a later un-merged view.
-                    if use_tui_cache && worktree_rollup == tokscale_core::WorktreeRollup::Separate {
+                    if worktree_rollup == tokscale_core::WorktreeRollup::Separate {
                         save_cached_data(data, &enabled_clients, &cache_group_by, &report_scope);
                     }
                 },

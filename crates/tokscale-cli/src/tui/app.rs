@@ -579,15 +579,13 @@ impl App {
 
         let auto_refresh = config.refresh > 0 || settings.auto_refresh_enabled;
 
-        let owned_clients = super::owned_scan_clients(config.clients.as_deref());
         let data_loader = DataLoader::with_filters(
             config.sessions_path.map(std::path::PathBuf::from),
             config.since,
             config.until,
             config.year,
         )
-        .with_minutely_enabled(settings.minutely_tab_enabled)
-        .with_owned_clients(owned_clients);
+        .with_minutely_enabled(settings.minutely_tab_enabled);
 
         let data = cached_data.unwrap_or_default();
         let has_data = !data.models.is_empty();
@@ -4195,7 +4193,6 @@ mod tests {
                 cache_read: 5,
                 cache_write: 0,
                 reasoning: 0,
-                unclassified_tokens: 0,
                 cache_hit_rate_incomplete: false,
             };
             total_tokens.input = total_tokens.input.saturating_add(tokens.input);
@@ -4246,7 +4243,6 @@ mod tests {
                 cache_read: 0,
                 cache_write: 0,
                 reasoning: 0,
-                unclassified_tokens: 0,
                 cache_hit_rate_incomplete: false,
             },
             cost,
@@ -4364,7 +4360,6 @@ mod tests {
                 cache_read: 0,
                 cache_write: 0,
                 reasoning: 0,
-                unclassified_tokens: 0,
                 cache_hit_rate_incomplete: false,
             },
             cost,
@@ -4716,7 +4711,6 @@ mod tests {
                     cache_read: 0,
                     cache_write: 0,
                     reasoning: 0,
-                    unclassified_tokens: 0,
                     cache_hit_rate_incomplete: false,
                 },
                 cost: 3.0,
@@ -4731,7 +4725,6 @@ mod tests {
                     cache_read: 0,
                     cache_write: 0,
                     reasoning: 0,
-                    unclassified_tokens: 0,
                     cache_hit_rate_incomplete: false,
                 },
                 cost: 7.0,
@@ -4759,7 +4752,6 @@ mod tests {
                     cache_read: 0,
                     cache_write: 0,
                     reasoning: 0,
-                    unclassified_tokens: 0,
                     cache_hit_rate_incomplete: false,
                 },
                 cost: 1.0,
@@ -4774,7 +4766,6 @@ mod tests {
                     cache_read: 0,
                     cache_write: 0,
                     reasoning: 0,
-                    unclassified_tokens: 0,
                     cache_hit_rate_incomplete: false,
                 },
                 cost: 5.0,
@@ -7193,7 +7184,6 @@ mod tests {
                 cache_read: 0,
                 cache_write: 0,
                 reasoning: 0,
-                unclassified_tokens: 0,
                 cache_hit_rate_incomplete: false,
             },
             cost,

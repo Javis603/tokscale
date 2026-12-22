@@ -252,10 +252,6 @@ pub struct UnifiedMessage {
     /// Persisted once per source file in the Grok cache envelope.
     #[serde(skip)]
     pub grok_snapshot_updated_at: Option<i64>,
-    /// Reported tokens whose input/output split is unknown. The DeepTutor
-    /// snapshot stores this separately to preserve shared source cache layouts.
-    #[serde(skip)]
-    pub unclassified_tokens: i64,
 }
 
 /// The `uuid` of the last Claude Code transcript entry a Claude row covers.
@@ -617,7 +613,6 @@ impl UnifiedMessage {
             claude_entry_uuid: ClaudeEntryUuid::Unknown,
             codex_response_id: None,
             grok_snapshot_updated_at: None,
-            unclassified_tokens: 0,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             billing_identity: BillingIdentity::Unknown,

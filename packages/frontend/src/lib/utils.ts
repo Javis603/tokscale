@@ -142,15 +142,6 @@ export function resolveSelectedDay(
   return contributions.find((c) => c.date === selectedDate) ?? null;
 }
 
-function clientContributionTotal(client: ClientContribution): number {
-  const { input, output, cacheRead, cacheWrite, reasoning } = client.tokens;
-  const classified = (input || 0) + (output || 0) + (cacheRead || 0) + (cacheWrite || 0) + (reasoning || 0);
-  const total = client.totalTokens;
-  return typeof total === "number" && Number.isFinite(total) && total >= classified
-    ? total
-    : classified;
-}
-
 function recalculateDayTotals(day: DailyContribution): DailyContribution {
   const tokenBreakdown: TokenBreakdown = {
     input: 0,
@@ -162,7 +153,6 @@ function recalculateDayTotals(day: DailyContribution): DailyContribution {
 
   let totalCost = 0;
   let totalMessages = 0;
-  let totalTokens = 0;
 
   for (const client_contrib of day.clients) {
     tokenBreakdown.input += client_contrib.tokens.input || 0;
@@ -170,10 +160,16 @@ function recalculateDayTotals(day: DailyContribution): DailyContribution {
     tokenBreakdown.cacheRead += client_contrib.tokens.cacheRead || 0;
     tokenBreakdown.cacheWrite += client_contrib.tokens.cacheWrite || 0;
     tokenBreakdown.reasoning += client_contrib.tokens.reasoning || 0;
-    totalTokens += clientContributionTotal(client_contrib);
     totalCost += client_contrib.cost || 0;
     totalMessages += client_contrib.messages || 0;
   }
+
+  const totalTokens =
+    tokenBreakdown.input +
+    tokenBreakdown.output +
+    tokenBreakdown.cacheRead +
+    tokenBreakdown.cacheWrite +
+    tokenBreakdown.reasoning;
 
   return {
     ...day,

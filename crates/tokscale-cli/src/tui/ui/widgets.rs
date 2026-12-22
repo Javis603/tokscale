@@ -1112,7 +1112,6 @@ mod tests {
                 cache_write: write,
                 output: 42,
                 reasoning: 7,
-                unclassified_tokens: 0,
                 cache_hit_rate_incomplete: false,
             };
             assert_eq!(CacheMetric::Multiplier.format(&tokens, glyphs), multiplier);

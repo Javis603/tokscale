@@ -1052,7 +1052,6 @@ fn add_row(day: &mut DayBuilder, client: &str, model: &str, tokens: TokenBreakdo
             cost: 0.0,
             messages: 0,
             cost_provenance: None,
-            unclassified_tokens: 0,
         });
     entry.tokens += &tokens;
     entry.cost += cost;

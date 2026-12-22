@@ -31,7 +31,7 @@ const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_ROW_BYTES: usize = 2 * MAX_JSON_BYTES;
 const MAX_SAFE_TOKENS: i64 = 9_007_199_254_740_991;
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 // Machine-readable stderr lines for Token Monitor. Never include the ledger
 // path, account, error text, or usage data. A successful scan stays silent.
@@ -47,8 +47,6 @@ struct Row {
     timestamp: i64,
     estimated: bool,
     tokens: TokenBreakdown,
-    #[serde(default)]
-    unclassified_tokens: i64,
     generation_ms: Option<i64>,
 }
 
@@ -97,9 +95,7 @@ pub fn parse(scope: &Scope) -> Vec<UnifiedMessage> {
         if scope.use_env_roots && configured {
             // An invalid path is not an empty ledger. Unconfigured and isolated
             // scans should not report a failure for an intentionally absent source.
-            crate::tui_signal::emit_or_defer_stderr(
-                String::from_utf8_lossy(UNAVAILABLE).trim_end().to_owned(),
-            );
+            let _ = io::stderr().write_all(UNAVAILABLE);
         }
         return Vec::new();
     };
@@ -172,18 +168,7 @@ fn lock_cache(cache: &Path) -> io::Result<File> {
 /// Reuses an unchanged cache or reads a complete snapshot before publishing it.
 /// Source or publication failures retain the last durable snapshot.
 fn parse_with(db: &Path, cache: &Path) -> Vec<UnifiedMessage> {
-    if crate::tui_signal::is_tui_active() {
-        let mut status = Vec::new();
-        let rows = parse_reporting(db, cache, &mut status);
-        if !status.is_empty() {
-            crate::tui_signal::emit_or_defer_stderr(
-                String::from_utf8_lossy(&status).trim_end().to_owned(),
-            );
-        }
-        rows
-    } else {
-        parse_reporting(db, cache, io::stderr())
-    }
+    parse_reporting(db, cache, io::stderr())
 }
 
 /// Reports a failed read or publication once per shared scan.
@@ -336,20 +321,15 @@ fn normalize(id: String, stamp: f64, session: String, turn: String, raw: &str) -
     let cached = count(&usage, "cache_read_input_tokens", false)?;
     let created = count(&usage, "cache_creation_input_tokens", false)?;
     let reasoning = count(&usage, "reasoning_tokens", false)?;
-    let classified = prompt + completion;
-    let total = match usage.get("total_tokens") {
-        None | Some(Value::Null) => classified,
-        Some(_) => count(&usage, "total_tokens", true)?,
-    };
-    if cached + created > prompt
-        || reasoning > completion
-        || total < classified
-        || !(1..=MAX_SAFE_TOKENS).contains(&total)
-    {
+    if cached + created > prompt || reasoning > completion || prompt + completion == 0 {
         return None;
     }
-    let unclassified_tokens = total - classified;
-    let generation_ms = if estimated || unclassified_tokens > 0 {
+    if let Some(total) = usage.get("total_tokens").filter(|v| !v.is_null()) {
+        if total.as_i64()? != prompt.checked_add(completion)? {
+            return None;
+        }
+    }
+    let generation_ms = if estimated {
         None
     } else {
         usage
@@ -372,7 +352,6 @@ fn normalize(id: String, stamp: f64, session: String, turn: String, raw: &str) -
         provider: provider.to_owned(),
         timestamp: (stamp * 1000.0).round() as i64,
         estimated,
-        unclassified_tokens,
         tokens: TokenBreakdown {
             input: prompt - cached - created,
             output: completion - reasoning,
@@ -466,7 +445,6 @@ fn to_message(row: Row, namespace: &str) -> UnifiedMessage {
     // Estimates and subscription/OAuth counters have no reported API charge.
     // Existing unpriced-provider semantics prevent model-name tariff guessing.
     let provider = if row.estimated
-        || row.unclassified_tokens > 0
         || matches!(
             row.provider.to_ascii_lowercase().as_str(),
             "openai_codex" | "openaicodexprovider" | "github_copilot"
@@ -490,7 +468,6 @@ fn to_message(row: Row, namespace: &str) -> UnifiedMessage {
         Some(format!("deeptutor:{namespace}:{}", row.id)),
     )
     .with_billing(Some(&row.provider), BillingIdentityOrigin::ExplicitRecord);
-    message.unclassified_tokens = row.unclassified_tokens;
     message.performance_timing = Some(
         row.generation_ms
             .map_or(PerformanceTiming::Unavailable, PerformanceTiming::Duration),
@@ -572,7 +549,7 @@ mod tests {
             ("estimated", Value::Null),
             ("prompt_tokens", json!(-1)),
             ("completion_tokens", json!(1.5)),
-            ("total_tokens", json!(149)),
+            ("total_tokens", json!(999)),
             ("cache_read_input_tokens", json!(130)),
             ("reasoning_tokens", json!(31)),
         ] {
@@ -588,30 +565,6 @@ mod tests {
             &usage(false).to_string()
         )
         .is_none());
-    }
-    #[test]
-    fn retains_reported_totals_without_inventing_a_breakdown_or_duration() {
-        let mut input = usage(false);
-        input["prompt_tokens"] = json!(0);
-        input["completion_tokens"] = json!(0);
-        for key in [
-            "cache_read_input_tokens",
-            "cache_creation_input_tokens",
-            "reasoning_tokens",
-        ] {
-            input.as_object_mut().unwrap().remove(key);
-        }
-        let message = to_message(row(input).unwrap(), "fixture");
-        assert_eq!(message.client, CLIENT_ID);
-        assert_eq!(message.tokens.total(), 0);
-        assert_eq!(message.unclassified_tokens, 150);
-        assert_eq!(message.performance_duration_ms(), None);
-        assert_eq!(message.provider_id, "unpriced:openai_codex");
-        let parsed = crate::unified_to_parsed(&message);
-        assert_eq!(parsed.unclassified_tokens, 150);
-        let unified = crate::parsed_to_unified(&parsed, parsed.cost);
-        assert_eq!(unified.unclassified_tokens, 150);
-        assert_eq!(unified.tokens.total(), 0);
     }
     #[test]
     fn copilot_keeps_reported_usage_without_an_api_price() {

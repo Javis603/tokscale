@@ -34,7 +34,6 @@ pub struct TokenBreakdown {
     pub cache_read: u64,
     pub cache_write: u64,
     pub reasoning: u64,
-    pub unclassified_tokens: u64,
     pub cache_hit_rate_incomplete: bool,
 }
 
@@ -51,9 +50,7 @@ impl TokenBreakdown {
             cache_read: tokens.cache_read.max(0) as u64,
             cache_write: tokens.cache_write.max(0) as u64,
             reasoning: tokens.reasoning.max(0) as u64,
-            unclassified_tokens: message.unclassified_tokens.max(0) as u64,
-            cache_hit_rate_incomplete: message.cache_hit_rate_incomplete
-                || message.unclassified_tokens > 0,
+            cache_hit_rate_incomplete: message.cache_hit_rate_incomplete,
         }
     }
 
@@ -63,9 +60,6 @@ impl TokenBreakdown {
         self.cache_read = self.cache_read.saturating_add(other.cache_read);
         self.cache_write = self.cache_write.saturating_add(other.cache_write);
         self.reasoning = self.reasoning.saturating_add(other.reasoning);
-        self.unclassified_tokens = self
-            .unclassified_tokens
-            .saturating_add(other.unclassified_tokens);
         self.cache_hit_rate_incomplete |= other.cache_hit_rate_incomplete;
     }
 
@@ -81,7 +75,6 @@ impl TokenBreakdown {
             .saturating_add(self.cache_read)
             .saturating_add(self.cache_write)
             .saturating_add(self.reasoning)
-            .saturating_add(self.unclassified_tokens)
     }
 }
 
@@ -552,7 +545,6 @@ impl UsageData {
 
 pub struct DataLoader {
     _sessions_path: Option<PathBuf>,
-    pub(super) owned_clients: Vec<String>,
     pub since: Option<String>,
     pub until: Option<String>,
     pub year: Option<String>,
@@ -684,7 +676,6 @@ impl DataLoader {
     pub fn new(sessions_path: Option<PathBuf>) -> Self {
         Self {
             _sessions_path: sessions_path,
-            owned_clients: Vec::new(),
             since: None,
             until: None,
             year: None,
@@ -702,7 +693,6 @@ impl DataLoader {
     ) -> Self {
         Self {
             _sessions_path: sessions_path,
-            owned_clients: Vec::new(),
             since,
             until,
             year,
@@ -727,27 +717,19 @@ impl DataLoader {
         self
     }
 
-    pub(super) fn with_owned_clients(mut self, clients: Vec<String>) -> Self {
-        self.owned_clients = clients;
-        self
-    }
-
-    fn scan_sources(&self, enabled_clients: &[ClientId], include_synthetic: bool) -> Vec<String> {
-        enabled_clients
-            .iter()
-            .map(|client| client.as_str().to_owned())
-            .chain(include_synthetic.then(|| "synthetic".to_owned()))
-            .chain(self.owned_clients.iter().cloned())
-            .collect()
-    }
-
     pub fn load(
         &self,
         enabled_clients: &[ClientId],
         group_by: &GroupBy,
         include_synthetic: bool,
     ) -> Result<UsageData> {
-        let sources = self.scan_sources(enabled_clients, include_synthetic);
+        let mut sources: Vec<String> = enabled_clients
+            .iter()
+            .map(|client| client.as_str().to_string())
+            .collect();
+        if include_synthetic {
+            sources.push("synthetic".to_string());
+        }
         self.load_for_sources(sources, group_by, None)
     }
 
@@ -811,7 +793,13 @@ impl DataLoader {
             .to_string_lossy()
             .to_string();
 
-        let sources = self.scan_sources(enabled_clients, include_synthetic);
+        let mut sources: Vec<String> = enabled_clients
+            .iter()
+            .map(|client| client.as_str().to_string())
+            .collect();
+        if include_synthetic {
+            sources.push("synthetic".to_string());
+        }
 
         let opts = LocalParseOptions {
             home_dir: Some(home),
@@ -2073,18 +2061,6 @@ pub fn find_peak_hour(hourly: &[HourlyUsage]) -> Option<(u32, u64, f64)> {
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn the_loader_keeps_owned_ids_beside_canonical_clients() {
-        let loader =
-            DataLoader::new(None).with_owned_clients(vec!["deeptutor".into(), "qodercn".into()]);
-        assert_eq!(loader.scan_sources(&[], false), ["deeptutor", "qodercn"]);
-        assert_eq!(
-            loader.scan_sources(&[ClientId::Codex], true),
-            ["codex", "synthetic", "deeptutor", "qodercn"]
-        );
-    }
-
     use super::*;
     use serial_test::serial;
     use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -2132,7 +2108,6 @@ mod tests {
             codex_response_id: None,
             grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
-            unclassified_tokens: 0,
             cache_hit_rate_incomplete: false,
             machine_label: None,
         };
@@ -2726,7 +2701,6 @@ mod tests {
             cache_read: 50,
             cache_write: 25,
             reasoning: 10,
-            unclassified_tokens: 0,
             cache_hit_rate_incomplete: false,
         };
         assert_eq!(breakdown.total(), 385);
@@ -2740,7 +2714,6 @@ mod tests {
             cache_read: 0,
             cache_write: 0,
             reasoning: 0,
-            unclassified_tokens: 0,
             cache_hit_rate_incomplete: false,
         };
         // saturating_add should prevent overflow

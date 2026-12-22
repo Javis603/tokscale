@@ -422,7 +422,6 @@ mod tests {
             let tokens = TokenBreakdown {
                 input,
                 cache_read,
-                unclassified_tokens: 0,
                 cache_hit_rate_incomplete: incomplete,
                 ..TokenBreakdown::default()
             };
