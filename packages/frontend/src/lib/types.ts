@@ -39,6 +39,9 @@ export interface ClientContribution {
   modelId: string;
   providerId?: string;
   tokens: TokenBreakdown;
+  /** Explicit total when the provider did not classify every token. */
+  totalTokens?: number;
+  unclassifiedTokens?: number;
   cost: number;
   messages: number;
   /** Present when data comes from database (grouped by client with nested models) */

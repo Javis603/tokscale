@@ -26,7 +26,8 @@ use tracing::warn;
 pub const CLIENT_ID: &str = "deeptutor";
 pub const ESTIMATED_CLIENT_ID: &str = "deeptutor-estimated";
 const PAGE_ROWS: i64 = 512;
-const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SCAN_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_ROW_BYTES: usize = 2 * MAX_JSON_BYTES;
 const MAX_SAFE_TOKENS: i64 = 9_007_199_254_740_991;
@@ -61,6 +62,10 @@ struct Fingerprint {
 struct Snapshot {
     version: u32,
     fingerprint: Fingerprint,
+    /// A concurrent commit can make the scan newer than the initial stamp.
+    /// Keep it for recovery, but make the next collection check the ledger.
+    #[serde(default)]
+    needs_rescan: bool,
     rows: Vec<Row>,
 }
 
@@ -92,7 +97,9 @@ pub fn parse(scope: &Scope) -> Vec<UnifiedMessage> {
         if scope.use_env_roots && configured {
             // An invalid path is not an empty ledger. Unconfigured and isolated
             // scans should not report a failure for an intentionally absent source.
-            let _ = io::stderr().write_all(UNAVAILABLE);
+            crate::tui_signal::emit_or_defer_stderr(
+                String::from_utf8_lossy(UNAVAILABLE).trim_end().to_owned(),
+            );
         }
         return Vec::new();
     };
@@ -147,7 +154,7 @@ fn bounded_read(reader: impl Read, max_bytes: usize) -> io::Result<Vec<u8>> {
 }
 
 /// Attempts a nonblocking exclusive publication lock, held by the returned file.
-/// Callers may continue reading on contention but must not publish a snapshot.
+/// A matching snapshot can still be reused on contention.
 fn lock_cache(cache: &Path) -> io::Result<File> {
     if let Some(parent) = cache.parent() {
         std::fs::create_dir_all(parent)?;
@@ -157,29 +164,31 @@ fn lock_cache(cache: &Path) -> io::Result<File> {
     #[cfg(unix)]
     options.mode(0o600);
     let file = options.open(cache.with_extension("lock"))?;
-    // Contention must not delay collection. An unlocked reader may use an
-    // atomically published cache, but must not overwrite another scan's result.
+    // Contention must not delay collection or create competing snapshots.
     fs2::FileExt::try_lock_exclusive(&file)?;
     Ok(file)
 }
 
 /// Reuses an unchanged cache or reads a complete snapshot before publishing it.
-/// Source failures retain the last compatible cache; a valid empty ledger clears
-/// it. A concurrent source change or unavailable lock suppresses cache writes.
+/// Source or publication failures retain the last durable snapshot.
 fn parse_with(db: &Path, cache: &Path) -> Vec<UnifiedMessage> {
-    parse_reporting(db, cache, io::stderr())
+    if crate::tui_signal::is_tui_active() {
+        let mut status = Vec::new();
+        let rows = parse_reporting(db, cache, &mut status);
+        if !status.is_empty() {
+            crate::tui_signal::emit_or_defer_stderr(
+                String::from_utf8_lossy(&status).trim_end().to_owned(),
+            );
+        }
+        rows
+    } else {
+        parse_reporting(db, cache, io::stderr())
+    }
 }
 
-/// Reports a failed source read once per shared scan, independently of logging.
-/// Cache publication errors do not downgrade a successful read.
+/// Reports a failed read or publication once per shared scan.
 fn parse_reporting(db: &Path, cache: &Path, mut status: impl Write) -> Vec<UnifiedMessage> {
-    let cache_lock = match lock_cache(cache) {
-        Ok(file) => Some(file),
-        Err(error) => {
-            warn!(%error, "DeepTutor cache lock unavailable; reading without cache writes");
-            None
-        }
-    };
+    let cache_lock = lock_cache(cache);
     let saved = File::open(cache).ok().and_then(|file| {
         #[cfg(unix)]
         if file.metadata().ok()?.permissions().mode() & 0o077 != 0 {
@@ -192,21 +201,36 @@ fn parse_reporting(db: &Path, cache: &Path, mut status: impl Write) -> Vec<Unifi
 
     let fresh = (|| {
         let current = fingerprint(db).map_err(|e| e.to_string())?;
-        if saved.as_ref().is_some_and(|s| s.fingerprint == current) {
+        if saved
+            .as_ref()
+            .is_some_and(|s| !s.needs_rescan && s.fingerprint == current)
+        {
+            // Size and mtime can stay unchanged when read access is revoked.
+            let conn = open_readonly_sqlite(db).map_err(|e| e.to_string())?;
+            conn.busy_timeout(Duration::from_millis(250))
+                .map_err(|e| e.to_string())?;
+            let mut probe = conn
+                .prepare("SELECT rowid FROM llm_calls LIMIT 1")
+                .map_err(|e| e.to_string())?;
+            probe
+                .query([])
+                .and_then(|mut rows| rows.next().map(|_| ()))
+                .map_err(|e| e.to_string())?;
             return Ok(None);
         }
-        let rows = read_db(db, PAGE_ROWS)?;
+        // Do not acknowledge a new result, including an empty ledger, until a
+        // later source failure can recover that same snapshot.
+        let _lock = cache_lock
+            .as_ref()
+            .map_err(|e| format!("cache lock unavailable: {e}"))?;
+        let rows = read_db(db, PAGE_ROWS, MAX_SCAN_BYTES)?;
         let snapshot = Snapshot {
             version: CACHE_VERSION,
-            fingerprint: current.clone(),
+            needs_rescan: fingerprint(db).ok().as_ref() != Some(&current),
+            fingerprint: current,
             rows,
         };
-        // A commit during the scan must be picked up on the next scan.
-        if cache_lock.is_some() && fingerprint(db).ok().as_ref() == Some(&current) {
-            if let Err(error) = save(cache, &snapshot) {
-                warn!(%error, "DeepTutor cache write failed");
-            }
-        }
+        save(cache, &snapshot).map_err(|e| format!("cache publication failed: {e}"))?;
         Ok::<_, String>(Some(snapshot))
     })();
     let snapshot = match fresh {
@@ -214,7 +238,7 @@ fn parse_reporting(db: &Path, cache: &Path, mut status: impl Write) -> Vec<Unifi
         Ok(None) => saved,
         Err(error) => {
             let _ = status.write_all(if saved.is_some() { STALE } else { UNAVAILABLE });
-            warn!(%error, "DeepTutor usage read failed; retaining last complete snapshot if available");
+            warn!(%error, "DeepTutor collection failed; retaining last published snapshot if available");
             saved
         }
     };
@@ -246,6 +270,7 @@ fn save(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
         });
         serde_json::to_writer(&mut writer, snapshot)?;
         writer.flush()?;
+        writer.get_ref().file.sync_all()?;
         drop(writer);
         crate::fs_atomic::replace_file(&temporary, path)
     })();
@@ -364,7 +389,7 @@ fn normalize(id: String, stamp: f64, session: String, turn: String, raw: &str) -
 /// commits. An oversized row fails the whole scan; malformed usage rows
 /// are counted and omitted. A nonempty ledger with no usable rows fails the
 /// scan. Valid calls are deduplicated and sorted in memory.
-fn read_db(db: &Path, page_rows: i64) -> Result<Vec<Row>, String> {
+fn read_db(db: &Path, page_rows: i64, max_scan_bytes: usize) -> Result<Vec<Row>, String> {
     let conn = open_readonly_sqlite(db).map_err(|e| e.to_string())?;
     conn.busy_timeout(Duration::from_millis(250))
         .map_err(|e| e.to_string())?;
@@ -381,6 +406,7 @@ fn read_db(db: &Path, page_rows: i64) -> Result<Vec<Row>, String> {
     let mut output = Vec::new();
     let mut ids = HashSet::new();
     let mut skipped = 0usize;
+    let mut bytes = 0usize;
     let mut next_rowid = Some(i64::MIN);
     while let Some(first_rowid) = next_rowid.take() {
         let mut cursor = statement
@@ -402,10 +428,13 @@ fn read_db(db: &Path, page_rows: i64) -> Result<Vec<Row>, String> {
             let session = text(3)?;
             let turn = text(4)?;
             let raw = text(5)?;
-            if raw.len() + id.len() + session.len() + turn.len() > MAX_ROW_BYTES
-                || raw.len() > MAX_JSON_BYTES
-            {
-                return Err("byte budget exceeded".into());
+            let row_bytes = raw.len() + id.len() + session.len() + turn.len();
+            if row_bytes > MAX_ROW_BYTES || raw.len() > MAX_JSON_BYTES {
+                return Err("row byte budget exceeded".into());
+            }
+            bytes = bytes.saturating_add(row_bytes + std::mem::size_of::<Row>());
+            if bytes > max_scan_bytes {
+                return Err("scan byte budget exceeded".into());
             }
             if let Some(normalized) = normalize(id.into(), stamp, session.into(), turn.into(), raw)
             {
@@ -578,6 +607,11 @@ mod tests {
         assert_eq!(message.unclassified_tokens, 150);
         assert_eq!(message.performance_duration_ms(), None);
         assert_eq!(message.provider_id, "unpriced:openai_codex");
+        let parsed = crate::unified_to_parsed(&message);
+        assert_eq!(parsed.unclassified_tokens, 150);
+        let unified = crate::parsed_to_unified(&parsed, parsed.cost);
+        assert_eq!(unified.unclassified_tokens, 150);
+        assert_eq!(unified.tokens.total(), 0);
     }
     #[test]
     fn copilot_keeps_reported_usage_without_an_api_price() {
@@ -677,12 +711,45 @@ mod tests {
         insert(&conn, "c", false);
         conn.execute("UPDATE llm_calls SET usage_json='{}' WHERE call_id='b'", [])
             .unwrap();
-        let ids: Vec<_> = read_db(&db, 1)
+        let ids: Vec<_> = read_db(&db, 1, MAX_SCAN_BYTES)
             .unwrap()
             .into_iter()
             .map(|row| row.id)
             .collect();
         assert_eq!(ids, ["a", "c"]);
+    }
+
+    #[test]
+    fn scan_budget_spans_pages_without_publishing_a_prefix() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("usage.sqlite3");
+        let conn = fixture(&db);
+        insert(&conn, "a", false);
+        let limit = std::mem::size_of::<Row>() + usage(false).to_string().len() + 22;
+        assert_eq!(read_db(&db, 1, limit).unwrap().len(), 1);
+        insert(&conn, "b", false);
+        assert_eq!(
+            read_db(&db, 1, limit).unwrap_err(),
+            "scan byte budget exceeded"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_cache_marks_a_ledger_that_lost_read_access_stale() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("usage.sqlite3");
+        let cache = temp.path().join("cache.json");
+        let conn = fixture(&db);
+        insert(&conn, "a", false);
+        let snapshot = parse_with(&db, &cache);
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Privileged test runners can still read mode-000 files.
+        if File::open(&db).is_err() {
+            let mut status = Vec::new();
+            assert_eq!(parse_reporting(&db, &cache, &mut status), snapshot);
+            assert_eq!(status, STALE);
+        }
     }
 
     #[cfg(unix)]
@@ -876,22 +943,42 @@ mod tests {
     }
 
     #[test]
-    fn busy_or_unavailable_cache_lock_still_reads_without_cache_writes() {
+    fn only_an_empty_snapshot_published_under_lock_clears_the_fallback() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().join("usage.sqlite3");
         let cache = temp.path().join("cache.json");
         let conn = fixture(&db);
         insert(&conn, "a", false);
-        assert_eq!(parse_with(&db, &cache).len(), 1);
+        let saved = parse_with(&db, &cache);
+        assert_eq!(saved.len(), 1);
         let cached_bytes = std::fs::read(&cache).unwrap();
-        let _lock = lock_cache(&cache).unwrap();
-        insert(&conn, "b", true);
-        assert_eq!(parse_with(&db, &cache).len(), 2);
+        let lock = lock_cache(&cache).unwrap();
+        conn.execute("DELETE FROM llm_calls", []).unwrap();
+        let mut status = Vec::new();
+        assert_eq!(parse_reporting(&db, &cache, &mut status), saved);
+        assert_eq!(status, STALE);
         assert_eq!(std::fs::read(&cache).unwrap(), cached_bytes);
+        drop(lock);
+        status.clear();
+        assert!(parse_reporting(&db, &cache, &mut status).is_empty());
+        assert!(status.is_empty());
+        drop(conn);
+        std::fs::remove_file(&db).unwrap();
+        assert!(parse_reporting(&db, &cache, &mut status).is_empty());
+        assert_eq!(status, STALE);
+    }
 
+    #[test]
+    fn an_unwritable_cache_does_not_acknowledge_a_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("usage.sqlite3");
+        let conn = fixture(&db);
+        insert(&conn, "a", false);
         let invalid_parent = temp.path().join("not-a-directory");
         std::fs::write(&invalid_parent, b"fixture").unwrap();
-        assert_eq!(parse_with(&db, &invalid_parent.join("cache.json")).len(), 2);
+        let mut status = Vec::new();
+        assert!(parse_reporting(&db, &invalid_parent.join("cache.json"), &mut status).is_empty());
+        assert_eq!(status, UNAVAILABLE);
         assert_eq!(std::fs::read(&invalid_parent).unwrap(), b"fixture");
     }
 }

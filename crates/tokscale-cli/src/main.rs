@@ -3160,8 +3160,8 @@ fn run_models_report(
         retain_nonzero_entries(&mut report.entries);
     }
     let report = report;
-    let unclassified_tokens = report.entries.iter().fold(0i64, |sum, entry| {
-        sum.saturating_add(entry.unclassified_tokens)
+    let total_report_tokens = report.entries.iter().fold(0i64, |sum, entry| {
+        sum.saturating_add(model_entry_total_tokens(entry))
     });
 
     context.stop_spinner();
@@ -3257,13 +3257,7 @@ fn run_models_report(
                             .map(capitalize_client)
                             .collect::<Vec<_>>()
                             .join(", ");
-                        let total_tokens = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        )
-                        .saturating_add(entry.unclassified_tokens);
+                        let total_tokens = model_entry_total_tokens(entry);
                         table.add_row(vec![
                             Cell::new(capitalized_clients),
                             Cell::new(crate::tui::ui::widgets::get_provider_display_name(
@@ -3284,13 +3278,7 @@ fn run_models_report(
                         ]);
                     }
 
-                    let total_tokens = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    )
-                    .saturating_add(unclassified_tokens);
+                    let total_tokens = total_report_tokens;
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3327,13 +3315,7 @@ fn run_models_report(
                     ]);
 
                     for entry in &report.entries {
-                        let total_tokens = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        )
-                        .saturating_add(entry.unclassified_tokens);
+                        let total_tokens = model_entry_total_tokens(entry);
                         table.add_row(vec![
                             Cell::new(capitalize_client(&entry.client)),
                             Cell::new(crate::tui::ui::widgets::get_provider_display_name(
@@ -3354,13 +3336,7 @@ fn run_models_report(
                         ]);
                     }
 
-                    let total_tokens = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    )
-                    .saturating_add(unclassified_tokens);
+                    let total_tokens = total_report_tokens;
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3402,13 +3378,7 @@ fn run_models_report(
                     table.set_header(header);
 
                     for entry in &report.entries {
-                        let total_tokens = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        )
-                        .saturating_add(entry.unclassified_tokens);
+                        let total_tokens = model_entry_total_tokens(entry);
                         let session_label = entry
                             .session_id
                             .clone()
@@ -3428,13 +3398,7 @@ fn run_models_report(
                         table.add_row(row);
                     }
 
-                    let total_all = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    )
-                    .saturating_add(unclassified_tokens);
+                    let total_all = total_report_tokens;
                     let mut total_row = Vec::with_capacity(6);
                     if show_client {
                         total_row.push(
@@ -3514,13 +3478,7 @@ fn run_models_report(
                     ]);
 
                     for entry in &report.entries {
-                        let total = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        )
-                        .saturating_add(entry.unclassified_tokens);
+                        let total = model_entry_total_tokens(entry);
 
                         let clients_str = entry.merged_clients.as_deref().unwrap_or(&entry.client);
                         let capitalized_clients = clients_str
@@ -3554,13 +3512,7 @@ fn run_models_report(
                         ]);
                     }
 
-                    let total_all = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    )
-                    .saturating_add(unclassified_tokens);
+                    let total_all = total_report_tokens;
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3615,13 +3567,7 @@ fn run_models_report(
                     table.set_header(header);
 
                     for entry in &report.entries {
-                        let total = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        )
-                        .saturating_add(entry.unclassified_tokens);
+                        let total = model_entry_total_tokens(entry);
                         let session_label = entry
                             .session_id
                             .clone()
@@ -3651,13 +3597,7 @@ fn run_models_report(
                         table.add_row(row);
                     }
 
-                    let total_all = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    )
-                    .saturating_add(unclassified_tokens);
+                    let total_all = total_report_tokens;
                     let mut total_row: Vec<Cell> = Vec::with_capacity(9);
                     total_row.push(
                         Cell::new("Total")
@@ -3712,13 +3652,7 @@ fn run_models_report(
                     ]);
 
                     for entry in &report.entries {
-                        let total = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        )
-                        .saturating_add(entry.unclassified_tokens);
+                        let total = model_entry_total_tokens(entry);
 
                         table.add_row(vec![
                             Cell::new(capitalize_client(&entry.client)),
@@ -3747,13 +3681,7 @@ fn run_models_report(
                         ]);
                     }
 
-                    let total_all = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    )
-                    .saturating_add(unclassified_tokens);
+                    let total_all = total_report_tokens;
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3803,13 +3731,7 @@ fn run_models_report(
                     ]);
 
                     for entry in &report.entries {
-                        let total = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        )
-                        .saturating_add(entry.unclassified_tokens);
+                        let total = model_entry_total_tokens(entry);
                         let clients_str = entry.merged_clients.as_deref().unwrap_or(&entry.client);
                         let capitalized_clients = clients_str
                             .split(", ")
@@ -3842,13 +3764,7 @@ fn run_models_report(
                         ]);
                     }
 
-                    let total_all = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    )
-                    .saturating_add(unclassified_tokens);
+                    let total_all = total_report_tokens;
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3894,13 +3810,7 @@ fn run_models_report(
         println!("\n  \x1b[36m{}\x1b[0m\n", title);
         println!("{}", dim_borders(&table.to_string()));
 
-        let total_tokens = saturating_token_total(
-            report.total_input,
-            report.total_output,
-            report.total_cache_read,
-            report.total_cache_write,
-        )
-        .saturating_add(unclassified_tokens);
+        let total_tokens = total_report_tokens;
         println!(
             "\x1b[90m\n  Total: {} messages, {} tokens, \x1b[32m{}\x1b[90m\x1b[0m",
             format_tokens_with_commas(report.total_messages as i64),
@@ -3969,6 +3879,7 @@ fn run_monthly_report(
                 || e.cache_read != 0
                 || e.cache_write != 0
                 || e.reasoning != 0
+                || e.unclassified_tokens != 0
                 || e.cost != 0.0
         });
     }
@@ -4325,6 +4236,7 @@ fn run_hourly_report(
                 || e.cache_read != 0
                 || e.cache_write != 0
                 || e.reasoning != 0
+                || e.unclassified_tokens != 0
                 || e.cost != 0.0
         });
     }
@@ -4441,6 +4353,7 @@ fn run_hourly_report(
                     entry.cache_read,
                     entry.cache_write,
                 )
+                .saturating_add(entry.reasoning)
                 .saturating_add(entry.unclassified_tokens);
                 table.add_row(vec![
                     Cell::new(&entry.hour).fg(Color::White),
@@ -4520,6 +4433,7 @@ fn run_hourly_report(
                     entry.cache_read,
                     entry.cache_write,
                 )
+                .saturating_add(entry.reasoning)
                 .saturating_add(entry.unclassified_tokens);
 
                 table.add_row(vec![

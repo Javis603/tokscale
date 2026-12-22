@@ -552,6 +552,7 @@ impl UsageData {
 
 pub struct DataLoader {
     _sessions_path: Option<PathBuf>,
+    pub(super) owned_clients: Vec<String>,
     pub since: Option<String>,
     pub until: Option<String>,
     pub year: Option<String>,
@@ -683,6 +684,7 @@ impl DataLoader {
     pub fn new(sessions_path: Option<PathBuf>) -> Self {
         Self {
             _sessions_path: sessions_path,
+            owned_clients: Vec::new(),
             since: None,
             until: None,
             year: None,
@@ -700,6 +702,7 @@ impl DataLoader {
     ) -> Self {
         Self {
             _sessions_path: sessions_path,
+            owned_clients: Vec::new(),
             since,
             until,
             year,
@@ -724,19 +727,27 @@ impl DataLoader {
         self
     }
 
+    pub(super) fn with_owned_clients(mut self, clients: Vec<String>) -> Self {
+        self.owned_clients = clients;
+        self
+    }
+
+    fn scan_sources(&self, enabled_clients: &[ClientId], include_synthetic: bool) -> Vec<String> {
+        enabled_clients
+            .iter()
+            .map(|client| client.as_str().to_owned())
+            .chain(include_synthetic.then(|| "synthetic".to_owned()))
+            .chain(self.owned_clients.iter().cloned())
+            .collect()
+    }
+
     pub fn load(
         &self,
         enabled_clients: &[ClientId],
         group_by: &GroupBy,
         include_synthetic: bool,
     ) -> Result<UsageData> {
-        let mut sources: Vec<String> = enabled_clients
-            .iter()
-            .map(|client| client.as_str().to_string())
-            .collect();
-        if include_synthetic {
-            sources.push("synthetic".to_string());
-        }
+        let sources = self.scan_sources(enabled_clients, include_synthetic);
         self.load_for_sources(sources, group_by, None)
     }
 
@@ -800,13 +811,7 @@ impl DataLoader {
             .to_string_lossy()
             .to_string();
 
-        let mut sources: Vec<String> = enabled_clients
-            .iter()
-            .map(|client| client.as_str().to_string())
-            .collect();
-        if include_synthetic {
-            sources.push("synthetic".to_string());
-        }
+        let sources = self.scan_sources(enabled_clients, include_synthetic);
 
         let opts = LocalParseOptions {
             home_dir: Some(home),
@@ -2068,6 +2073,18 @@ pub fn find_peak_hour(hourly: &[HourlyUsage]) -> Option<(u32, u64, f64)> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_loader_keeps_owned_ids_beside_canonical_clients() {
+        let loader =
+            DataLoader::new(None).with_owned_clients(vec!["deeptutor".into(), "qodercn".into()]);
+        assert_eq!(loader.scan_sources(&[], false), ["deeptutor", "qodercn"]);
+        assert_eq!(
+            loader.scan_sources(&[ClientId::Codex], true),
+            ["codex", "synthetic", "deeptutor", "qodercn"]
+        );
+    }
+
     use super::*;
     use serial_test::serial;
     use std::collections::{BTreeMap, BTreeSet, HashMap};

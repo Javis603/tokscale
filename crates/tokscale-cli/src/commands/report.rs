@@ -1945,6 +1945,7 @@ mod tests {
             cache_write: 0,
             cache_write_1h: 0,
             reasoning: 0,
+            unclassified_tokens: 0,
             duration_ms: None,
             performance_timing: None,
             message_count: 1,

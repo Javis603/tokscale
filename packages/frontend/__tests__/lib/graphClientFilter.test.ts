@@ -6,6 +6,7 @@ import {
   filterByClient,
   dayHasActivity,
   findBestDay,
+  isValidContributionData,
 } from "../../src/lib/utils";
 import type { ClientType, DailyContribution } from "../../src/lib/types";
 
@@ -149,6 +150,37 @@ describe("unpriced Droid days still count as activity", () => {
     const filtered = filterByClient(data, ["droid"]);
     expect(filtered.summary.totalTokens).toBe(150_000_000);
     expect(filtered.summary.activeDays).toBe(1);
+  });
+
+  it("keeps a provider-reported total even when no token components are known", () => {
+    const date = "2026-10-19";
+    const row = day(date);
+    const range = { start: date, end: date };
+    const data = {
+      meta: { generatedAt: date, version: "4.27.1", dateRange: range },
+      years: [],
+      summary: {
+        totalTokens: 300, totalCost: 0, totalDays: 1, activeDays: 1,
+        averagePerDay: 0, maxCostInSingleDay: 0,
+        clients: ["deeptutor", "deeptutor-estimated"], models: ["fixture"],
+      },
+      contributions: [{
+        ...row,
+        totals: { tokens: 300, cost: 0, messages: 2 },
+        clients: [
+          { client: "deeptutor", modelId: "fixture", tokens: row.tokenBreakdown, cost: 0,
+            messages: 1, totalTokens: 150, unclassifiedTokens: 150 },
+          { client: "deeptutor-estimated", modelId: "fixture", tokens: { ...row.tokenBreakdown, input: 150 },
+            cost: 0, messages: 1 },
+        ],
+      }],
+    };
+    if (!isValidContributionData(data)) throw new Error("Expected a valid local graph export");
+    const [reportedClient, estimatedClient] = data.summary.clients;
+    const reported = filterByClient(data, [reportedClient]);
+    expect(reported.summary.totalTokens).toBe(150);
+    expect(reported.contributions[0].tokenBreakdown).toEqual(row.tokenBreakdown);
+    expect(filterByClient(data, [estimatedClient]).summary.totalTokens).toBe(150);
   });
 });
 

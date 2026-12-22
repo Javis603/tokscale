@@ -579,13 +579,15 @@ impl App {
 
         let auto_refresh = config.refresh > 0 || settings.auto_refresh_enabled;
 
+        let owned_clients = super::owned_scan_clients(config.clients.as_deref());
         let data_loader = DataLoader::with_filters(
             config.sessions_path.map(std::path::PathBuf::from),
             config.since,
             config.until,
             config.year,
         )
-        .with_minutely_enabled(settings.minutely_tab_enabled);
+        .with_minutely_enabled(settings.minutely_tab_enabled)
+        .with_owned_clients(owned_clients);
 
         let data = cached_data.unwrap_or_default();
         let has_data = !data.models.is_empty();

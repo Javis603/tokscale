@@ -284,14 +284,12 @@ async fn load_wrapped_data(options: &WrappedOptions) -> Result<WrappedData> {
                         tokens: 0,
                     });
             model_entry.cost += client_contrib.cost;
-            model_entry.tokens = model_entry
-                .tokens
-                .saturating_add(crate::saturating_token_total(
-                    client_contrib.tokens.input,
-                    client_contrib.tokens.output,
-                    client_contrib.tokens.cache_read,
-                    client_contrib.tokens.cache_write,
-                ));
+            model_entry.tokens = model_entry.tokens.saturating_add(
+                client_contrib
+                    .tokens
+                    .total()
+                    .saturating_add(client_contrib.unclassified_tokens),
+            );
 
             let client_name = client_display_name(&client_contrib.client)
                 .unwrap_or(client_contrib.client.as_str())
@@ -305,15 +303,12 @@ async fn load_wrapped_data(options: &WrappedOptions) -> Result<WrappedData> {
                         tokens: 0,
                     });
             client_entry.cost += client_contrib.cost;
-            client_entry.tokens =
-                client_entry
+            client_entry.tokens = client_entry.tokens.saturating_add(
+                client_contrib
                     .tokens
-                    .saturating_add(crate::saturating_token_total(
-                        client_contrib.tokens.input,
-                        client_contrib.tokens.output,
-                        client_contrib.tokens.cache_read,
-                        client_contrib.tokens.cache_write,
-                    ));
+                    .total()
+                    .saturating_add(client_contrib.unclassified_tokens),
+            );
         }
     }
 
@@ -409,7 +404,8 @@ fn build_top_agents(parsed: &tokscale_core::ParsedMessages) -> Vec<WrappedAgentE
             .saturating_add(message.output)
             .saturating_add(message.cache_read)
             .saturating_add(message.cache_write)
-            .saturating_add(message.reasoning);
+            .saturating_add(message.reasoning)
+            .saturating_add(message.unclassified_tokens);
 
         let entry = agent_map
             .entry(normalized.clone())

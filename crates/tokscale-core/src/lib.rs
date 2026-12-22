@@ -456,6 +456,8 @@ pub struct ParsedMessage {
     /// See `TokenBreakdown::cache_write_1h`.
     pub cache_write_1h: i64,
     pub reasoning: i64,
+    /// Reported tokens with no known input/output allocation.
+    pub unclassified_tokens: i64,
     pub duration_ms: Option<i64>,
     pub performance_timing: Option<sessions::PerformanceTiming>,
     pub message_count: i32,
@@ -11593,6 +11595,7 @@ fn unified_to_parsed(msg: &UnifiedMessage) -> ParsedMessage {
         cache_write: msg.tokens.cache_write,
         cache_write_1h: msg.tokens.cache_write_1h,
         reasoning: msg.tokens.reasoning,
+        unclassified_tokens: msg.unclassified_tokens,
         duration_ms: msg.duration_ms,
         performance_timing: msg.performance_timing,
         message_count: msg.message_count,
@@ -12310,7 +12313,7 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         claude_entry_uuid: Default::default(),
         codex_response_id: None,
         grok_snapshot_updated_at: None,
-        unclassified_tokens: 0,
+        unclassified_tokens: msg.unclassified_tokens,
         machine_label: None,
     }
 }

@@ -11317,6 +11317,48 @@ fn test_proma_native_display_and_fork_usage_count_once_cold_and_warm() {
 }
 
 #[test]
+fn deeptutor_reports_keep_total_only_rows_and_count_reasoning_once() {
+    let tmp = create_empty_fixture_dir();
+    let db = tmp.path().join("usage.sqlite3");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE llm_calls (call_id TEXT PRIMARY KEY, started_at REAL NOT NULL,
+            session_id TEXT NOT NULL, turn_id TEXT NOT NULL, source TEXT NOT NULL,
+            usage_json TEXT NOT NULL);
+        INSERT INTO llm_calls VALUES
+            ('total-only', 1792368000, 'shared', 'turn', '', '{"model":"fixture","provider":"openai_codex","estimated":false,"prompt_tokens":0,"completion_tokens":0,"total_tokens":150}');
+        "#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| -> String {
+        let output = cmd_with_home(tmp.path())
+            .env("TOKEN_MONITOR_DEEPTUTOR_DB_PATH", &db)
+            .args(["--offline", "--client", "deeptutor", "--no-spinner"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for command in ["models", "monthly", "hourly"] {
+        let value: serde_json::Value =
+            serde_json::from_str(&run(&[command, "--json", "--hide-zero"])).unwrap();
+        assert_eq!(value["entries"][0]["unclassifiedTokens"], 150, "{command}");
+    }
+    conn.execute_batch(
+        r#"INSERT INTO llm_calls VALUES
+            ('reasoning', 1792368000, 'shared', 'turn', '', '{"model":"fixture","provider":"openai_codex","estimated":false,"prompt_tokens":120,"completion_tokens":30,"reasoning_tokens":5,"total_tokens":160}');"#,
+    )
+    .unwrap();
+    assert!(run(&["models"]).contains("2 messages, 310 tokens"));
+}
+
+#[test]
 fn deeptutor_preserves_totals_and_copilot_pricing_after_ledger_growth() {
     let tmp = create_empty_fixture_dir();
     let db = tmp.path().join("usage.sqlite3");
