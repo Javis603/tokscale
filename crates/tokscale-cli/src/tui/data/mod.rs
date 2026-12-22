@@ -34,6 +34,7 @@ pub struct TokenBreakdown {
     pub cache_read: u64,
     pub cache_write: u64,
     pub reasoning: u64,
+    pub unclassified_tokens: u64,
     pub cache_hit_rate_incomplete: bool,
 }
 
@@ -50,7 +51,9 @@ impl TokenBreakdown {
             cache_read: tokens.cache_read.max(0) as u64,
             cache_write: tokens.cache_write.max(0) as u64,
             reasoning: tokens.reasoning.max(0) as u64,
-            cache_hit_rate_incomplete: message.cache_hit_rate_incomplete,
+            unclassified_tokens: message.unclassified_tokens.max(0) as u64,
+            cache_hit_rate_incomplete: message.cache_hit_rate_incomplete
+                || message.unclassified_tokens > 0,
         }
     }
 
@@ -60,6 +63,9 @@ impl TokenBreakdown {
         self.cache_read = self.cache_read.saturating_add(other.cache_read);
         self.cache_write = self.cache_write.saturating_add(other.cache_write);
         self.reasoning = self.reasoning.saturating_add(other.reasoning);
+        self.unclassified_tokens = self
+            .unclassified_tokens
+            .saturating_add(other.unclassified_tokens);
         self.cache_hit_rate_incomplete |= other.cache_hit_rate_incomplete;
     }
 
@@ -75,6 +81,7 @@ impl TokenBreakdown {
             .saturating_add(self.cache_read)
             .saturating_add(self.cache_write)
             .saturating_add(self.reasoning)
+            .saturating_add(self.unclassified_tokens)
     }
 }
 
@@ -2108,6 +2115,7 @@ mod tests {
             codex_response_id: None,
             grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
+            unclassified_tokens: 0,
             cache_hit_rate_incomplete: false,
             machine_label: None,
         };
@@ -2701,6 +2709,7 @@ mod tests {
             cache_read: 50,
             cache_write: 25,
             reasoning: 10,
+            unclassified_tokens: 0,
             cache_hit_rate_incomplete: false,
         };
         assert_eq!(breakdown.total(), 385);
@@ -2714,6 +2723,7 @@ mod tests {
             cache_read: 0,
             cache_write: 0,
             reasoning: 0,
+            unclassified_tokens: 0,
             cache_hit_rate_incomplete: false,
         };
         // saturating_add should prevent overflow

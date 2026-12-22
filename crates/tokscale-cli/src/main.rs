@@ -2769,6 +2769,10 @@ struct ModelUsageJson {
     cache_read: i64,
     cache_write: i64,
     reasoning: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unclassified_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_tokens: Option<i64>,
     message_count: i32,
     cost: f64,
     performance: tokscale_core::ModelPerformance,
@@ -2866,6 +2870,8 @@ fn model_report_json(
             .entries
             .into_iter()
             .map(|e| ModelUsageJson {
+                total_tokens: (e.unclassified_tokens > 0).then(|| model_entry_total_tokens(&e)),
+                unclassified_tokens: (e.unclassified_tokens > 0).then_some(e.unclassified_tokens),
                 workspace_key: if matches!(
                     group_by,
                     GroupBy::WorkspaceModel | GroupBy::ClientWorkspaceSession
@@ -2937,6 +2943,7 @@ fn retain_nonzero_entries(entries: &mut Vec<tokscale_core::ModelUsage>) {
             || e.cache_read != 0
             || e.cache_write != 0
             || e.reasoning != 0
+            || e.unclassified_tokens != 0
             || e.cost != 0.0
             || e.performance.total_duration_ms != 0
     });
@@ -3153,6 +3160,9 @@ fn run_models_report(
         retain_nonzero_entries(&mut report.entries);
     }
     let report = report;
+    let unclassified_tokens = report.entries.iter().fold(0i64, |sum, entry| {
+        sum.saturating_add(entry.unclassified_tokens)
+    });
 
     context.stop_spinner();
     emit_cursor_sync_warning(
@@ -3252,7 +3262,8 @@ fn run_models_report(
                             entry.output,
                             entry.cache_read,
                             entry.cache_write,
-                        );
+                        )
+                        .saturating_add(entry.unclassified_tokens);
                         table.add_row(vec![
                             Cell::new(capitalized_clients),
                             Cell::new(crate::tui::ui::widgets::get_provider_display_name(
@@ -3278,7 +3289,8 @@ fn run_models_report(
                         report.total_output,
                         report.total_cache_read,
                         report.total_cache_write,
-                    );
+                    )
+                    .saturating_add(unclassified_tokens);
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3320,7 +3332,8 @@ fn run_models_report(
                             entry.output,
                             entry.cache_read,
                             entry.cache_write,
-                        );
+                        )
+                        .saturating_add(entry.unclassified_tokens);
                         table.add_row(vec![
                             Cell::new(capitalize_client(&entry.client)),
                             Cell::new(crate::tui::ui::widgets::get_provider_display_name(
@@ -3346,7 +3359,8 @@ fn run_models_report(
                         report.total_output,
                         report.total_cache_read,
                         report.total_cache_write,
-                    );
+                    )
+                    .saturating_add(unclassified_tokens);
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3393,7 +3407,8 @@ fn run_models_report(
                             entry.output,
                             entry.cache_read,
                             entry.cache_write,
-                        );
+                        )
+                        .saturating_add(entry.unclassified_tokens);
                         let session_label = entry
                             .session_id
                             .clone()
@@ -3418,7 +3433,8 @@ fn run_models_report(
                         report.total_output,
                         report.total_cache_read,
                         report.total_cache_write,
-                    );
+                    )
+                    .saturating_add(unclassified_tokens);
                     let mut total_row = Vec::with_capacity(6);
                     if show_client {
                         total_row.push(
@@ -3503,7 +3519,8 @@ fn run_models_report(
                             entry.output,
                             entry.cache_read,
                             entry.cache_write,
-                        );
+                        )
+                        .saturating_add(entry.unclassified_tokens);
 
                         let clients_str = entry.merged_clients.as_deref().unwrap_or(&entry.client);
                         let capitalized_clients = clients_str
@@ -3542,7 +3559,8 @@ fn run_models_report(
                         report.total_output,
                         report.total_cache_read,
                         report.total_cache_write,
-                    );
+                    )
+                    .saturating_add(unclassified_tokens);
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3602,7 +3620,8 @@ fn run_models_report(
                             entry.output,
                             entry.cache_read,
                             entry.cache_write,
-                        );
+                        )
+                        .saturating_add(entry.unclassified_tokens);
                         let session_label = entry
                             .session_id
                             .clone()
@@ -3637,7 +3656,8 @@ fn run_models_report(
                         report.total_output,
                         report.total_cache_read,
                         report.total_cache_write,
-                    );
+                    )
+                    .saturating_add(unclassified_tokens);
                     let mut total_row: Vec<Cell> = Vec::with_capacity(9);
                     total_row.push(
                         Cell::new("Total")
@@ -3697,7 +3717,8 @@ fn run_models_report(
                             entry.output,
                             entry.cache_read,
                             entry.cache_write,
-                        );
+                        )
+                        .saturating_add(entry.unclassified_tokens);
 
                         table.add_row(vec![
                             Cell::new(capitalize_client(&entry.client)),
@@ -3731,7 +3752,8 @@ fn run_models_report(
                         report.total_output,
                         report.total_cache_read,
                         report.total_cache_write,
-                    );
+                    )
+                    .saturating_add(unclassified_tokens);
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3786,7 +3808,8 @@ fn run_models_report(
                             entry.output,
                             entry.cache_read,
                             entry.cache_write,
-                        );
+                        )
+                        .saturating_add(entry.unclassified_tokens);
                         let clients_str = entry.merged_clients.as_deref().unwrap_or(&entry.client);
                         let capitalized_clients = clients_str
                             .split(", ")
@@ -3824,7 +3847,8 @@ fn run_models_report(
                         report.total_output,
                         report.total_cache_read,
                         report.total_cache_write,
-                    );
+                    )
+                    .saturating_add(unclassified_tokens);
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3875,7 +3899,8 @@ fn run_models_report(
             report.total_output,
             report.total_cache_read,
             report.total_cache_write,
-        );
+        )
+        .saturating_add(unclassified_tokens);
         println!(
             "\x1b[90m\n  Total: {} messages, {} tokens, \x1b[32m{}\x1b[90m\x1b[0m",
             format_tokens_with_commas(report.total_messages as i64),
@@ -3970,6 +3995,8 @@ fn run_monthly_report(
             cache_write: i64,
             reasoning: i64,
             message_count: i32,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            unclassified_tokens: Option<i64>,
             cost: f64,
         }
 
@@ -3996,6 +4023,8 @@ fn run_monthly_report(
                     cache_write: e.cache_write,
                     reasoning: e.reasoning,
                     message_count: e.message_count,
+                    unclassified_tokens: (e.unclassified_tokens > 0)
+                        .then_some(e.unclassified_tokens),
                     cost: e.cost,
                 })
                 .collect(),
@@ -4057,7 +4086,8 @@ fn run_monthly_report(
                     entry.cache_read,
                     entry.cache_write,
                 )
-                .saturating_add(entry.reasoning);
+                .saturating_add(entry.reasoning)
+                .saturating_add(entry.unclassified_tokens);
 
                 table.add_row(vec![
                     Cell::new(entry.month.clone()),
@@ -4080,7 +4110,10 @@ fn run_monthly_report(
                 total_cache_read,
                 total_cache_write,
             )
-            .saturating_add(total_reasoning);
+            .saturating_add(total_reasoning)
+            .saturating_add(report.entries.iter().fold(0i64, |sum, entry| {
+                sum.saturating_add(entry.unclassified_tokens)
+            }));
             table.add_row(vec![
                 Cell::new("Total")
                     .fg(Color::Yellow)
@@ -4137,7 +4170,8 @@ fn run_monthly_report(
                     entry.cache_read,
                     entry.cache_write,
                 )
-                .saturating_add(entry.reasoning);
+                .saturating_add(entry.reasoning)
+                .saturating_add(entry.unclassified_tokens);
 
                 table.add_row(vec![
                     Cell::new(entry.month.clone()),
@@ -4167,7 +4201,10 @@ fn run_monthly_report(
                 total_cache_read,
                 total_cache_write,
             )
-            .saturating_add(total_reasoning);
+            .saturating_add(total_reasoning)
+            .saturating_add(report.entries.iter().fold(0i64, |sum, entry| {
+                sum.saturating_add(entry.unclassified_tokens)
+            }));
 
             table.add_row(vec![
                 Cell::new("Total")
@@ -4315,6 +4352,8 @@ fn run_hourly_report(
             cache_write: i64,
             message_count: i32,
             turn_count: i32,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            unclassified_tokens: Option<i64>,
             cost: f64,
         }
 
@@ -4342,6 +4381,8 @@ fn run_hourly_report(
                     cache_write: e.cache_write,
                     message_count: e.message_count,
                     turn_count: e.turn_count,
+                    unclassified_tokens: (e.unclassified_tokens > 0)
+                        .then_some(e.unclassified_tokens),
                     cost: e.cost,
                 })
                 .collect(),
@@ -4399,7 +4440,8 @@ fn run_hourly_report(
                     entry.output,
                     entry.cache_read,
                     entry.cache_write,
-                );
+                )
+                .saturating_add(entry.unclassified_tokens);
                 table.add_row(vec![
                     Cell::new(&entry.hour).fg(Color::White),
                     Cell::new(&clients_col),
@@ -4477,7 +4519,8 @@ fn run_hourly_report(
                     entry.output,
                     entry.cache_read,
                     entry.cache_write,
-                );
+                )
+                .saturating_add(entry.unclassified_tokens);
 
                 table.add_row(vec![
                     Cell::new(&entry.hour).fg(Color::White),
@@ -5227,6 +5270,7 @@ fn model_entry_total_tokens(entry: &tokscale_core::ModelUsage) -> i64 {
         .saturating_add(entry.cache_read.max(0))
         .saturating_add(entry.cache_write.max(0))
         .saturating_add(entry.reasoning.max(0))
+        .saturating_add(entry.unclassified_tokens.max(0))
 }
 
 fn aggregate_model_report_performance(
@@ -5959,6 +6003,10 @@ struct TsSourceContribution {
     #[serde(skip_serializing_if = "Option::is_none")]
     provider_id: Option<String>,
     tokens: TsTokenBreakdown,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unclassified_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_tokens: Option<i64>,
     cost: f64,
     messages: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6405,6 +6453,10 @@ fn to_ts_token_contribution_data(
                             cache_write: s.tokens.cache_write,
                             reasoning: s.tokens.reasoning,
                         },
+                        unclassified_tokens: (s.unclassified_tokens > 0)
+                            .then_some(s.unclassified_tokens),
+                        total_tokens: (s.unclassified_tokens > 0)
+                            .then(|| s.tokens.total().saturating_add(s.unclassified_tokens)),
                         cost: s.cost,
                         messages: s.messages,
                         cost_provenance: s.cost_provenance,
@@ -9956,6 +10008,7 @@ mod tests {
         // aggregates report.entries itself. Two entries each carrying a
         // clamped (i64::MAX) input bucket must not overflow that aggregation.
         let make = |input: i64, reasoning: i64| tokscale_core::MonthlyUsageV2 {
+            unclassified_tokens: 0,
             month: "2026-07".to_string(),
             models: vec![],
             input,
@@ -9988,6 +10041,7 @@ mod tests {
             model: "gemini-3-pro".to_string(),
             provider: "antigravity".to_string(),
             codex_ollama_tokens: None,
+            unclassified_tokens: 0,
             input: i64::MAX,
             output: 0,
             cache_read: i64::MAX,
@@ -10014,6 +10068,7 @@ mod tests {
             model: "gemini-3-pro".to_string(),
             provider: "antigravity".to_string(),
             codex_ollama_tokens: None,
+            unclassified_tokens: 0,
             input: i64::MAX,
             output: 0,
             cache_read: i64::MAX,
@@ -10090,6 +10145,7 @@ mod tests {
                 cost: total_cost,
                 messages: 1,
                 cost_provenance: None,
+                unclassified_tokens: 0,
             }],
             active_time_ms: None,
         }
@@ -11668,6 +11724,7 @@ mod tests {
             cost,
             messages,
             cost_provenance: None,
+            unclassified_tokens: 0,
         }
     }
 

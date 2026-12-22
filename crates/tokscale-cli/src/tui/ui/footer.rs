@@ -1288,6 +1288,7 @@ mod tests {
                 cache_read: 0,
                 cache_write: 0,
                 reasoning: 0,
+                unclassified_tokens: 0,
                 cache_hit_rate_incomplete: false,
             },
             cost,

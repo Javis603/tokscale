@@ -402,7 +402,13 @@ impl CostProvenanceAccumulator {
             }
         };
         let sanitized_tokens = msg.tokens.clamped_non_negative();
-        self.add_usage(sanitized_tokens.total(), msg.cost, &provenance);
+        self.add_usage(
+            sanitized_tokens
+                .total()
+                .saturating_add(msg.unclassified_tokens),
+            msg.cost,
+            &provenance,
+        );
     }
 
     /// Fold a row using the same participation rule at every aggregation level.
@@ -540,7 +546,9 @@ impl DayAccumulator {
         estimate_source: Option<EstimateSource>,
     ) {
         let sanitized_tokens = msg.tokens.clamped_non_negative();
-        let total_tokens = sanitized_tokens.total();
+        let total_tokens = sanitized_tokens
+            .total()
+            .saturating_add(msg.unclassified_tokens);
 
         self.totals.tokens = self.totals.tokens.saturating_add(total_tokens);
         self.totals.cost += msg.cost;
@@ -577,6 +585,7 @@ impl DayAccumulator {
                 cost: 0.0,
                 messages: 0,
                 cost_provenance: None,
+                unclassified_tokens: 0,
             });
 
         // Merge provider_id if different provider contributes to same client+model
@@ -589,6 +598,9 @@ impl DayAccumulator {
         }
 
         client_entry.tokens += &sanitized_tokens;
+        client_entry.unclassified_tokens = client_entry
+            .unclassified_tokens
+            .saturating_add(msg.unclassified_tokens);
         client_entry.cost += msg.cost;
         client_entry.messages = client_entry
             .messages
@@ -625,6 +637,7 @@ impl DayAccumulator {
                     cost: 0.0,
                     messages: 0,
                     cost_provenance: None,
+                    unclassified_tokens: 0,
                 });
 
             // Merge provider_ids from parallel reduction
@@ -635,6 +648,9 @@ impl DayAccumulator {
             }
 
             entry.tokens += &client_contrib.tokens;
+            entry.unclassified_tokens = entry
+                .unclassified_tokens
+                .saturating_add(client_contrib.unclassified_tokens);
             entry.cost += client_contrib.cost;
             entry.messages = entry.messages.saturating_add(client_contrib.messages);
         }
@@ -733,7 +749,9 @@ impl Default for SessionAccumulator {
 impl SessionAccumulator {
     fn add_message(&mut self, msg: &UnifiedMessage) {
         let sanitized_tokens = msg.tokens.clamped_non_negative();
-        let total_tokens = sanitized_tokens.total();
+        let total_tokens = sanitized_tokens
+            .total()
+            .saturating_add(msg.unclassified_tokens);
 
         self.totals.tokens = self.totals.tokens.saturating_add(total_tokens);
         self.totals.cost += msg.cost;
@@ -765,8 +783,12 @@ impl SessionAccumulator {
                 cost: 0.0,
                 messages: 0,
                 cost_provenance: None,
+                unclassified_tokens: 0,
             });
         client_entry.tokens += &sanitized_tokens;
+        client_entry.unclassified_tokens = client_entry
+            .unclassified_tokens
+            .saturating_add(msg.unclassified_tokens);
         client_entry.cost += msg.cost;
         client_entry.messages = client_entry
             .messages
@@ -818,8 +840,12 @@ impl SessionAccumulator {
                     cost: 0.0,
                     messages: 0,
                     cost_provenance: None,
+                    unclassified_tokens: 0,
                 });
             entry.tokens += &contrib.tokens;
+            entry.unclassified_tokens = entry
+                .unclassified_tokens
+                .saturating_add(contrib.unclassified_tokens);
             entry.cost += contrib.cost;
             entry.messages = entry.messages.saturating_add(contrib.messages);
 
@@ -1003,6 +1029,7 @@ mod tests {
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
             grok_snapshot_updated_at: None,
+            unclassified_tokens: 0,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -1686,6 +1713,7 @@ mod tests {
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
             grok_snapshot_updated_at: None,
+            unclassified_tokens: 0,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -1933,6 +1961,7 @@ mod tests {
                 cost: 0.0123,
                 messages: 12,
                 cost_provenance: Some(CostProvenance::unknown()),
+                unclassified_tokens: 0,
             }],
             first_seen: 1_715_551_577,
             last_seen: 1_715_551_612,

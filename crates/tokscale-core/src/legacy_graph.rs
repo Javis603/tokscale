@@ -120,6 +120,7 @@ impl From<ClientContribution> for crate::ClientContributionV2 {
             cost: value.cost,
             messages: value.messages,
             cost_provenance: None,
+            unclassified_tokens: 0,
         }
     }
 }

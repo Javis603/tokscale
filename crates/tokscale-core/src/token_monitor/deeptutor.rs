@@ -16,17 +16,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 use tracing::warn;
 
 pub const CLIENT_ID: &str = "deeptutor";
 pub const ESTIMATED_CLIENT_ID: &str = "deeptutor-estimated";
-const MAX_ROWS: usize = 100_000;
-const MAX_BYTES: usize = 64 * 1024 * 1024;
+const PAGE_ROWS: i64 = 512;
+const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_JSON_BYTES: usize = 64 * 1024;
-const CACHE_VERSION: u32 = 1;
+const MAX_ROW_BYTES: usize = 2 * MAX_JSON_BYTES;
+const MAX_SAFE_TOKENS: i64 = 9_007_199_254_740_991;
+const CACHE_VERSION: u32 = 2;
 
 // Machine-readable stderr lines for Token Monitor. Never include the ledger
 // path, account, error text, or usage data. A successful scan stays silent.
@@ -42,6 +46,8 @@ struct Row {
     timestamp: i64,
     estimated: bool,
     tokens: TokenBreakdown,
+    #[serde(default)]
+    unclassified_tokens: i64,
     generation_ms: Option<i64>,
 }
 
@@ -146,12 +152,11 @@ fn lock_cache(cache: &Path) -> io::Result<File> {
     if let Some(parent) = cache.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(cache.with_extension("lock"))?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(cache.with_extension("lock"))?;
     // Contention must not delay collection. An unlocked reader may use an
     // atomically published cache, but must not overwrite another scan's result.
     fs2::FileExt::try_lock_exclusive(&file)?;
@@ -175,18 +180,22 @@ fn parse_reporting(db: &Path, cache: &Path, mut status: impl Write) -> Vec<Unifi
             None
         }
     };
-    let saved = File::open(cache)
-        .and_then(|file| bounded_read(file, MAX_BYTES))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Snapshot>(&bytes).ok())
-        .filter(|snapshot| snapshot.version == CACHE_VERSION && snapshot.rows.len() <= MAX_ROWS);
+    let saved = File::open(cache).ok().and_then(|file| {
+        #[cfg(unix)]
+        if file.metadata().ok()?.permissions().mode() & 0o077 != 0 {
+            return None;
+        }
+        let bytes = bounded_read(file, MAX_CACHE_BYTES).ok()?;
+        let snapshot: Snapshot = serde_json::from_slice(&bytes).ok()?;
+        (snapshot.version == CACHE_VERSION).then_some(snapshot)
+    });
 
     let fresh = (|| {
         let current = fingerprint(db).map_err(|e| e.to_string())?;
         if saved.as_ref().is_some_and(|s| s.fingerprint == current) {
             return Ok(None);
         }
-        let rows = read_db(db, MAX_ROWS, MAX_BYTES)?;
+        let rows = read_db(db, PAGE_ROWS)?;
         let snapshot = Snapshot {
             version: CACHE_VERSION,
             fingerprint: current.clone(),
@@ -220,17 +229,50 @@ fn parse_reporting(db: &Path, cache: &Path, mut status: impl Write) -> Vec<Unifi
 /// Atomically replaces a cache within the byte budget, cleaning failed staging
 /// writes. The caller must hold the cache lock to serialize publishers.
 fn save(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
-    let bytes = serde_json::to_vec(snapshot)?;
-    if bytes.len() > MAX_BYTES {
-        return Err(io::Error::other("cache byte budget exceeded"));
-    }
-    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-    let result = std::fs::write(&temporary, bytes)
-        .and_then(|()| crate::fs_atomic::replace_file(&temporary, path));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary = path.with_extension(format!("{}.{nonce}.tmp", std::process::id()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(&temporary)?;
+    let result = (|| {
+        let mut writer = BufWriter::new(CacheWriter {
+            file,
+            remaining: MAX_CACHE_BYTES,
+        });
+        serde_json::to_writer(&mut writer, snapshot)?;
+        writer.flush()?;
+        drop(writer);
+        crate::fs_atomic::replace_file(&temporary, path)
+    })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+struct CacheWriter {
+    file: File,
+    remaining: usize,
+}
+
+impl Write for CacheWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.remaining {
+            return Err(io::Error::other("cache byte budget exceeded"));
+        }
+        let written = self.file.write(bytes)?;
+        self.remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 /// Accepts nonnegative integer counters within JavaScript's safe integer range.
@@ -239,9 +281,7 @@ fn save(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
 fn count(usage: &Value, key: &str, required: bool) -> Option<i64> {
     match usage.get(key) {
         None | Some(Value::Null) if !required => Some(0),
-        Some(value) => value
-            .as_i64()
-            .filter(|n| *n >= 0 && *n <= 9_007_199_254_740_991),
+        Some(value) => value.as_i64().filter(|n| (0..=MAX_SAFE_TOKENS).contains(n)),
         _ => None,
     }
 }
@@ -271,15 +311,20 @@ fn normalize(id: String, stamp: f64, session: String, turn: String, raw: &str) -
     let cached = count(&usage, "cache_read_input_tokens", false)?;
     let created = count(&usage, "cache_creation_input_tokens", false)?;
     let reasoning = count(&usage, "reasoning_tokens", false)?;
-    if cached + created > prompt || reasoning > completion || prompt + completion == 0 {
+    let classified = prompt + completion;
+    let total = match usage.get("total_tokens") {
+        None | Some(Value::Null) => classified,
+        Some(_) => count(&usage, "total_tokens", true)?,
+    };
+    if cached + created > prompt
+        || reasoning > completion
+        || total < classified
+        || !(1..=MAX_SAFE_TOKENS).contains(&total)
+    {
         return None;
     }
-    if let Some(total) = usage.get("total_tokens").filter(|v| !v.is_null()) {
-        if total.as_i64()? != prompt.checked_add(completion)? {
-            return None;
-        }
-    }
-    let generation_ms = if estimated {
+    let unclassified_tokens = total - classified;
+    let generation_ms = if estimated || unclassified_tokens > 0 {
         None
     } else {
         usage
@@ -302,6 +347,7 @@ fn normalize(id: String, stamp: f64, session: String, turn: String, raw: &str) -
         provider: provider.to_owned(),
         timestamp: (stamp * 1000.0).round() as i64,
         estimated,
+        unclassified_tokens,
         tokens: TokenBreakdown {
             input: prompt - cached - created,
             output: completion - reasoning,
@@ -314,61 +360,64 @@ fn normalize(id: String, stamp: f64, session: String, turn: String, raw: &str) -
     })
 }
 
-/// Reads only usage columns through one read-only SQLite query, including WAL
-/// commits. Row or byte exhaustion fails the whole scan; malformed usage rows
+/// Reads ordered pages through one read-only SQLite transaction, including WAL
+/// commits. An oversized row fails the whole scan; malformed usage rows
 /// are counted and omitted. A nonempty ledger with no usable rows fails the
 /// scan. Valid calls are deduplicated and sorted in memory.
-fn read_db(db: &Path, max_rows: usize, max_bytes: usize) -> Result<Vec<Row>, String> {
+fn read_db(db: &Path, page_rows: i64) -> Result<Vec<Row>, String> {
     let conn = open_readonly_sqlite(db).map_err(|e| e.to_string())?;
     conn.busy_timeout(Duration::from_millis(250))
         .map_err(|e| e.to_string())?;
-    conn.execute_batch("PRAGMA query_only=ON")
+    conn.execute_batch("PRAGMA query_only=ON; BEGIN DEFERRED")
         .map_err(|e| e.to_string())?;
-    // Bound the scan before sorting. ORDER BY over an unindexed ledger could
-    // materialize the entire database before the first row reaches our budget.
+    // The official ledger is a rowid table. Seek by its native integer key
+    // instead of repeatedly walking earlier pages with OFFSET.
     let mut statement = conn
         .prepare(
-            "SELECT call_id, started_at, session_id, turn_id, usage_json FROM llm_calls LIMIT ?",
+            "SELECT rowid, call_id, started_at, session_id, turn_id, usage_json
+             FROM llm_calls WHERE rowid >= ? ORDER BY rowid LIMIT ?",
         )
         .map_err(|e| e.to_string())?;
-    let limit = max_rows.saturating_add(1).min(i64::MAX as usize) as i64;
-    let mut cursor = statement.query([limit]).map_err(|e| e.to_string())?;
     let mut output = Vec::new();
     let mut ids = HashSet::new();
-    let mut rows = 0usize;
-    let mut bytes = 0usize;
     let mut skipped = 0usize;
-    while let Some(row) = cursor.next().map_err(|e| e.to_string())? {
-        rows += 1;
-        if rows > max_rows {
-            return Err("row budget exceeded".into());
-        }
-        let text = |index| {
-            row.get_ref(index)
-                .map_err(|e| e.to_string())?
-                .as_str()
-                .map_err(|e| e.to_string())
-        };
-        // Check borrowed SQLite values before allocating strings or parsing
-        // JSON; one oversized cell must not bypass the byte budget.
-        let id = text(0)?;
-        let stamp: f64 = row.get(1).map_err(|e| e.to_string())?;
-        let session = text(2)?;
-        let turn = text(3)?;
-        let raw = text(4)?;
-        bytes = bytes.saturating_add(raw.len() + id.len() + session.len() + turn.len());
-        if bytes > max_bytes || raw.len() > MAX_JSON_BYTES {
-            return Err("byte budget exceeded".into());
-        }
-        if let Some(normalized) = normalize(id.into(), stamp, session.into(), turn.into(), raw) {
-            if ids.insert(normalized.id.clone()) {
-                output.push(normalized);
+    let mut next_rowid = Some(i64::MIN);
+    while let Some(first_rowid) = next_rowid.take() {
+        let mut cursor = statement
+            .query([first_rowid, page_rows])
+            .map_err(|e| e.to_string())?;
+        while let Some(row) = cursor.next().map_err(|e| e.to_string())? {
+            let rowid: i64 = row.get(0).map_err(|e| e.to_string())?;
+            next_rowid = rowid.checked_add(1);
+            let text = |index| {
+                row.get_ref(index)
+                    .map_err(|e| e.to_string())?
+                    .as_str()
+                    .map_err(|e| e.to_string())
+            };
+            // Check borrowed SQLite values before allocating strings or parsing
+            // JSON; one oversized cell must not bypass the byte budget.
+            let id = text(1)?;
+            let stamp: f64 = row.get(2).map_err(|e| e.to_string())?;
+            let session = text(3)?;
+            let turn = text(4)?;
+            let raw = text(5)?;
+            if raw.len() + id.len() + session.len() + turn.len() > MAX_ROW_BYTES
+                || raw.len() > MAX_JSON_BYTES
+            {
+                return Err("byte budget exceeded".into());
             }
-        } else {
-            skipped += 1;
+            if let Some(normalized) = normalize(id.into(), stamp, session.into(), turn.into(), raw)
+            {
+                if ids.insert(normalized.id.clone()) {
+                    output.push(normalized);
+                }
+            } else {
+                skipped += 1;
+            }
         }
     }
-    if rows > 0 && output.is_empty() {
+    if skipped > 0 && output.is_empty() {
         return Err(format!("no usable usage rows ({skipped} omitted)"));
     }
     if skipped > 0 {
@@ -388,9 +437,10 @@ fn to_message(row: Row, namespace: &str) -> UnifiedMessage {
     // Estimates and subscription/OAuth counters have no reported API charge.
     // Existing unpriced-provider semantics prevent model-name tariff guessing.
     let provider = if row.estimated
+        || row.unclassified_tokens > 0
         || matches!(
             row.provider.to_ascii_lowercase().as_str(),
-            "openai_codex" | "openaicodexprovider"
+            "openai_codex" | "openaicodexprovider" | "github_copilot"
         ) {
         format!("unpriced:{}", row.provider)
     } else {
@@ -411,6 +461,7 @@ fn to_message(row: Row, namespace: &str) -> UnifiedMessage {
         Some(format!("deeptutor:{namespace}:{}", row.id)),
     )
     .with_billing(Some(&row.provider), BillingIdentityOrigin::ExplicitRecord);
+    message.unclassified_tokens = row.unclassified_tokens;
     message.performance_timing = Some(
         row.generation_ms
             .map_or(PerformanceTiming::Unavailable, PerformanceTiming::Duration),
@@ -492,7 +543,7 @@ mod tests {
             ("estimated", Value::Null),
             ("prompt_tokens", json!(-1)),
             ("completion_tokens", json!(1.5)),
-            ("total_tokens", json!(999)),
+            ("total_tokens", json!(149)),
             ("cache_read_input_tokens", json!(130)),
             ("reasoning_tokens", json!(31)),
         ] {
@@ -508,6 +559,34 @@ mod tests {
             &usage(false).to_string()
         )
         .is_none());
+    }
+    #[test]
+    fn retains_reported_totals_without_inventing_a_breakdown_or_duration() {
+        let mut input = usage(false);
+        input["prompt_tokens"] = json!(0);
+        input["completion_tokens"] = json!(0);
+        for key in [
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+            "reasoning_tokens",
+        ] {
+            input.as_object_mut().unwrap().remove(key);
+        }
+        let message = to_message(row(input).unwrap(), "fixture");
+        assert_eq!(message.client, CLIENT_ID);
+        assert_eq!(message.tokens.total(), 0);
+        assert_eq!(message.unclassified_tokens, 150);
+        assert_eq!(message.performance_duration_ms(), None);
+        assert_eq!(message.provider_id, "unpriced:openai_codex");
+    }
+    #[test]
+    fn copilot_keeps_reported_usage_without_an_api_price() {
+        let mut input = usage(false);
+        input["provider"] = json!("github_copilot");
+        let message = to_message(row(input).unwrap(), "fixture");
+        assert_eq!(message.client, CLIENT_ID);
+        assert_eq!(message.tokens.total(), 150);
+        assert_eq!(message.provider_id, "unpriced:github_copilot");
     }
     #[test]
     fn empty_sessions_use_distinct_native_call_ids() {
@@ -589,19 +668,38 @@ mod tests {
         assert_eq!(parse_with(&db, &cache), full);
     }
     #[test]
-    fn read_budgets_never_publish_partial_scans() {
+    fn reads_all_pages_even_when_a_page_contains_only_invalid_rows() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().join("usage.sqlite3");
         let conn = fixture(&db);
         insert(&conn, "a", false);
         insert(&conn, "b", false);
-        assert_eq!(read_db(&db, 2, MAX_BYTES).unwrap().len(), 2);
-        assert!(read_db(&db, 1, MAX_BYTES)
-            .unwrap_err()
-            .contains("row budget"));
-        assert!(read_db(&db, MAX_ROWS, 1)
-            .unwrap_err()
-            .contains("byte budget"));
+        insert(&conn, "c", false);
+        conn.execute("UPDATE llm_calls SET usage_json='{}' WHERE call_id='b'", [])
+            .unwrap();
+        let ids: Vec<_> = read_db(&db, 1)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, ["a", "c"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_and_lock_are_private() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("usage.sqlite3");
+        let cache = temp.path().join("cache.json");
+        let conn = fixture(&db);
+        insert(&conn, "a", false);
+        assert_eq!(parse_with(&db, &cache).len(), 1);
+        for path in [cache.clone(), cache.with_extension("lock")] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
     }
 
     #[test]

@@ -691,6 +691,13 @@ pub struct ClientContributionV2 {
     pub model_id: String,
     pub provider_id: String,
     pub tokens: TokenBreakdown,
+    /// Usage reported without a complete token breakdown.
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero_tokens",
+        rename = "unclassifiedTokens"
+    )]
+    pub unclassified_tokens: i64,
     pub cost: f64,
     pub messages: i32,
     #[serde(
@@ -699,6 +706,10 @@ pub struct ClientContributionV2 {
         rename = "costProvenance"
     )]
     pub cost_provenance: Option<CostProvenance>,
+}
+
+fn is_zero_tokens(tokens: &i64) -> bool {
+    *tokens == 0
 }
 
 impl ClientContributionV2 {
@@ -1151,6 +1162,9 @@ pub struct ModelUsage {
     pub cache_write: i64,
     pub reasoning: i64,
     pub message_count: i32,
+    /// Usage reported without a complete token breakdown.
+    #[serde(skip_serializing_if = "is_zero_tokens")]
+    pub unclassified_tokens: i64,
     pub cost: f64,
     pub performance: ModelPerformance,
 }
@@ -1185,6 +1199,8 @@ pub struct MonthlyUsageV2 {
     pub output: i64,
     pub cache_read: i64,
     pub cache_write: i64,
+    #[serde(skip_serializing_if = "is_zero_tokens")]
+    pub unclassified_tokens: i64,
     pub reasoning: i64,
     pub message_count: i32,
     pub cost: f64,
@@ -1329,6 +1345,8 @@ pub struct HourlyUsage {
     pub message_count: i32,
     /// Number of user interaction turns (user→assistant boundaries).
     pub turn_count: i32,
+    #[serde(skip_serializing_if = "is_zero_tokens")]
+    pub unclassified_tokens: i64,
     pub reasoning: i64,
     pub cost: f64,
 }
@@ -7768,6 +7786,7 @@ impl ModelUsageFold {
                 model: normalized.clone(),
                 provider: msg.provider_id.to_string(),
                 codex_ollama_tokens: None,
+                unclassified_tokens: 0,
                 input: 0,
                 output: 0,
                 cache_read: 0,
@@ -7814,6 +7833,9 @@ impl ModelUsageFold {
         entry.cache_read = entry.cache_read.saturating_add(msg.tokens.cache_read);
         entry.cache_write = entry.cache_write.saturating_add(msg.tokens.cache_write);
         entry.reasoning = entry.reasoning.saturating_add(msg.tokens.reasoning);
+        entry.unclassified_tokens = entry
+            .unclassified_tokens
+            .saturating_add(msg.unclassified_tokens);
         entry.message_count += msg.message_count.max(0);
         entry.cost += msg.cost;
         entry
@@ -7845,7 +7867,8 @@ impl ModelUsageFold {
                     .saturating_add(entry.output.max(0))
                     .saturating_add(entry.cache_read.max(0))
                     .saturating_add(entry.cache_write.max(0))
-                    .saturating_add(entry.reasoning.max(0));
+                    .saturating_add(entry.reasoning.max(0))
+                    .saturating_add(entry.unclassified_tokens.max(0));
                 entry.performance.finalize(total_tokens);
                 let mut providers: Vec<&str> = entry.provider.split(", ").collect();
                 providers.sort_unstable();
@@ -8187,6 +8210,7 @@ struct MonthAggregator {
     output: i64,
     cache_read: i64,
     cache_write: i64,
+    unclassified_tokens: i64,
     reasoning: i64,
     message_count: i32,
     cost: f64,
@@ -8217,6 +8241,9 @@ fn aggregate_monthly_usage_v2_entries(
         entry.output = entry.output.saturating_add(msg.tokens.output);
         entry.cache_read = entry.cache_read.saturating_add(msg.tokens.cache_read);
         entry.cache_write = entry.cache_write.saturating_add(msg.tokens.cache_write);
+        entry.unclassified_tokens = entry
+            .unclassified_tokens
+            .saturating_add(msg.unclassified_tokens);
         entry.reasoning = entry.reasoning.saturating_add(msg.tokens.reasoning);
         entry.message_count = entry.message_count.saturating_add(msg.message_count.max(0));
         entry.cost += msg.cost;
@@ -8231,6 +8258,7 @@ fn aggregate_monthly_usage_v2_entries(
             output: agg.output,
             cache_read: agg.cache_read,
             cache_write: agg.cache_write,
+            unclassified_tokens: agg.unclassified_tokens,
             reasoning: agg.reasoning,
             message_count: agg.message_count,
             cost: agg.cost,
@@ -8305,6 +8333,7 @@ struct HourAggregator {
     output: i64,
     cache_read: i64,
     cache_write: i64,
+    unclassified_tokens: i64,
     reasoning: i64,
     message_count: i32,
     turn_count: i32,
@@ -8340,6 +8369,9 @@ fn aggregate_hourly_usage_entries(
         entry.output = entry.output.saturating_add(msg.tokens.output);
         entry.cache_read = entry.cache_read.saturating_add(msg.tokens.cache_read);
         entry.cache_write = entry.cache_write.saturating_add(msg.tokens.cache_write);
+        entry.unclassified_tokens = entry
+            .unclassified_tokens
+            .saturating_add(msg.unclassified_tokens);
         entry.reasoning = entry.reasoning.saturating_add(msg.tokens.reasoning);
         entry.message_count += msg.message_count.max(0);
         if msg.is_turn_start {
@@ -8368,6 +8400,7 @@ fn aggregate_hourly_usage_entries(
             cache_write: agg.cache_write,
             message_count: agg.message_count,
             turn_count: agg.turn_count,
+            unclassified_tokens: agg.unclassified_tokens,
             reasoning: agg.reasoning,
             cost: agg.cost,
         })
@@ -12277,6 +12310,7 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         claude_entry_uuid: Default::default(),
         codex_response_id: None,
         grok_snapshot_updated_at: None,
+        unclassified_tokens: 0,
         machine_label: None,
     }
 }
@@ -14522,6 +14556,7 @@ mod tests {
             output: 2,
             cache_read: 3,
             cache_write: 4,
+            unclassified_tokens: 0,
             reasoning: 6,
             message_count: 5,
             cost: 0.5,
@@ -14555,6 +14590,7 @@ mod tests {
                 output: 2,
                 cache_read: 3,
                 cache_write: 4,
+                unclassified_tokens: 0,
                 reasoning: 5,
                 message_count: 6,
                 cost: 0.75,

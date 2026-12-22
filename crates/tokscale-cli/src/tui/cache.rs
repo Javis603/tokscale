@@ -157,6 +157,8 @@ struct CachedTokenBreakdown {
     reasoning: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cache_hit_rate_incomplete: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    unclassified_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,6 +294,10 @@ struct CachedGraphData {
 
 // Conversion implementations
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 impl From<&TokenBreakdown> for CachedTokenBreakdown {
     fn from(t: &TokenBreakdown) -> Self {
         Self {
@@ -301,6 +307,7 @@ impl From<&TokenBreakdown> for CachedTokenBreakdown {
             cache_write: t.cache_write,
             reasoning: t.reasoning,
             cache_hit_rate_incomplete: t.cache_hit_rate_incomplete,
+            unclassified_tokens: t.unclassified_tokens,
         }
     }
 }
@@ -314,6 +321,7 @@ impl From<CachedTokenBreakdown> for TokenBreakdown {
             cache_write: t.cache_write,
             reasoning: t.reasoning,
             cache_hit_rate_incomplete: t.cache_hit_rate_incomplete,
+            unclassified_tokens: t.unclassified_tokens,
         }
     }
 }
@@ -1273,6 +1281,7 @@ mod tests {
                 cache_read: 2,
                 cache_write: 3,
                 reasoning: 4,
+                unclassified_tokens: 0,
                 cache_hit_rate_incomplete: false,
             },
             cost: total_seed as f64,
@@ -1284,6 +1293,7 @@ mod tests {
     fn incomplete_cache_rate_survives_tui_cache_round_trip() {
         let tokens = TokenBreakdown {
             input: 100,
+            unclassified_tokens: 0,
             cache_hit_rate_incomplete: true,
             ..TokenBreakdown::default()
         };
