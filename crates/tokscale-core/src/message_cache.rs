@@ -4884,7 +4884,7 @@ impl SourceMessageCache {
         let key = CacheKey::new(identity, path);
         let mut state = self.state();
         self.ensure_namespace_loaded(&mut state, identity.namespace);
-        let Some((shard, mut indexed)) = state.indexed_codex.remove(&key) else {
+        let Some((shard, indexed)) = state.indexed_codex.remove(&key) else {
             return CodexCacheLookup::Full({
                 drop(state);
                 self.take_bucket(identity, &key).map(Box::new)
@@ -4895,13 +4895,15 @@ impl SourceMessageCache {
             .insert(key, indexed.fingerprint.clone());
         drop(state);
 
-        if let (Some(use_summary), Some(summary)) = (use_summary, indexed.summary.take()) {
-            if use_summary(
-                &summary,
-                (indexed.fingerprint.modified_ns / 1_000_000) as i64,
-            ) && SourceFingerprint::codex_path_matches(path, &indexed.fingerprint)
-            {
-                return CodexCacheLookup::History(summary);
+        if let Some(use_summary) = use_summary {
+            if let Some(summary) = indexed.read_summary(&shard) {
+                if use_summary(
+                    &summary,
+                    (indexed.fingerprint.modified_ns / 1_000_000) as i64,
+                ) && SourceFingerprint::codex_path_matches(path, &indexed.fingerprint)
+                {
+                    return CodexCacheLookup::History(summary);
+                }
             }
         }
         if let Some(entry) = indexed.read_payload(&shard) {
@@ -16646,13 +16648,15 @@ mod tests {
         };
         assert_eq!(full.messages[0].session_id, "codex-session");
         cache.save_if_dirty();
-        assert!(fs::read(&shard).unwrap().starts_with(&v2));
+        let upgraded = fs::read(&shard).unwrap();
+        assert!(upgraded.starts_with(&v2));
+        assert!(upgraded.ends_with(b"TCXIDX05"));
 
         {
             let mut cache = SourceMessageCache::load().with_codex_mode(CodexReadMode::Indexed);
             cache.preload_namespace(ClientId::Codex.as_str(), [&source]);
             let key = CacheKey::new(identity, &source);
-            assert!(cache.state().indexed_codex[&key].1.summary.is_none());
+            assert_eq!(cache.state().indexed_codex[&key].1.summary_len, 0);
             let full = cache.take(identity, &source).expect("indexed payload");
             assert_eq!(full.messages[0].session_id, "codex-session");
         }
