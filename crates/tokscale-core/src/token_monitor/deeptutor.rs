@@ -440,14 +440,21 @@ fn read_db(db: &Path, page_rows: i64, max_scan_bytes: usize) -> Result<Vec<Row>,
 
 /// Assigns the precision partition while preserving a precision-independent
 /// native dedup key. Namespaces separate ledgers; unpriced provider identities
-/// prevent inferred API charges for estimates and known Codex OAuth providers.
+/// prevent inferred API charges for estimates and known subscription providers.
 fn to_message(row: Row, namespace: &str) -> UnifiedMessage {
-    // Estimates and subscription/OAuth counters have no reported API charge.
-    // Existing unpriced-provider semantics prevent model-name tariff guessing.
+    // DeepTutor records either the configured binding or the provider class.
     let provider = if row.estimated
         || matches!(
             row.provider.to_ascii_lowercase().as_str(),
-            "openai_codex" | "openaicodexprovider" | "github_copilot"
+            "openai_codex"
+                | "openaicodexprovider"
+                | "github_copilot"
+                | "githubcopilotprovider"
+                | "codebuddy"
+                | "codebuddyhttpprovider"
+                | "codebuddyprovider"
+                | "volcengine_coding_plan"
+                | "byteplus_coding_plan"
         ) {
         format!("unpriced:{}", row.provider)
     } else {
@@ -567,13 +574,25 @@ mod tests {
         .is_none());
     }
     #[test]
-    fn copilot_keeps_reported_usage_without_an_api_price() {
-        let mut input = usage(false);
-        input["provider"] = json!("github_copilot");
-        let message = to_message(row(input).unwrap(), "fixture");
-        assert_eq!(message.client, CLIENT_ID);
-        assert_eq!(message.tokens.total(), 150);
-        assert_eq!(message.provider_id, "unpriced:github_copilot");
+    fn subscription_providers_keep_reported_usage_without_an_api_price() {
+        for provider in [
+            "openai_codex",
+            "OpenAICodexProvider",
+            "github_copilot",
+            "GitHubCopilotProvider",
+            "codebuddy",
+            "CodeBuddyHTTPProvider",
+            "CodeBuddyProvider",
+            "volcengine_coding_plan",
+            "byteplus_coding_plan",
+        ] {
+            let mut input = usage(false);
+            input["provider"] = json!(provider);
+            let message = to_message(row(input).unwrap(), "fixture");
+            assert_eq!(message.client, CLIENT_ID);
+            assert_eq!(message.tokens.total(), 150);
+            assert_eq!(message.provider_id, format!("unpriced:{provider}"));
+        }
     }
     #[test]
     fn empty_sessions_use_distinct_native_call_ids() {
