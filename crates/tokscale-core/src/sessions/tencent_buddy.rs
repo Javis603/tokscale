@@ -76,7 +76,7 @@ struct BuddyProviderData {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct BuddyUsage {
+pub(super) struct BuddyUsage {
     #[serde(rename = "cachedMissTokens")]
     cached_miss_tokens: Option<i64>,
     #[serde(rename = "cacheMissTokens")]
@@ -118,7 +118,7 @@ struct BuddyUsage {
 }
 
 impl BuddyUsage {
-    fn to_breakdown(&self) -> Option<TokenBreakdown> {
+    pub(super) fn to_breakdown(&self) -> Option<TokenBreakdown> {
         let cache_read = first_positive(&[
             self.cache_read_input_tokens,
             self.cache_read_input_tokens_camel,
@@ -466,6 +466,7 @@ fn spread_turn_duration(
 /// A `Model prepared:` record, keyed by agent id, that anchors the generation
 /// clock for the execution the agent reports next.
 struct PreparedAgent {
+    fresh: bool,
     model_id: String,
     prepared_at_ms: Option<i64>,
 }
@@ -474,6 +475,15 @@ pub(crate) fn parse_extension_log_file(
     client: &'static str,
     default_model: &'static str,
     path: &Path,
+) -> Vec<UnifiedMessage> {
+    parse_extension_log_with_models(client, default_model, path, None)
+}
+
+pub(super) fn parse_extension_log_with_models(
+    client: &'static str,
+    default_model: &'static str,
+    path: &Path,
+    models: Option<&super::codebuddy::history::Models>,
 ) -> Vec<UnifiedMessage> {
     let fallback_timestamp = super::utils::file_modified_timestamp_ms(path);
     let fallback_session_id = path
@@ -490,6 +500,7 @@ pub(crate) fn parse_extension_log_file(
                 prepared_by_agent.insert(
                     agent_id,
                     PreparedAgent {
+                        fresh: true,
                         model_id,
                         prepared_at_ms: parse_log_timestamp_ms(line),
                     },
@@ -513,9 +524,13 @@ pub(crate) fn parse_extension_log_file(
         // malformed or empty usage. Leaving the anchor in place would hand the
         // next settlement of the same agent a stale clock and bill the whole
         // gap between two executions as one generation.
-        let prepared_at = prepared_by_agent
-            .get_mut(&agent_id)
-            .and_then(|prepared| prepared.prepared_at_ms.take());
+        let (fresh_model, prepared_at) =
+            prepared_by_agent
+                .get_mut(&agent_id)
+                .map_or((None, None), |p| {
+                    let fresh = std::mem::take(&mut p.fresh).then_some(p.model_id.as_str());
+                    (fresh, p.prepared_at_ms.take())
+                });
         let Some(usage_json) = line.split("Agent execution successful with usage:").nth(1) else {
             return;
         };
@@ -538,9 +553,10 @@ pub(crate) fn parse_extension_log_file(
         // whole lifetime of the file.
         let parsed_settled_at = parse_log_timestamp_ms(line);
         let settled_at = parsed_settled_at.unwrap_or(fallback_timestamp);
-        let model_id = prepared_by_agent
-            .get(&agent_id)
-            .map(|prepared| prepared.model_id.clone())
+        let model_id = fresh_model
+            .or_else(|| models.and_then(|m| m.get(&agent_id, &tokens)))
+            .map(str::to_owned)
+            .or_else(|| prepared_by_agent.get(&agent_id).map(|p| p.model_id.clone()))
             .unwrap_or_else(|| default_model.to_string());
         // Keep the released accounting timestamp at settlement. Performance
         // timing is independent of the activity span, which must not extend

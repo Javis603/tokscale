@@ -6799,24 +6799,30 @@ fn parse_all_messages_streaming<S: MessageSink>(
     let deduped_trae_messages = dedupe_latest_trae_messages(trae_messages);
     all_messages.extend(deduped_trae_messages);
 
-    let codebuddy_outcomes: Vec<CachedParseOutcome> = scan_result
-        .get(ClientId::CodeBuddy)
+    let codebuddy_paths = scan_result.get(ClientId::CodeBuddy);
+    let mut codebuddy_outcomes: Vec<CachedParseOutcome> = codebuddy_paths
         .par_iter()
         .map(|path| {
-            let mut outcome = load_or_parse_source(
+            load_or_parse_source(
                 message_cache::CacheIdentity::for_client(ClientId::CodeBuddy),
                 path,
                 &source_cache,
-                pricing,
+                None,
                 price_window,
-                sessions::codebuddy::parse_codebuddy_file,
-            );
-            machine_labeler.label_messages(path, &mut outcome.messages);
-            outcome
+                sessions::codebuddy::parse_raw,
+            )
         })
         .collect();
+    sessions::codebuddy::history::enrich(
+        codebuddy_paths
+            .iter()
+            .zip(&mut codebuddy_outcomes)
+            .map(|(path, outcome)| (path.as_path(), &mut outcome.messages)),
+    );
     let mut codebuddy_seen: HashSet<String> = HashSet::new();
-    for outcome in codebuddy_outcomes {
+    for (path, mut outcome) in codebuddy_paths.iter().zip(codebuddy_outcomes) {
+        refresh_and_price_sieved(&mut outcome.messages, pricing, price_window);
+        machine_labeler.label_messages(path, &mut outcome.messages);
         all_messages.extend(outcome.messages.into_iter().filter(|message| {
             message
                 .dedup_key
@@ -11283,14 +11289,21 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     counts.set(ClientId::DevinCloud, devin_cloud_count);
     messages.extend(devin_cloud_msgs);
 
-    let codebuddy_msgs_raw: Vec<UnifiedMessage> = scan_result
-        .get(ClientId::CodeBuddy)
+    let codebuddy_paths = scan_result.get(ClientId::CodeBuddy);
+    let mut codebuddy_msgs_raw: Vec<_> = codebuddy_paths
         .par_iter()
-        .flat_map(|path| sessions::codebuddy::parse_codebuddy_file(path))
+        .map(|path| sessions::codebuddy::parse_raw(path))
         .collect();
+    sessions::codebuddy::history::enrich(
+        codebuddy_paths
+            .iter()
+            .zip(&mut codebuddy_msgs_raw)
+            .map(|(path, rows)| (path.as_path(), rows)),
+    );
     let mut codebuddy_seen: HashSet<String> = HashSet::new();
     let codebuddy_msgs: Vec<ParsedMessage> = codebuddy_msgs_raw
         .into_iter()
+        .flatten()
         .filter(|message| {
             message
                 .dedup_key
