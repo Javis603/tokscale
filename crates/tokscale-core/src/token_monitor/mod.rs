@@ -63,10 +63,11 @@ const CLIENTS: &[Client] = &[
 #[derive(Debug, Default)]
 pub struct Counted {
     dedup_keys: HashMap<String, Vec<String>>,
+    mcode_captures: mcode::CapturedUsage,
 }
 
 impl Counted {
-    /// Records the dedup keys of supplemented clients' messages; other
+    /// Records the dedup keys and capture usage of supplemented clients; other
     /// clients' messages in the same buffer are ignored.
     pub fn from_messages(messages: &[UnifiedMessage]) -> Self {
         let mut dedup_keys: HashMap<String, Vec<String>> = HashMap::new();
@@ -84,7 +85,10 @@ impl Counted {
                     .push(key.clone());
             }
         }
-        Self { dedup_keys }
+        Self {
+            dedup_keys,
+            mcode_captures: mcode::CapturedUsage::from_messages(messages),
+        }
     }
 
     fn dedup_keys(&self, client: &str) -> &[String] {
