@@ -5940,8 +5940,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // Partial input must not become a warm cache that suppresses future retries.
     let dsh_warnings = Mutex::new(Vec::new());
     let dsh_identity = message_cache::CacheIdentity::for_client(ClientId::Dsh);
-    let dsh_outcomes: Vec<_> = scan_result
-        .get(ClientId::Dsh)
+    let dsh_paths = scan_result.get(ClientId::Dsh);
+    source_cache.preload_namespace(ClientId::Dsh.as_str(), dsh_paths);
+    let dsh_outcomes: Vec<_> = dsh_paths
         .par_iter()
         .map(|path| {
             let mut outcome = load_or_parse_source_with_fingerprint_and_policy(
@@ -6295,8 +6296,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }
     }
 
-    let cline_outcomes: Vec<CachedParseOutcome> = scan_result
-        .get(ClientId::Cline)
+    let cline_paths = scan_result.get(ClientId::Cline);
+    source_cache.preload_namespace(ClientId::Cline.as_str(), cline_paths);
+    let cline_outcomes: Vec<CachedParseOutcome> = cline_paths
         .par_iter()
         .map(|path| {
             let mut outcome = load_or_parse_source_with_fingerprint(
