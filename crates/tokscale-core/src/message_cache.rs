@@ -3803,9 +3803,9 @@ impl CachedSourceEntry {
     /// Moves everything that scales with the transcript out of this entry,
     /// leaving the metadata a later `remove` or shard rewrite still needs.
     ///
-    /// The husk left behind reports no messages, which every warm-hit check
-    /// already treats as "not usable" — so a second lookup degrades to a
-    /// re-parse rather than serving a truncated entry. See
+    /// [`EntrySlot::payload_released`] marks the husk as consumed so a second
+    /// lookup returns `None` rather than serving a drained entry (even for
+    /// namespaces that allow verified-empty warm hits). See
     /// [`SourceMessageCache::take`] for why that second lookup cannot happen
     /// for the namespaces where a re-parse would lose history.
     fn take_payload(&mut self) -> Self {
@@ -4132,6 +4132,7 @@ impl<'a> KnownExistingPaths<'a> {
 struct EntrySlot {
     entry: CachedSourceEntry,
     dirty: bool,
+    payload_released: bool,
 }
 
 struct LoadedShardEntry {
@@ -4619,6 +4620,7 @@ impl SourceMessageCache {
                     let slot = EntrySlot {
                         entry: loaded_entry.entry,
                         dirty: loaded_entry.repaired,
+                        payload_released: false,
                     };
                     if !insert_entry(loaded_entry.key, slot) {
                         continue;
@@ -4771,7 +4773,14 @@ impl SourceMessageCache {
                 .entry(key.clone())
                 .or_insert_with(|| bucket.get(&key).map(|slot| slot.entry.fingerprint.clone()));
         }
-        bucket.insert(key.clone(), EntrySlot { entry, dirty: true });
+        bucket.insert(
+            key.clone(),
+            EntrySlot {
+                entry,
+                dirty: true,
+                payload_released: false,
+            },
+        );
         state.deleted_keys.remove(&key);
         state.dirty_keys.insert(key);
         state.dirty = true;
@@ -4824,6 +4833,7 @@ impl SourceMessageCache {
         }
         self.bucket(&key)
             .get(&key)
+            .filter(|slot| !slot.payload_released)
             .map(|slot| &slot.entry)
             .filter(|entry| entry.matches_identity(identity))
             .cloned()
@@ -4930,12 +4940,13 @@ impl SourceMessageCache {
         let retains_history = retained_history_key_filter(identity.namespace).is_some();
         let mut bucket = self.bucket(key);
         let slot = bucket.get_mut(key)?;
-        if !slot.entry.matches_identity(identity) {
+        if slot.payload_released || !slot.entry.matches_identity(identity) {
             return None;
         }
         if slot.dirty || (retains_history && slot.entry.holds_retained_history()) {
             return Some(slot.entry.clone());
         }
+        slot.payload_released = true;
         Some(slot.entry.take_payload())
     }
 
@@ -4990,7 +5001,7 @@ impl SourceMessageCache {
         let key = CacheKey::new(identity, path);
         self.bucket(&key)
             .get(&key)
-            .is_some_and(|slot| slot.entry.messages.is_empty())
+            .is_some_and(|slot| slot.payload_released)
     }
 
     #[cfg(test)]
