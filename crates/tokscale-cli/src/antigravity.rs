@@ -598,9 +598,14 @@ fn sync_antigravity_cache_impl_with_deadline(
         ..SyncRpc::default()
     };
     let explicit_budget = explicit && deadline.is_some();
+    let is_explicit_budget_expiry = |err: &anyhow::Error| -> bool {
+        explicit_budget
+            && (is_deadline_expired_error(err)
+                || (deadline.is_some_and(|d| d.is_expired()) && is_rpc_timeout_error(err)))
+    };
     let (summaries, list_errors) = list_trajectory_summaries_with_errors(connections, &mut rpc);
     for err in list_errors {
-        if explicit_budget && is_deadline_expired_error(&err) {
+        if is_explicit_budget_expiry(&err) {
             outcome.budget_exhausted = true;
         } else {
             outcome.failed_sessions += 1;
@@ -740,7 +745,7 @@ fn sync_antigravity_cache_impl_with_deadline(
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        if explicit_budget && is_deadline_expired_error(&err) {
+                        if is_explicit_budget_expiry(&err) {
                             outcome.budget_exhausted = true;
                             carry_forward_deferred(
                                 &export_candidates[idx..],
@@ -756,6 +761,16 @@ fn sync_antigravity_cache_impl_with_deadline(
                     }
                 }
             } else {
+                if let Some(previous) = previous {
+                    if candidate.last_modified_ms.is_some_and(|ms| ms > 0)
+                        && previous.last_modified_ms == candidate.last_modified_ms
+                        && stored_artifact_matches_hash(previous)
+                    {
+                        next_manifest.sessions.push(previous.clone());
+                        outcome.retained_sessions += 1;
+                        continue;
+                    }
+                }
                 if explicit_budget && deadline.is_some_and(|d| d.is_expired()) {
                     outcome.budget_exhausted = true;
                     carry_forward_deferred(
@@ -779,7 +794,7 @@ fn sync_antigravity_cache_impl_with_deadline(
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        if explicit_budget && is_deadline_expired_error(&err) {
+                        if is_explicit_budget_expiry(&err) {
                             outcome.budget_exhausted = true;
                             carry_forward_deferred(
                                 &export_candidates[idx..],
@@ -888,6 +903,22 @@ fn sync_antigravity_cache_impl_with_deadline(
 fn is_deadline_expired_error(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|cause| cause.is::<SyncDeadlineExpiredError>())
+}
+
+fn is_rpc_timeout_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if cause.is::<SyncDeadlineExpiredError>() {
+            return true;
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io_err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            );
+        }
+        let message = cause.to_string().to_ascii_lowercase();
+        message.contains("timed out") || message.contains("timeout")
+    })
 }
 
 pub fn run_antigravity_sync(budget_ms: Option<u64>) -> Result<()> {
@@ -2864,7 +2895,12 @@ fn merge_export_candidates(
                 1
             }
             Some(_) => 2,
-            None => 3,
+            None if previous
+                .is_none_or(|entry| entry.last_modified_ms != candidate.last_modified_ms) =>
+            {
+                3
+            }
+            None => 4,
         };
         let summary_modified = summary
             .and_then(|summary| summary.last_modified_ms)
@@ -9315,6 +9351,171 @@ mod tests {
         assert_eq!(
             ordered_ids,
             vec!["active-session", "idle-changed", "old-idle-brain-touched"]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn explicit_budget_classifies_in_flight_rpc_timeout_as_clean_checkpoint() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _guard = TestEnvGuard::redirect_to(temp_dir.path());
+
+        let summaries = serde_json::json!({
+            "cascadeTrajectories": [
+                {"cascadeId": "session-fast", "lastModifiedTime": 300, "stepCount": 1},
+                {"cascadeId": "session-stalled", "lastModifiedTime": 200, "stepCount": 1},
+                {"cascadeId": "session-later", "lastModifiedTime": 100, "stepCount": 1}
+            ]
+        })
+        .to_string();
+
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (port, _) = serve_rpc_requests(move |method, body| match method {
+            "GetAllCascadeTrajectories" => Some((200, summaries.clone())),
+            "GetCascadeTrajectoryGeneratorMetadata" if body["cascadeId"] == "session-fast" => {
+                Some((200, timestamped_test_metadata(10, 5)))
+            }
+            "GetCascadeTrajectoryGeneratorMetadata" if body["cascadeId"] == "session-stalled" => {
+                // Stall until the explicit budget expires so the in-flight transport
+                // returns an I/O timeout (not SyncDeadlineExpiredError).
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                None
+            }
+            _ => None,
+        });
+        remember_rpc_transport(1, port, RpcTransport::PlainHttp);
+        let connection = enrichment_test_connection(port);
+
+        let result = sync_antigravity_cache_with_connections_and_budget(
+            std::slice::from_ref(&connection),
+            true,
+            Some(250),
+        );
+        drop(release_tx);
+
+        assert!(
+            result.synced && !result.partial && result.error.is_none(),
+            "in-flight RPC timeout at explicit budget expiry must checkpoint cleanly without partial_error: {result:?}"
+        );
+        assert_eq!(result.sessions, 1);
+        assert_eq!(result.failed_sessions, 0);
+
+        let checkpointed = load_antigravity_manifest().unwrap();
+        assert_eq!(checkpointed.sessions.len(), 1);
+        assert_eq!(checkpointed.sessions[0].session_id, "session-fast");
+    }
+
+    #[test]
+    #[serial]
+    fn repeated_budgeted_syncs_complete_historical_filesystem_sessions_past_first_prefix() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _guard = TestEnvGuard::redirect_to(temp_dir.path());
+
+        let brain_dir = temp_dir.path().join(".gemini/antigravity/brain");
+        fs::create_dir_all(&brain_dir).unwrap();
+        for (idx, session_id) in ["hist-1", "hist-2", "hist-3"].iter().enumerate() {
+            let dir = brain_dir.join(session_id);
+            fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join("note.txt");
+            fs::write(&marker, "x").unwrap();
+            let ts = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + (3 - idx) as u64 * 100);
+            fs::File::options()
+                .write(true)
+                .open(&marker)
+                .unwrap()
+                .set_modified(ts)
+                .unwrap();
+        }
+
+        // RPC summary list omits all historical filesystem-discovered sessions.
+        let empty_summaries = serde_json::json!({ "cascadeTrajectories": [] }).to_string();
+
+        static HIST_CLOCK_START: OnceLock<Instant> = OnceLock::new();
+        static HIST_CLOCK_ELAPSED_MS: AtomicUsize = AtomicUsize::new(0);
+        fn hist_test_clock() -> Instant {
+            *HIST_CLOCK_START.get_or_init(Instant::now)
+                + Duration::from_millis(HIST_CLOCK_ELAPSED_MS.load(Ordering::SeqCst) as u64)
+        }
+
+        let (port, seen) = serve_rpc_requests(move |method, _| match method {
+            "GetAllCascadeTrajectories" => Some((200, empty_summaries.clone())),
+            "GetCascadeTrajectoryGeneratorMetadata" => {
+                // Exhaust the 100ms budget after each single historical metadata fetch.
+                HIST_CLOCK_ELAPSED_MS.store(200, Ordering::SeqCst);
+                Some((200, timestamped_test_metadata(10, 5)))
+            }
+            _ => None,
+        });
+        let connection = enrichment_test_connection(port);
+
+        // Pass 1: syncs 1 historical session, defers the other 2.
+        HIST_CLOCK_ELAPSED_MS.store(0, Ordering::SeqCst);
+        let pass1 = sync_antigravity_cache_impl_with_deadline(
+            std::slice::from_ref(&connection),
+            true,
+            Some(SyncDeadline::with_clock(
+                Duration::from_millis(100),
+                hist_test_clock,
+            )),
+        )
+        .unwrap();
+        assert!(pass1.budget_exhausted && pass1.partial_error.is_none());
+        assert_eq!(pass1.synced_sessions, 1);
+        assert_eq!(load_antigravity_manifest().unwrap().sessions.len(), 1);
+
+        // Pass 2: skips the already-checkpointed session and advances to the 2nd.
+        HIST_CLOCK_ELAPSED_MS.store(0, Ordering::SeqCst);
+        let pass2 = sync_antigravity_cache_impl_with_deadline(
+            std::slice::from_ref(&connection),
+            true,
+            Some(SyncDeadline::with_clock(
+                Duration::from_millis(100),
+                hist_test_clock,
+            )),
+        )
+        .unwrap();
+        assert!(pass2.budget_exhausted && pass2.partial_error.is_none());
+        assert_eq!(pass2.synced_sessions, 1);
+        assert_eq!(load_antigravity_manifest().unwrap().sessions.len(), 2);
+
+        // Pass 3: advances to the 3rd and finishes all historical sessions.
+        HIST_CLOCK_ELAPSED_MS.store(0, Ordering::SeqCst);
+        let pass3 = sync_antigravity_cache_impl_with_deadline(
+            std::slice::from_ref(&connection),
+            true,
+            Some(SyncDeadline::with_clock(
+                Duration::from_millis(100),
+                hist_test_clock,
+            )),
+        )
+        .unwrap();
+        assert!(!pass3.budget_exhausted && pass3.partial_error.is_none());
+        assert_eq!(pass3.synced_sessions, 1);
+        assert_eq!(pass3.retained_sessions, 2);
+        assert_eq!(load_antigravity_manifest().unwrap().sessions.len(), 3);
+
+        // Pass 4: all 3 unchanged historical sessions reuse cache with 0 metadata RPCs.
+        seen.lock().unwrap().clear();
+        HIST_CLOCK_ELAPSED_MS.store(0, Ordering::SeqCst);
+        let pass4 = sync_antigravity_cache_impl_with_deadline(
+            std::slice::from_ref(&connection),
+            true,
+            Some(SyncDeadline::with_clock(
+                Duration::from_millis(100),
+                hist_test_clock,
+            )),
+        )
+        .unwrap();
+        assert!(!pass4.budget_exhausted && pass4.partial_error.is_none());
+        assert_eq!(pass4.synced_sessions, 0);
+        assert_eq!(pass4.retained_sessions, 3);
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|m| *m == "GetCascadeTrajectoryGeneratorMetadata")
+                .count(),
+            0
         );
     }
 }
