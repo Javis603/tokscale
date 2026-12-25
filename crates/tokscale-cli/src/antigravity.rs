@@ -1135,6 +1135,15 @@ impl CacheOperationLockGuard {
     }
 }
 
+impl Drop for CacheOperationLockGuard {
+    fn drop(&mut self) {
+        // Explicitly release the OS lock before closing the descriptor. On
+        // Unix, `close()` alone leaves an `flock` held while a concurrently
+        // forked child still shares the open file description before `exec`.
+        let _ = self._file.unlock();
+    }
+}
+
 impl SyncLockGuard {
     /// Take exclusive ownership of the Antigravity sync for as long as the
     /// returned guard lives.
@@ -1302,6 +1311,7 @@ impl Drop for SyncLockGuard {
         if std::fs::read_to_string(&self.path).ok().as_deref() == Some(&self.record) {
             let _ = fs::remove_file(&self.path);
         }
+        let _ = self._os_file.unlock();
     }
 }
 
@@ -8680,6 +8690,7 @@ mod tests {
     /// paused in that exact interval and holds no OS lock, so new code must
     /// still fail closed rather than unlink its pending inode.
     #[test]
+    #[serial]
     fn sync_lock_guard_refuses_an_empty_legacy_inode_without_an_os_lock() {
         let temp_dir = tempfile::tempdir().unwrap();
         let cache_dir = temp_dir.path();
@@ -9549,12 +9560,15 @@ mod tests {
         let brain_dir = temp_dir.path().join(".gemini/antigravity/brain");
         fs::create_dir_all(&brain_dir).unwrap();
         // `hist-a` has the newer mtime so it runs first; `hist-b` is unvisited until pass 2.
+        // Use timestamps strictly after directory creation so `latest_modified_in_dir`
+        // picks each marker's mtime rather than the parent directory's creation time.
+        let base_time = SystemTime::now();
         for (session_id, offset_secs) in [("hist-a", 200u64), ("hist-b", 100u64)] {
             let dir = brain_dir.join(session_id);
             fs::create_dir_all(&dir).unwrap();
             let marker = dir.join("note.txt");
             fs::write(&marker, "x").unwrap();
-            let ts = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + offset_secs);
+            let ts = base_time + Duration::from_secs(offset_secs);
             fs::File::options()
                 .write(true)
                 .open(&marker)
