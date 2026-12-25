@@ -397,6 +397,12 @@ pub struct ManifestSessionEntry {
         skip_serializing_if = "Option::is_none"
     )]
     desktop_rpc_cache: Option<DesktopRpcCache>,
+    #[serde(
+        rename = "historicalRpcReusable",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    historical_rpc_reusable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -739,6 +745,7 @@ fn sync_antigravity_cache_impl_with_deadline(
                             connection_fingerprint: summary.connection_fingerprint.clone(),
                             artifact_hash: artifact.artifact_hash,
                             desktop_rpc_cache,
+                            historical_rpc_reusable: false,
                         });
                         outcome.synced_sessions += 1;
                         continue;
@@ -762,7 +769,8 @@ fn sync_antigravity_cache_impl_with_deadline(
                 }
             } else {
                 if let Some(previous) = previous {
-                    if candidate.last_modified_ms.is_some_and(|ms| ms > 0)
+                    if previous.historical_rpc_reusable
+                        && candidate.last_modified_ms.is_some_and(|ms| ms > 0)
                         && previous.last_modified_ms == candidate.last_modified_ms
                         && stored_artifact_matches_hash(previous)
                     {
@@ -816,6 +824,7 @@ fn sync_antigravity_cache_impl_with_deadline(
                 // summary and database stamp still match.
                 next_manifest.sessions.push(ManifestSessionEntry {
                     desktop_rpc_cache: None,
+                    historical_rpc_reusable: false,
                     ..previous.clone()
                 });
                 outcome.retained_sessions += 1;
@@ -1723,6 +1732,7 @@ fn cached_manifest_session_entry(
         connection_fingerprint: connection_fingerprint.to_string(),
         artifact_hash,
         desktop_rpc_cache: None,
+        historical_rpc_reusable: false,
     })
 }
 
@@ -2900,7 +2910,8 @@ fn merge_export_candidates(
             {
                 3
             }
-            None => 4,
+            None if previous.is_some_and(|entry| !entry.historical_rpc_reusable) => 4,
+            None => 5,
         };
         let summary_modified = summary
             .and_then(|summary| summary.last_modified_ms)
@@ -3001,6 +3012,7 @@ fn fetch_historical_session_artifact(
             connection_fingerprint: fallback_summary.connection_fingerprint,
             artifact_hash: artifact.artifact_hash,
             desktop_rpc_cache: None,
+            historical_rpc_reusable: artifact.can_reuse_rpc,
         }));
     }
 
@@ -4876,6 +4888,7 @@ mod tests {
                 connection_fingerprint: "pid:1:port:1234".to_string(),
                 artifact_hash: Some("sha256:abc".to_string()),
                 desktop_rpc_cache: None,
+                historical_rpc_reusable: false,
             }],
         }
     }
@@ -6280,6 +6293,7 @@ mod tests {
                 connection_fingerprint: "pid:1:port:1111".to_string(),
                 artifact_hash: None,
                 desktop_rpc_cache: None,
+                historical_rpc_reusable: false,
             }],
             ..AntigravityManifest::default()
         };
@@ -6292,6 +6306,7 @@ mod tests {
                 connection_fingerprint: "pid:1:port:1111".to_string(),
                 artifact_hash: None,
                 desktop_rpc_cache: None,
+                historical_rpc_reusable: false,
             }],
             ..AntigravityManifest::default()
         };
@@ -6326,6 +6341,7 @@ mod tests {
             connection_fingerprint: "pid:1:port:1111".to_string(),
             artifact_hash: None,
             desktop_rpc_cache: None,
+            historical_rpc_reusable: false,
         };
 
         let previous = AntigravityManifest {
@@ -7243,6 +7259,7 @@ mod tests {
                     connection_fingerprint: String::new(),
                     artifact_hash: None,
                     desktop_rpc_cache: None,
+                    historical_rpc_reusable: false,
                 });
             }
             save_antigravity_manifest(&manifest).unwrap();
@@ -9176,6 +9193,7 @@ mod tests {
                 database: stamp.clone(),
                 fetched_at: UNIX_EPOCH,
             }),
+            historical_rpc_reusable: false,
         };
         assert!(
             can_reuse_desktop_export(&entry, &summary, &stamp),
@@ -9213,6 +9231,7 @@ mod tests {
                 connection_fingerprint: "pid:1:port:1".to_string(),
                 artifact_hash: None,
                 desktop_rpc_cache: None,
+                historical_rpc_reusable: false,
             }],
         };
         save_antigravity_manifest(&initial_manifest).unwrap();
@@ -9300,6 +9319,7 @@ mod tests {
                     connection_fingerprint: "pid:1:port:1".to_string(),
                     artifact_hash: None,
                     desktop_rpc_cache: None,
+                    historical_rpc_reusable: false,
                 },
                 ManifestSessionEntry {
                     session_id: "idle-changed".to_string(),
@@ -9309,6 +9329,7 @@ mod tests {
                     connection_fingerprint: "pid:1:port:1".to_string(),
                     artifact_hash: None,
                     desktop_rpc_cache: None,
+                    historical_rpc_reusable: false,
                 },
             ],
         };
@@ -9516,6 +9537,161 @@ mod tests {
                 .filter(|m| *m == "GetCascadeTrajectoryGeneratorMetadata")
                 .count(),
             0
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn historical_session_with_failed_enrichment_retries_and_does_not_starve_unvisited() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _guard = TestEnvGuard::redirect_to(temp_dir.path());
+
+        let brain_dir = temp_dir.path().join(".gemini/antigravity/brain");
+        fs::create_dir_all(&brain_dir).unwrap();
+        // `hist-a` has the newer mtime so it runs first; `hist-b` is unvisited until pass 2.
+        for (session_id, offset_secs) in [("hist-a", 200u64), ("hist-b", 100u64)] {
+            let dir = brain_dir.join(session_id);
+            fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join("note.txt");
+            fs::write(&marker, "x").unwrap();
+            let ts = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + offset_secs);
+            fs::File::options()
+                .write(true)
+                .open(&marker)
+                .unwrap()
+                .set_modified(ts)
+                .unwrap();
+        }
+
+        let empty_summaries = serde_json::json!({ "cascadeTrajectories": [] }).to_string();
+        let fail_enrichment = Arc::new(AtomicBool::new(true));
+        let fail_enrichment_srv = Arc::clone(&fail_enrichment);
+
+        static ENRICH_CLOCK_START: OnceLock<Instant> = OnceLock::new();
+        static ENRICH_CLOCK_ELAPSED_MS: AtomicUsize = AtomicUsize::new(0);
+        fn enrich_test_clock() -> Instant {
+            *ENRICH_CLOCK_START.get_or_init(Instant::now)
+                + Duration::from_millis(ENRICH_CLOCK_ELAPSED_MS.load(Ordering::SeqCst) as u64)
+        }
+
+        let recovered_ts: i64 = 1_712_345_678_000;
+        let recovered_trajectory = serde_json::json!({
+            "trajectory": {
+                "steps": [{
+                    "metadata": {
+                        "createdAt": recovered_ts,
+                        "modelUsage": {
+                            "responseId": "response-1",
+                            "messageId": "message-1"
+                        }
+                    }
+                }]
+            }
+        })
+        .to_string();
+
+        let (port, seen) = serve_rpc_requests(move |method, body| match method {
+            "GetAllCascadeTrajectories" => Some((200, empty_summaries.clone())),
+            "GetCascadeTrajectoryGeneratorMetadata" => {
+                // Exhaust the 100ms budget after each historical session so pass 1
+                // only visits hist-a and pass 2 must prioritize unvisited hist-b.
+                ENRICH_CLOCK_ELAPSED_MS.store(200, Ordering::SeqCst);
+                if body["cascadeId"] == "hist-a" {
+                    Some((200, metadata_needing_enrichment()))
+                } else {
+                    Some((200, timestamped_test_metadata(10, 5)))
+                }
+            }
+            "GetCascadeTrajectory" => {
+                if fail_enrichment_srv.load(Ordering::SeqCst) {
+                    Some((500, "temporary enrichment error".to_string()))
+                } else {
+                    Some((200, recovered_trajectory.clone()))
+                }
+            }
+            _ => None,
+        });
+        let connection = enrichment_test_connection(port);
+
+        // Pass 1: hist-a exports with failed enrichment -> historical_rpc_reusable = false.
+        ENRICH_CLOCK_ELAPSED_MS.store(0, Ordering::SeqCst);
+        let pass1 = sync_antigravity_cache_impl_with_deadline(
+            std::slice::from_ref(&connection),
+            true,
+            Some(SyncDeadline::with_clock(
+                Duration::from_millis(100),
+                enrich_test_clock,
+            )),
+        )
+        .unwrap();
+        assert!(pass1.budget_exhausted && pass1.partial_error.is_none());
+        let manifest1 = load_antigravity_manifest().unwrap();
+        let entry_a = manifest1
+            .sessions
+            .iter()
+            .find(|e| e.session_id == "hist-a")
+            .expect("hist-a should be checkpointed");
+        assert!(
+            !entry_a.historical_rpc_reusable,
+            "failed enrichment must not mark historical session reusable"
+        );
+
+        // Pass 2 (budgeted, enrichment still failing): unvisited hist-b MUST run ahead of
+        // hist-a so a failing historical session never starves unvisited sessions.
+        ENRICH_CLOCK_ELAPSED_MS.store(0, Ordering::SeqCst);
+        let pass2 = sync_antigravity_cache_impl_with_deadline(
+            std::slice::from_ref(&connection),
+            true,
+            Some(SyncDeadline::with_clock(
+                Duration::from_millis(100),
+                enrich_test_clock,
+            )),
+        )
+        .unwrap();
+        assert!(pass2.budget_exhausted && pass2.partial_error.is_none());
+        let manifest2 = load_antigravity_manifest().unwrap();
+        assert!(
+            manifest2.sessions.iter().any(|e| e.session_id == "hist-b"),
+            "unvisited hist-b must not be starved by hist-a's enrichment retry"
+        );
+        assert!(
+            manifest2
+                .sessions
+                .iter()
+                .find(|e| e.session_id == "hist-b")
+                .unwrap()
+                .historical_rpc_reusable
+        );
+
+        // Pass 3 (enrichment endpoint recovered, unbounded): hist-a is retried and recovers
+        // real timestamps, while hist-b is reused without another metadata RPC.
+        fail_enrichment.store(false, Ordering::SeqCst);
+        seen.lock().unwrap().clear();
+        let pass3 =
+            sync_antigravity_cache_with_connections(std::slice::from_ref(&connection), true);
+        assert!(pass3.synced && !pass3.partial);
+        assert_eq!(pass3.sessions, 1, "only hist-a should be re-fetched");
+        assert_eq!(pass3.retained_sessions, 1, "hist-b should be reused");
+        let manifest3 = load_antigravity_manifest().unwrap();
+        let entry_a_recovered = manifest3
+            .sessions
+            .iter()
+            .find(|e| e.session_id == "hist-a")
+            .unwrap();
+        assert!(
+            entry_a_recovered.historical_rpc_reusable,
+            "hist-a should become reusable once enrichment succeeds"
+        );
+        let artifact_a_path =
+            resolve_cache_relative_artifact_path(&entry_a_recovered.artifact_path).unwrap();
+        let usage_row =
+            cached_artifact_usage_lines(BufReader::new(fs::File::open(artifact_a_path).unwrap()))
+                .next()
+                .expect("usage row present");
+        assert_eq!(
+            usage_row["timestamp"].as_i64(),
+            Some(recovered_ts),
+            "hist-a must recover real usage timestamp after enrichment recovers"
         );
     }
 }
