@@ -9383,7 +9383,7 @@ mod tests {
         let usage = serde_json::json!({"inputTokens": 100, "outputTokens": 20, "totalTokens": 120});
         let log = logs.join("demo.log");
         std::fs::write(&log, format!(
-            "[2025/1/15 12:00:00.000] [info] [AgentReporter] [trace] Agent execution successful with usage: {usage}"
+            "[2025/1/15 11:59:59.000] [info] [CraftInvokableAgent] [trace] Model prepared: Demo (demo)\n[2025/1/15 12:00:00.000] [info] [AgentReporter] [trace] Agent execution successful with usage: {usage}"
         )).unwrap();
         let scan = || {
             let rows = crate::parse_all_messages_with_pricing_with_env_strategy(
@@ -9395,6 +9395,7 @@ mod tests {
             );
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].tokens.total(), 120);
+            assert_eq!(rows[0].performance_duration_ms(), Some(1000));
             rows.into_iter().next().unwrap()
         };
         let extension = scan();

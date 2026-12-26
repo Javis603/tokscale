@@ -63,7 +63,7 @@ pub(crate) fn take_settlements(rows: &mut [UnifiedMessage]) -> Vec<Settlement> {
 /// A trace can span many calls. Match only one project group to one IDE
 /// group, considering every mirror timestamp before discarding any rows.
 pub(crate) fn reconcile_settlements(
-    rows: &[UnifiedMessage],
+    rows: &mut [UnifiedMessage],
     settlements: Vec<Settlement>,
     parents: &mut [usize],
 ) {
@@ -121,11 +121,33 @@ pub(crate) fn reconcile_settlements(
             }
         }
     }
+    // Timing can live on a different mirror from the one with a raw
+    // total. Pick one measured window per execution, independent of order.
+    let mut timings = HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(ms) = row.performance_duration_ms().filter(|&ms| ms > 0) {
+            let root = disjoint_set_root(parents, index);
+            if by_ide.contains_key(&root) {
+                let sample = (row.timestamp, ms);
+                let best = timings.entry(root).or_insert(sample);
+                *best = (*best).min(sample);
+            }
+        }
+    }
     for (ide, calls) in by_ide {
         if calls.len() == 1 {
             let project = *calls.iter().next().unwrap();
             if by_project[&project].len() == 1 && supported.contains(&(ide, project)) {
                 parents[ide] = project;
+                if rows[project]
+                    .performance_duration_ms()
+                    .is_none_or(|ms| ms <= 0)
+                {
+                    if let Some(&(_, ms)) = timings.get(&ide) {
+                        rows[project].performance_timing =
+                            Some(super::PerformanceTiming::Duration(ms));
+                    }
+                }
             }
         }
     }
@@ -413,6 +435,32 @@ mod tests {
                     crate::merge_buddy_transcripts(rows).len(),
                     if !partial_first && conflict { 2 } else { 1 }
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn codebuddy_carries_one_ide_duration_without_changing_the_project_span() {
+        use crate::sessions::PerformanceTiming;
+        let report = ide("trace", "2025/1/15 12:00:00.100");
+        let mut timed = report.clone();
+        // A mirror may have the only timing anchor and no settlement signature.
+        take_settlements(std::slice::from_mut(&mut timed));
+        timed.performance_timing = Some(PerformanceTiming::Duration(1000));
+        let mut source = parse(&[project(report.timestamp + 1)]).pop().unwrap();
+        for (own, expected) in [(None, 1000), (Some(700), 700)] {
+            source.performance_timing = own.map(PerformanceTiming::Duration);
+            let mut rows = vec![source.clone(), report.clone(), timed.clone(), timed.clone()];
+            for _ in 0..2 {
+                let merged = crate::merge_buddy_transcripts(rows.clone());
+                assert_eq!(merged.len(), 1);
+                let kept = &merged[0];
+                assert_eq!(kept.performance_duration_ms(), Some(expected));
+                assert_eq!(kept.duration_ms, source.duration_ms);
+                assert_eq!(kept.timestamp, source.timestamp);
+                assert_eq!(kept.session_id, source.session_id);
+                assert_eq!(kept.tokens, source.tokens);
+                rows.reverse();
             }
         }
     }

@@ -6993,7 +6993,7 @@ fn merge_buddy_transcripts(mut detailed_messages: Vec<UnifiedMessage>) -> Vec<Un
             }
         }
     }
-    sessions::codebuddy::reconcile_settlements(&detailed_messages, settlements, &mut parents);
+    sessions::codebuddy::reconcile_settlements(&mut detailed_messages, settlements, &mut parents);
     detailed_messages
         .into_iter()
         .enumerate()
