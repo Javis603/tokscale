@@ -811,6 +811,8 @@ pub(crate) struct ParsedCodexFile {
     pub skipped_oversized_records: u64,
     /// True when model-less token_count rows were emitted without a later model.
     pub unresolved_model_events: bool,
+    /// Fingerprint bound to the exact open `.zst` descriptor that was decoded.
+    pub archive_fingerprint: Option<crate::message_cache::SourceFingerprint>,
     pub state: CodexParseState,
 }
 
@@ -2070,6 +2072,7 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
         reader_error,
         skipped_oversized_records,
         unresolved_model_events,
+        archive_fingerprint: None,
         state,
     }
 }
@@ -2558,6 +2561,7 @@ fn failed_codex_parse(
         reader_error: None,
         skipped_oversized_records: 0,
         unresolved_model_events: false,
+        archive_fingerprint: None,
         state,
     }
 }
@@ -2578,6 +2582,19 @@ pub(crate) fn parse_codex_file_incremental(
     start_offset: u64,
     state: CodexParseState,
 ) -> ParsedCodexFile {
+    parse_codex_file_incremental_inner(path, start_offset, state, false)
+}
+
+pub(crate) fn parse_codex_file_for_cache(path: &Path) -> ParsedCodexFile {
+    parse_codex_file_incremental_inner(path, 0, CodexParseState::default(), true)
+}
+
+fn parse_codex_file_incremental_inner(
+    path: &Path,
+    start_offset: u64,
+    state: CodexParseState,
+    capture_archive_fingerprint: bool,
+) -> ParsedCodexFile {
     let session_id = session_id_from_path(path);
     let fallback_timestamp = file_modified_timestamp_ms(path);
 
@@ -2593,13 +2610,14 @@ pub(crate) fn parse_codex_file_incremental(
             }
         };
 
+        let before_meta = file.metadata().ok();
         let archive_limit = archive_limit_for_path(path);
         // Large archives with no declared size can spend the entire decoded
         // budget allocating JSON and usage rows that must then be discarded.
         // Probe only when the compressed file itself reaches that budget.
-        let probe_size = file
-            .metadata()
-            .is_ok_and(|metadata| metadata.len() >= archive_limit);
+        let probe_size = before_meta
+            .as_ref()
+            .is_some_and(|metadata| metadata.len() >= archive_limit);
         let mut reader = BufReader::with_capacity(zstd::zstd_safe::DCtx::in_size(), file);
         let declared_size = match reader.fill_buf() {
             Ok(header) => zstd::zstd_safe::get_frame_content_size(header)
@@ -2691,7 +2709,7 @@ pub(crate) fn parse_codex_file_incremental(
             };
         }
 
-        let reader = BufReader::new(decoder.take(max_decoded_bytes));
+        let reader = BufReader::new(decoder.by_ref().take(max_decoded_bytes));
         let mut parsed = parse_codex_reader_with_record_limit(
             reader,
             &session_id,
@@ -2713,6 +2731,14 @@ pub(crate) fn parse_codex_file_incremental(
             parsed.messages.clear();
             parsed.fallback_timestamp_indices.clear();
             parsed.parse_succeeded = false;
+        } else if capture_archive_fingerprint {
+            let mut file = decoder.finish().into_inner();
+            parsed.archive_fingerprint =
+                crate::message_cache::SourceFingerprint::from_codex_archive_file(
+                    path,
+                    &mut file,
+                    before_meta.as_ref(),
+                );
         }
         return parsed;
     }

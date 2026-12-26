@@ -392,6 +392,49 @@ impl SourceFingerprint {
         Some(fingerprint)
     }
 
+    /// Fingerprint a decoded `.zst` Codex rollout from the exact open `File`
+    /// descriptor that was decompressed. Returns `None` if `path` was replaced
+    /// or modified between open and completion so decoded rows from an older
+    /// file generation can never be bound to a newer file's fingerprint.
+    pub(crate) fn from_codex_archive_file(
+        path: &Path,
+        file: &mut File,
+        before_meta: Option<&std::fs::Metadata>,
+    ) -> Option<Self> {
+        let before_meta = before_meta?;
+        let generation_intact = |file: &File| {
+            file.metadata()
+                .ok()
+                .is_some_and(|meta| same_file_generation(before_meta, &meta))
+                && path
+                    .metadata()
+                    .ok()
+                    .is_some_and(|meta| same_file_generation(before_meta, &meta))
+        };
+        if !generation_intact(file) {
+            return None;
+        }
+        let size = before_meta.len();
+        let modified_ns = before_meta
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos() as u64;
+        let sample_hashes = compute_sample_hashes_from_file(file, size)?;
+        let content_hash = hash_prefix_from_file(file, size)?;
+        if !generation_intact(file) {
+            return None;
+        }
+        Some(Self {
+            size,
+            modified_ns,
+            sample_hashes,
+            content_hash,
+            related_files: vec![codex_archive_limit_fingerprint(path)],
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn from_sqlite_path(path: &Path) -> Option<Self> {
         let related_paths = ["-wal"]
@@ -4841,7 +4884,7 @@ impl SourceMessageCache {
         let key = CacheKey::new(identity, path);
         let mut state = self.state();
         self.ensure_namespace_loaded(&mut state, identity.namespace);
-        let Some((shard, mut indexed)) = state.indexed_codex.remove(&key) else {
+        let Some((shard, indexed)) = state.indexed_codex.remove(&key) else {
             return CodexCacheLookup::Full({
                 drop(state);
                 self.take_bucket(identity, &key).map(Box::new)
@@ -4852,13 +4895,15 @@ impl SourceMessageCache {
             .insert(key, indexed.fingerprint.clone());
         drop(state);
 
-        if let (Some(use_summary), Some(summary)) = (use_summary, indexed.summary.take()) {
-            if use_summary(
-                &summary,
-                (indexed.fingerprint.modified_ns / 1_000_000) as i64,
-            ) && SourceFingerprint::codex_path_matches(path, &indexed.fingerprint)
-            {
-                return CodexCacheLookup::History(summary);
+        if let Some(use_summary) = use_summary {
+            if let Some(summary) = indexed.read_summary(&shard) {
+                if use_summary(
+                    &summary,
+                    (indexed.fingerprint.modified_ns / 1_000_000) as i64,
+                ) && SourceFingerprint::codex_path_matches(path, &indexed.fingerprint)
+                {
+                    return CodexCacheLookup::History(summary);
+                }
             }
         }
         if let Some(entry) = indexed.read_payload(&shard) {
@@ -6296,6 +6341,31 @@ fn read_sample_hash(file: &mut File, offset: u64, len: usize) -> Option<FileSamp
     })
 }
 
+fn same_file_generation(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    if left.len() != right.len() || left.modified().ok() != right.modified().ok() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if left.dev() != right.dev() || left.ino() != right.ino() {
+            return false;
+        }
+    }
+    true
+}
+
+fn compute_sample_hashes_from_file(file: &mut File, size: u64) -> Option<Vec<FileSampleHash>> {
+    if size == 0 {
+        return Some(Vec::new());
+    }
+
+    sample_offsets(size)
+        .into_iter()
+        .map(|(offset, len)| read_sample_hash(file, offset, len))
+        .collect()
+}
+
 fn compute_sample_hashes(path: &Path, size: u64) -> Option<Vec<FileSampleHash>> {
     if path.metadata().ok()?.is_dir() {
         return Some(Vec::new());
@@ -6305,11 +6375,7 @@ fn compute_sample_hashes(path: &Path, size: u64) -> Option<Vec<FileSampleHash>> 
     }
 
     let mut file = File::open(path).ok()?;
-    let offsets = sample_offsets(size);
-    offsets
-        .into_iter()
-        .map(|(offset, len)| read_sample_hash(&mut file, offset, len))
-        .collect()
+    compute_sample_hashes_from_file(&mut file, size)
 }
 
 fn sample_offsets(size: u64) -> Vec<(u64, usize)> {
@@ -6394,14 +6460,19 @@ fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn hash_prefix(path: &Path, len: u64) -> Option<[u8; 32]> {
+fn hash_prefix_from_file(file: &mut File, len: u64) -> Option<[u8; 32]> {
     #[cfg(test)]
     FULL_HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
 
-    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(0)).ok()?;
     let mut hasher = Sha256::new();
-    hash_next(&mut file, &mut hasher, len)?;
+    hash_next(file, &mut hasher, len)?;
     Some(hasher.finalize().into())
+}
+
+fn hash_prefix(path: &Path, len: u64) -> Option<[u8; 32]> {
+    let mut file = File::open(path).ok()?;
+    hash_prefix_from_file(&mut file, len)
 }
 
 fn hash_next(file: &mut File, hasher: &mut Sha256, mut remaining: u64) -> Option<()> {
@@ -16581,13 +16652,15 @@ mod tests {
         };
         assert_eq!(full.messages[0].session_id, "codex-session");
         cache.save_if_dirty();
-        assert!(fs::read(&shard).unwrap().starts_with(&v2));
+        let upgraded = fs::read(&shard).unwrap();
+        assert!(upgraded.starts_with(&v2));
+        assert!(upgraded.ends_with(b"TCXIDX05"));
 
         {
             let mut cache = SourceMessageCache::load().with_codex_mode(CodexReadMode::Indexed);
             cache.preload_namespace(ClientId::Codex.as_str(), [&source]);
             let key = CacheKey::new(identity, &source);
-            assert!(cache.state().indexed_codex[&key].1.summary.is_none());
+            assert_eq!(cache.state().indexed_codex[&key].1.summary_len, 0);
             let full = cache.take(identity, &source).expect("indexed payload");
             assert_eq!(full.messages[0].session_id, "codex-session");
         }
