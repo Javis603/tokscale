@@ -33,7 +33,9 @@ const DEFAULT_PROVIDER: &str = "tencent";
 ///
 /// Version 5 (downstream) retires upstream's version 4 rows, which lack the
 /// downstream settlement dates, model attribution and turn timing.
-pub(crate) const TENCENT_BUDDY_PARSER_BASE_VERSION: u32 = 5;
+///
+/// Version 6 uses raw model-call latency when a turn has no usable metrics.
+pub(crate) const TENCENT_BUDDY_PARSER_BASE_VERSION: u32 = 6;
 
 #[derive(Debug, Deserialize)]
 struct BuddyLine {
@@ -115,9 +117,25 @@ struct BuddyUsage {
     completion_thinking_tokens_camel: Option<i64>,
     #[serde(rename = "reasoningTokens")]
     reasoning_tokens: Option<i64>,
+    // Malformed optional timing metadata must not discard a valid usage row.
+    #[serde(default)]
+    model_calls: serde_json::Value,
 }
 
 impl BuddyUsage {
+    fn model_call_duration_ms(&self) -> Option<i64> {
+        // Include time spent retrying, but count the row's tokens only once.
+        let duration = self
+            .model_calls
+            .as_array()?
+            .iter()
+            .filter_map(|call| call.get("duration_ms")?.as_f64())
+            .filter(|ms| *ms > 0.0 && *ms < i64::MAX as f64)
+            .sum::<f64>()
+            .round();
+        (duration > 0.0 && duration < i64::MAX as f64).then_some(duration as i64)
+    }
+
     fn to_breakdown(&self) -> Option<TokenBreakdown> {
         let cache_read = first_positive(&[
             self.cache_read_input_tokens,
@@ -285,25 +303,18 @@ pub(crate) fn parse_jsonl_file(
             return;
         }
 
+        let provider_data = item.provider_data.as_ref();
+        let raw_usage = provider_data.and_then(|provider| provider.raw_usage.as_ref());
         let usage = item
             .message
             .as_ref()
             .and_then(|message| message.usage.as_ref())
-            .or_else(|| {
-                item.provider_data
-                    .as_ref()
-                    .and_then(|provider| provider.usage.as_ref())
-            })
-            .or_else(|| {
-                item.provider_data
-                    .as_ref()
-                    .and_then(|provider| provider.raw_usage.as_ref())
-            });
+            .or_else(|| provider_data.and_then(|provider| provider.usage.as_ref()))
+            .or(raw_usage);
         let Some(tokens) = usage.and_then(BuddyUsage::to_breakdown) else {
             return;
         };
 
-        let provider_data = item.provider_data.as_ref();
         let model_id = provider_data
             .and_then(|provider| provider.model.as_deref())
             .or_else(|| provider_data.and_then(|provider| provider.request_model_id.as_deref()))
@@ -332,6 +343,14 @@ pub(crate) fn parse_jsonl_file(
             tokens,
             0.0,
         );
+
+        // WorkBuddy 5.x records latency on each step, even when the tokens
+        // come from a different usage field. A later turn metric overrides it.
+        if message.tokens.output > 0 || message.tokens.reasoning > 0 {
+            message.performance_timing = raw_usage
+                .and_then(BuddyUsage::model_call_duration_ms)
+                .map(PerformanceTiming::Duration);
+        }
 
         if let Some(workspace_key) = item.cwd.as_deref().and_then(normalize_workspace_key) {
             let workspace_label = workspace_label_from_key(&workspace_key);
@@ -366,18 +385,33 @@ pub(crate) fn parse_jsonl_file(
             if let Some(existing_index) = keyed_indices.get(&key).copied() {
                 let existing = &mut messages[existing_index];
                 let replace = message.tokens.total() >= existing.tokens.total();
-                if client == "workbuddy" {
+                let merged_key = (client == "workbuddy").then(|| {
                     // Either row's event ID can match a copy in another file.
-                    let merged_key = merge_workbuddy_copy_keys(
+                    merge_workbuddy_copy_keys(
                         existing.dedup_key.take().unwrap(),
                         message.dedup_key.take().unwrap(),
-                    );
-                    let winner = if replace {
-                        &mut message
+                    )
+                });
+                let previous_timing = existing.performance_timing;
+                let (winner, other) = if replace {
+                    (&mut message, &*existing)
+                } else {
+                    (&mut *existing, &message)
+                };
+                if let Some(key) = merged_key {
+                    winner.dedup_key = Some(key);
+                }
+                // A replay cannot replace an already apportioned turn. Within
+                // the open turn either copy can supply the step's timing.
+                if winner.tokens.output > 0 || winner.tokens.reasoning > 0 {
+                    winner.performance_timing = if turn_indices
+                        .first()
+                        .is_some_and(|&first| existing_index >= first)
+                    {
+                        winner.performance_timing.or(other.performance_timing)
                     } else {
-                        &mut *existing
+                        previous_timing
                     };
-                    winner.dedup_key = Some(merged_key);
                 }
                 if replace {
                     *existing = message;
@@ -457,9 +491,8 @@ fn spread_turn_duration(
             minimum_ms + (weighted_duration as i128 * generated / total_generated) as i64
         };
         assigned += share;
-        if share > 0 {
-            message.performance_timing = Some(PerformanceTiming::Duration(share));
-        }
+        // A zero share must also displace the per-call fallback.
+        message.performance_timing = (share > 0).then_some(PerformanceTiming::Duration(share));
     }
 }
 
@@ -988,6 +1021,107 @@ mod tests {
         assert_eq!(messages[0].duration_ms, None);
         assert_eq!(messages[0].performance_duration_ms(), None);
         assert_eq!(messages[0].model_id, "glm-5.2");
+    }
+
+    #[test]
+    fn parse_jsonl_times_raw_model_calls_independently_of_token_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calls.jsonl");
+        std::fs::write(
+            &path,
+            r#"{"type":"function_call","timestamp":1782950399000,"providerData":{"model":"deepseek-v4.1-flash","rawUsage":{"prompt_tokens":119413,"completion_tokens":541,"total_tokens":119954,"model_calls":[{"attempt_no":1,"duration_ms":4782,"result":"success","time_to_first_token_ms":1983,"output_tokens":541}]}}}
+{"type":"message","role":"assistant","message":{"usage":{"input_tokens":40,"output_tokens":10}},"providerData":{"rawUsage":{"completion_tokens":99,"model_calls":[{"attempt_no":1,"result":"error","duration_ms":200},{"duration_ms":0},{},{"attempt_no":4,"result":"success","duration_ms":650}]}}}
+{"type":"function_call","providerData":{"usage":{"completion_thinking_tokens":5},"rawUsage":{"model_calls":[{"duration_ms":100},{"duration_ms":250}]}}}"#,
+        )
+        .unwrap();
+
+        for client in ["workbuddy", "codebuddy"] {
+            let rows = parse_jsonl_file(client, client, &path);
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].timestamp, 1_782_950_399_000);
+            assert_eq!(rows[0].tokens.total(), 119_954);
+            assert_eq!(rows[0].performance_duration_ms(), Some(4_782));
+            assert_eq!(rows[1].tokens.output, 10);
+            assert_eq!(rows[1].performance_duration_ms(), Some(850));
+            assert_eq!(rows[2].tokens.reasoning, 5);
+            assert_eq!(rows[2].performance_duration_ms(), Some(350));
+            assert!(rows.iter().all(|row| row.duration_ms.is_none()));
+        }
+    }
+
+    #[test]
+    fn parse_jsonl_ignores_bad_call_timing_without_losing_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid.jsonl");
+        std::fs::write(
+            &path,
+            r#"{"type":"function_call","providerData":{"rawUsage":{"completion_tokens":1,"model_calls":[null,{},{"duration_ms":null},{"duration_ms":"NaN"},{"duration_ms":"Infinity"},{"duration_ms":-10},{"duration_ms":0}]}}}
+{"type":"function_call","providerData":{"rawUsage":{"completion_tokens":2,"model_calls":{}}}}
+{"type":"function_call","providerData":{"rawUsage":{"completion_tokens":3,"model_calls":[{"duration_ms":-5},{"duration_ms":"bad"},{"duration_ms":12}]}}}
+{"type":"function_call","providerData":{"rawUsage":{"prompt_tokens":4,"model_calls":[{"duration_ms":100}]}}}"#,
+        )
+        .unwrap();
+
+        let rows = parse_jsonl_file("workbuddy", "workbuddy", &path);
+        assert_eq!(rows.iter().map(|row| row.tokens.total()).sum::<i64>(), 10);
+        assert_eq!(
+            rows.iter()
+                .map(UnifiedMessage::performance_duration_ms)
+                .collect::<Vec<_>>(),
+            [None, None, Some(12), None]
+        );
+    }
+
+    #[test]
+    fn parse_jsonl_turn_metrics_replace_only_their_turns_call_timings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.jsonl");
+        std::fs::write(
+            &path,
+            r#"{"type":"function_call","providerData":{"rawUsage":{"completion_tokens":2,"model_calls":[{"duration_ms":30}]}}}
+{"type":"message","role":"user"}
+{"type":"function_call","providerData":{"rawUsage":{"completion_tokens":1,"model_calls":[{"duration_ms":40}]}}}
+{"type":"function_call","providerData":{"rawUsage":{"completion_tokens":3,"model_calls":[{"duration_ms":50}]}}}
+{"type":"turn-metrics","durationMs":4000}
+{"type":"message","role":"user"}
+{"type":"function_call","providerData":{"rawUsage":{"completion_tokens":4,"model_calls":[{"duration_ms":60}]}}}
+{"type":"turn-metrics","durationMs":0}"#,
+        )
+        .unwrap();
+
+        for client in ["workbuddy", "codebuddy"] {
+            let rows = parse_jsonl_file(client, client, &path);
+            assert_eq!(
+                rows.iter()
+                    .map(UnifiedMessage::performance_duration_ms)
+                    .collect::<Vec<_>>(),
+                [Some(30), Some(1_000), Some(3_000), Some(60)]
+            );
+        }
+    }
+
+    #[test]
+    fn parse_jsonl_deduplicates_call_time_and_preserves_zero_turn_shares() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overlap.jsonl");
+        std::fs::write(
+            &path,
+            r#"{"type":"function_call","providerData":{"messageId":"a","rawUsage":{"completion_tokens":1,"model_calls":[{"duration_ms":20}]}}}
+{"type":"message","role":"assistant","providerData":{"messageId":"a","usage":{"completion_tokens":2}}}
+{"type":"message","role":"user"}
+{"type":"function_call","providerData":{"messageId":"b","rawUsage":{"completion_tokens":1,"model_calls":[{"duration_ms":30}]}}}
+{"type":"function_call","providerData":{"messageId":"c","rawUsage":{"completion_tokens":1,"model_calls":[{"duration_ms":40}]}}}
+{"type":"turn-metrics","durationMs":1}
+{"type":"function_call","providerData":{"messageId":"c","rawUsage":{"completion_tokens":1,"model_calls":[{"duration_ms":40}]}}}"#,
+        )
+        .unwrap();
+
+        let rows = parse_jsonl_file("workbuddy", "workbuddy", &path);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].tokens.output, 2);
+        assert_eq!(rows[0].performance_duration_ms(), Some(20));
+        assert_eq!(rows[1].performance_duration_ms(), None);
+        assert_eq!(rows[2].performance_duration_ms(), Some(1));
     }
 
     #[test]
