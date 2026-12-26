@@ -2278,9 +2278,10 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
         // v7 also retains project/IDE settlement evidence.
         // WorkBuddy v4 adds copy keys, v5 preserves keys from overlapped records.
         // Both clients exclude inclusive cache writes from ordinary input in v8.
+        // CodeBuddy v9 preserves partial traces to reject conflicting matches.
         name: "tencent buddy",
         base: crate::sessions::tencent_buddy::TENCENT_BUDDY_PARSER_BASE_VERSION,
-        members: &[(ClientId::CodeBuddy, 3), (ClientId::WorkBuddy, 3)],
+        members: &[(ClientId::CodeBuddy, 4), (ClientId::WorkBuddy, 3)],
     },
     SharedParserFamily {
         // Codebuff and Freebuff read the same `chat-messages.json` shape;
@@ -9497,7 +9498,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn workbuddy_reparses_inclusive_cache_writes_from_v5() {
+    fn workbuddy_reparses_inclusive_cache_writes_from_v7() {
         let home = TempDir::new().unwrap();
         let _env = sandbox_cache_env(home.path());
         let path = home.path().join(".workbuddy/projects/demo/session.jsonl");
@@ -9512,11 +9513,11 @@ mod tests {
         fs::write(&path, row.to_string()).unwrap();
         let current = CacheIdentity::for_client(ClientId::WorkBuddy);
         let old = CacheIdentity {
-            parser_version: 5,
+            parser_version: 7,
             ..current
         };
         let mut stale = crate::sessions::workbuddy::parse_workbuddy_file(&path);
-        stale[0].tokens.input = 60; // v5 removed the read but counted the write twice.
+        stale[0].tokens.input = 60; // v7 removed the read but counted the write twice.
         let entry = CachedSourceEntry::new(
             old,
             &path,
@@ -10214,7 +10215,7 @@ mod tests {
 
     #[test]
     fn test_tencent_buddy_parser_version_invalidates_previous_entries() {
-        assert_eq!(parser_version(ClientId::CodeBuddy), 8);
+        assert_eq!(parser_version(ClientId::CodeBuddy), 9);
         assert_eq!(parser_version(ClientId::WorkBuddy), 8);
     }
 
@@ -13001,7 +13002,7 @@ mod tests {
             ),
             (
                 "tencent buddy",
-                &[(ClientId::CodeBuddy, 3), (ClientId::WorkBuddy, 3)],
+                &[(ClientId::CodeBuddy, 4), (ClientId::WorkBuddy, 3)],
             ),
             (
                 "codebuff chat",

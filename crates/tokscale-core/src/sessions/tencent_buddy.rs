@@ -150,24 +150,30 @@ impl BuddyUsage {
     }
 
     fn settlement_key(&self, trace: &str, tokens: &TokenBreakdown) -> Option<String> {
-        if trace.trim().is_empty() {
+        // An over-reported hit count can be capped for accounting, but the
+        // synthetic split must never establish a cross-source match.
+        if trace.trim().is_empty() || self.cache_read() != tokens.cache_read {
             return None;
         }
         let (input, output, _) = self.inclusive_usage(tokens.cache_read, tokens.cache_write)?;
         Some(format!(
-            "{trace:?}:{input}:{output}:{}:{}",
+            "{trace:?}\n{input}:{output}:{}:{}",
             tokens.cache_read, tokens.cache_write
         ))
     }
 
-    fn to_breakdown(&self) -> Option<TokenBreakdown> {
-        let cache_read = first_positive(&[
+    fn cache_read(&self) -> i64 {
+        first_positive(&[
             self.cache_read_input_tokens,
             self.cache_read_input_tokens_camel,
             self.cache_tokens,
             self.prompt_cache_hit_tokens,
             self.cached_tokens,
-        ]);
+        ])
+    }
+
+    fn to_breakdown(&self) -> Option<TokenBreakdown> {
+        let cache_read = self.cache_read();
         let output = first_present(&[
             self.output_tokens,
             self.output_tokens_camel,
@@ -286,6 +292,18 @@ fn has_better_split(a: &UnifiedMessage, b: &UnifiedMessage) -> bool {
         && a.tokens.output == b.tokens.output
         && a.tokens.reasoning == b.tokens.reasoning
         && a.tokens.total() == b.tokens.total()
+}
+
+// The quoted trace escapes newlines. Without a verified usage suffix it
+// can rule out a conflicting observation but cannot match an IDE record.
+pub(super) fn settlement_trace(key: &str) -> &str {
+    key.split_once('\n').map_or(key, |(trace, _)| trace)
+}
+
+pub(super) fn compatible_project_rows(a: &UnifiedMessage, b: &UnifiedMessage) -> bool {
+    a.timestamp == b.timestamp
+        && a.model_id == b.model_id
+        && (a.tokens == b.tokens || has_better_split(a, b) || has_better_split(b, a))
 }
 
 pub(crate) fn prefer_later_row(earlier: &UnifiedMessage, later: &UnifiedMessage) -> bool {
@@ -511,10 +529,16 @@ pub(crate) fn parse_jsonl_file(
             _ => dedup_key.clone(),
         };
 
-        let settlement = if client == "codebuddy" && item.timestamp.is_some_and(|at| at > 0) {
+        let settlement = if client == "codebuddy" {
             provider_data
                 .and_then(|p| p.trace_id.as_deref())
-                .and_then(|trace| usage?.settlement_key(trace, &message.tokens))
+                .filter(|trace| !trace.trim().is_empty())
+                .map(|trace| {
+                    item.timestamp
+                        .filter(|at| *at > 0)
+                        .and_then(|_| usage?.settlement_key(trace, &message.tokens))
+                        .unwrap_or_else(|| format!("{trace:?}"))
+                })
         } else {
             None
         };
@@ -537,14 +561,20 @@ pub(crate) fn parse_jsonl_file(
                     winner.dedup_key = Some(merged_key);
                 }
                 if client == "codebuddy" {
-                    let same_call = existing.timestamp == message.timestamp
-                        && existing.model_id == message.model_id
-                        && (existing.tokens == message.tokens
-                            || has_better_split(existing, &message)
-                            || has_better_split(&message, existing));
                     let evidence = &mut settlements[existing_index];
-                    if replace && (!same_call || settlement.is_some())
-                        || same_call && evidence.is_none()
+                    let compatible = compatible_project_rows(existing, &message)
+                        && evidence
+                            .as_deref()
+                            .zip(settlement.as_deref())
+                            .is_none_or(|(a, b)| settlement_trace(a) == settlement_trace(b));
+                    let complete =
+                        |key: &Option<String>| key.as_ref().is_some_and(|k| k.contains('\n'));
+                    if !compatible {
+                        if replace {
+                            *evidence = settlement;
+                        }
+                    } else if evidence.is_none()
+                        || complete(&settlement) && (replace || !complete(evidence))
                     {
                         *evidence = settlement;
                     }
@@ -946,6 +976,24 @@ mod tests {
         assert_eq!(message.tokens.cache_read, 112224);
         // Provider-billed total (114405), not input + cache_read + output (226629).
         assert_eq!(message.tokens.total(), 114405);
+    }
+
+    #[test]
+    fn caps_excessive_cache_reads_even_with_writes_without_inventing_a_match() {
+        for write in [0, 10] {
+            let usage: BuddyUsage = serde_json::from_value(serde_json::json!({
+                "inputTokens": 100, "outputTokens": 20, "totalTokens": 120,
+                "cacheTokens": 130, "cachedWriteTokens": write
+            }))
+            .unwrap();
+            let tokens = usage.to_breakdown().unwrap();
+            assert_eq!(
+                (tokens.input, tokens.cache_read, tokens.cache_write),
+                (0, 100, write)
+            );
+            assert_eq!(tokens.total(), 120 + write);
+            assert!(usage.settlement_key("trace", &tokens).is_none());
+        }
     }
 
     #[test]

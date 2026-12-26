@@ -16216,7 +16216,7 @@ mod tests {
             HashMap::new(),
             HashMap::new(),
         );
-        for (client, stale_version) in [(ClientId::CodeBuddy, 3), (ClientId::WorkBuddy, 5)] {
+        for (client, stale_version) in [(ClientId::CodeBuddy, 5), (ClientId::WorkBuddy, 7)] {
             let dir = home
                 .path()
                 .join(format!(".{}/projects/proj", client.as_str()));

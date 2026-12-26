@@ -71,17 +71,23 @@ pub(crate) fn reconcile_settlements(
     if !settlements.iter().any(|s| s.ide) {
         return;
     }
+    use super::tencent_buddy::{compatible_project_rows, settlement_trace};
     let mut projects = HashMap::new();
+    let mut traces = HashMap::new();
     for s in settlements.iter().filter(|s| !s.ide) {
         let row = &rows[s.index];
-        projects
-            .entry((&s.signature, row.timestamp))
-            .or_insert_with(Vec::new)
-            .push((disjoint_set_root(parents, s.index), row.tokens.reasoning));
+        traces.insert(s.index, settlement_trace(&s.signature));
+        if s.signature.contains('\n') {
+            projects
+                .entry((&s.signature, row.timestamp))
+                .or_insert_with(Vec::new)
+                .push(s.index);
+        }
     }
 
     let mut by_ide = HashMap::<usize, HashSet<usize>>::new();
     let mut by_project = HashMap::<usize, HashSet<usize>>::new();
+    let mut supported = HashSet::new();
     for s in settlements.iter().filter(|s| s.ide) {
         let row = &rows[s.index];
         let ide = disjoint_set_root(parents, s.index);
@@ -92,7 +98,9 @@ pub(crate) fn reconcile_settlements(
             let Some(calls) = projects.get(&(&s.signature, at)) else {
                 continue;
             };
-            for &(project, reasoning) in calls {
+            for &index in calls {
+                let project = disjoint_set_root(parents, index);
+                let reasoning = rows[index].tokens.reasoning;
                 // Some loggers omit the reasoning subset of output.
                 if reasoning != 0 && row.tokens.reasoning != 0 && reasoning != row.tokens.reasoning
                 {
@@ -100,13 +108,23 @@ pub(crate) fn reconcile_settlements(
                 }
                 by_ide.entry(ide).or_default().insert(project);
                 by_project.entry(project).or_default().insert(ide);
+                // Keep all candidates for ambiguity checks. Only compatible
+                // observations can justify discarding the IDE group.
+                if project == index
+                    || (compatible_project_rows(&rows[project], &rows[index])
+                        && traces
+                            .get(&project)
+                            .is_none_or(|trace| *trace == settlement_trace(&s.signature)))
+                {
+                    supported.insert((ide, project));
+                }
             }
         }
     }
     for (ide, calls) in by_ide {
         if calls.len() == 1 {
             let project = *calls.iter().next().unwrap();
-            if by_project[&project].len() == 1 {
+            if by_project[&project].len() == 1 && supported.contains(&(ide, project)) {
                 parents[ide] = project;
             }
         }
@@ -317,6 +335,86 @@ mod tests {
         let merged = crate::merge_buddy_transcripts(mixed);
         assert_eq!(merged.len(), 2);
         assert!(merged.iter().any(|row| row.session_id == "unrelated"));
+    }
+
+    #[test]
+    fn codebuddy_rejects_a_match_from_a_discarded_conflicting_observation() {
+        let report = ide("trace", "2025/1/15 12:00:00.100");
+        let mut matched = project(report.timestamp);
+        matched["providerData"]["usage"]["completion_thinking_tokens"] = 0.into();
+        let mut conflict = matched.clone();
+        conflict["providerData"]["traceId"] = "other".into();
+        conflict["providerData"]["usage"]["prompt_tokens"] = 220.into();
+        conflict["providerData"]["usage"]["total_tokens"] = 240.into();
+        // File order still selects the first observation for a session key.
+        // Only the 120-token winner can absorb the matching IDE record.
+        for (first, second, expected) in [
+            (&conflict, &matched, vec![240, 120]),
+            (&matched, &conflict, vec![120]),
+        ] {
+            let mut rows = parse(std::slice::from_ref(first));
+            rows.extend(parse(std::slice::from_ref(second)));
+            rows.push(report.clone());
+            let merged = crate::merge_buddy_transcripts(rows);
+            assert_eq!(
+                merged.iter().map(|m| m.tokens.total()).collect::<Vec<_>>(),
+                expected
+            );
+        }
+
+        for (field, value) in [
+            ("/providerData/traceId", "other".into()),
+            ("/providerData/model", "different-model".into()),
+            ("/providerData/usage/prompt_cache_hit_tokens", 41.into()),
+            ("/providerData/usage/completion_thinking_tokens", 4.into()),
+            ("/timestamp", (report.timestamp + 1).into()),
+        ] {
+            // Only the discarded observation may provide a complete key.
+            // A winner with its own valid settlement could match directly.
+            let mut winner = matched.clone();
+            winner["providerData"]["traceId"] = serde_json::Value::Null;
+            *winner.pointer_mut(field).unwrap() = value;
+            let mut rows = parse(&[winner]);
+            rows.extend(parse(std::slice::from_ref(&matched)));
+            rows.push(report.clone());
+            assert_eq!(crate::merge_buddy_transcripts(rows).len(), 2, "{field}");
+        }
+    }
+
+    #[test]
+    fn codebuddy_uses_compatible_sibling_evidence_even_without_a_complete_key() {
+        let report = ide("trace", "2025/1/15 12:00:00.100");
+        let full = project(report.timestamp);
+        for trace in [None, Some("trace"), Some("other")] {
+            let mut partial = full.clone();
+            partial["providerData"]["traceId"] = trace.into();
+            partial["providerData"]["conversationRequestId"] = serde_json::Value::Null;
+            partial["providerData"]["usage"]["total_tokens"] = serde_json::Value::Null;
+            partial["providerData"]["usage"]["cachedMissTokens"] = 50.into();
+            for partial_first in [true, false] {
+                let (first, second) = if partial_first {
+                    (&partial, &full)
+                } else {
+                    (&full, &partial)
+                };
+                let mut rows = parse(std::slice::from_ref(first));
+                rows.extend(parse(std::slice::from_ref(second)));
+                rows.push(report.clone());
+                let conflict = trace == Some("other");
+                assert_eq!(
+                    crate::merge_buddy_transcripts(rows).len(),
+                    if partial_first && conflict { 2 } else { 1 }
+                );
+
+                // Equal-sized observations in the same file keep the last row.
+                let mut rows = parse(&[first.clone(), second.clone()]);
+                rows.push(report.clone());
+                assert_eq!(
+                    crate::merge_buddy_transcripts(rows).len(),
+                    if !partial_first && conflict { 2 } else { 1 }
+                );
+            }
+        }
     }
 
     #[test]
