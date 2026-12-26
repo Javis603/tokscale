@@ -9330,7 +9330,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn workbuddy_rebuilds_cached_session_keys_before_deduping_copies() {
+    fn workbuddy_rebuilds_cached_session_keys_and_model_call_timing() {
         let cache_home = TempDir::new().unwrap();
         let home = TempDir::new().unwrap();
         let _cache_env = sandbox_cache_env(cache_home.path());
@@ -9343,7 +9343,8 @@ mod tests {
                 "sessionId": session,
                 "timestamp": 1782883200000_i64,
                 "providerData": {"messageId": "provider", "requestModelId": "glm-5.2",
-                    "rawUsage": {"prompt_tokens": input, "completion_tokens": 5}}
+                    "rawUsage": {"prompt_tokens": input, "completion_tokens": 5,
+                        "model_calls": [{"duration_ms": 250}]}}
             })
         };
         let source = project.join("original.jsonl");
@@ -9373,12 +9374,14 @@ mod tests {
                 4,
                 "workbuddy-copy:1782883200000:\"provider\":\"overlap\"\0workbuddy:original:provider",
             ),
+            (7, parsed[0].dedup_key.as_deref().unwrap()),
         ] {
             let old = CacheIdentity {
                 parser_version,
                 ..current
             };
             let mut stale = parsed.clone();
+            stale[0].performance_timing = None;
             stale[0].dedup_key = Some(stale_key.to_string());
             let entry = CachedSourceEntry::new(
                 old,
@@ -9400,6 +9403,7 @@ mod tests {
                 );
                 assert_eq!(messages.len(), 1, "stale cache version {parser_version}");
                 assert_eq!(messages[0].tokens.total(), 25);
+                assert_eq!(messages[0].performance_duration_ms(), Some(250));
             }
             let cache = SourceMessageCache::load();
             let rebuilt = cache.get(current, &source).unwrap();
@@ -10077,9 +10081,9 @@ mod tests {
     }
 
     #[test]
-    fn test_tencent_buddy_parser_version_invalidates_signed_prompt_entries() {
-        assert_eq!(parser_version(ClientId::CodeBuddy), 5);
-        assert_eq!(parser_version(ClientId::WorkBuddy), 7);
+    fn test_tencent_buddy_parser_version_invalidates_entries_without_model_call_timing() {
+        assert_eq!(parser_version(ClientId::CodeBuddy), 6);
+        assert_eq!(parser_version(ClientId::WorkBuddy), 8);
     }
 
     #[test]
