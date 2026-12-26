@@ -519,18 +519,22 @@ pub fn sync_antigravity_cache_with_connections_and_budget(
     explicit: bool,
     budget_ms: Option<u64>,
 ) -> SyncAntigravityResult {
+    let deadline = budget_ms.map(|ms| SyncDeadline::new(Duration::from_millis(ms)));
+    sync_antigravity_cache_with_connections_and_deadline(connections, explicit, deadline)
+}
+
+fn sync_antigravity_cache_with_connections_and_deadline(
+    connections: &[AntigravityConnection],
+    explicit: bool,
+    deadline: Option<SyncDeadline>,
+) -> SyncAntigravityResult {
     if connections.is_empty() {
-        return SyncAntigravityResult {
-            synced: false,
-            partial: false,
-            sessions: 0,
-            retained_sessions: 0,
-            failed_sessions: 0,
-            connections: 0,
-            error: None,
-        };
+        return SyncAntigravityResult::default();
     }
-    match sync_antigravity_cache_impl_with_budget(connections, explicit, budget_ms) {
+    // Only the implicit submit timeout starts after discovery.
+    let deadline =
+        deadline.or_else(|| (!explicit).then(|| SyncDeadline::new(IMPLICIT_SYNC_DEADLINE)));
+    match sync_antigravity_cache_impl_with_deadline(connections, explicit, deadline) {
         Ok(outcome) => {
             let partial = outcome.partial_error.is_some();
             SyncAntigravityResult {
@@ -559,34 +563,37 @@ pub fn sync_antigravity_cache_with_budget(
     explicit: bool,
     budget_ms: Option<u64>,
 ) -> SyncAntigravityResult {
-    let connections = match detect_antigravity_connections() {
-        Ok(conns) => conns,
-        Err(err) => {
-            return SyncAntigravityResult {
-                synced: false,
-                partial: false,
-                sessions: 0,
-                retained_sessions: 0,
-                failed_sessions: 0,
-                connections: 0,
-                error: Some(err.to_string()),
-            };
-        }
-    };
-    sync_antigravity_cache_with_connections_and_budget(&connections, explicit, budget_ms)
+    let deadline = budget_ms.map(|ms| SyncDeadline::new(Duration::from_millis(ms)));
+    sync_antigravity_cache_with_discovery(
+        explicit,
+        deadline,
+        detect_antigravity_connections_with_deadline,
+    )
 }
 
-fn sync_antigravity_cache_impl_with_budget(
-    connections: &[AntigravityConnection],
+fn sync_antigravity_cache_with_discovery(
     explicit: bool,
-    budget_ms: Option<u64>,
-) -> Result<SyncCacheOutcome> {
-    let deadline = if let Some(ms) = budget_ms {
-        Some(SyncDeadline::new(Duration::from_millis(ms)))
-    } else {
-        (!explicit).then(|| SyncDeadline::new(IMPLICIT_SYNC_DEADLINE))
-    };
-    sync_antigravity_cache_impl_with_deadline(connections, explicit, deadline)
+    deadline: Option<SyncDeadline>,
+    discover: impl FnOnce(Option<&SyncDeadline>) -> Result<Vec<AntigravityConnection>>,
+) -> SyncAntigravityResult {
+    let discovered = discover(deadline.as_ref());
+    if explicit && deadline.is_some_and(|d| d.is_expired()) {
+        // No work has been exported yet. The existing manifest is the checkpoint,
+        // even if we only discovered a subset of the running servers.
+        return SyncAntigravityResult {
+            synced: true,
+            ..Default::default()
+        };
+    }
+    match discovered {
+        Ok(connections) => {
+            sync_antigravity_cache_with_connections_and_deadline(&connections, explicit, deadline)
+        }
+        Err(err) => SyncAntigravityResult {
+            error: Some(err.to_string()),
+            ..Default::default()
+        },
+    }
 }
 
 fn sync_antigravity_cache_impl_with_deadline(
@@ -988,7 +995,9 @@ pub fn run_antigravity_sync(budget_ms: Option<u64>) -> Result<()> {
     if let Some(err) = result.error {
         anyhow::bail!("{err}");
     }
-    if result.connections == 0 {
+    if result.connections == 0 && result.synced {
+        println!("Antigravity sync budget reached during discovery. Cache unchanged.");
+    } else if result.connections == 0 {
         println!(
             "No Antigravity language-server connections detected. Desktop usage was not synced."
         );
@@ -1873,16 +1882,26 @@ fn bool_label(value: bool) -> &'static str {
 }
 
 pub fn detect_antigravity_connections() -> Result<Vec<AntigravityConnection>> {
-    connections_from_candidates(detect_process_candidates(true)?, true)
+    detect_antigravity_connections_with_deadline(None)
+}
+
+fn detect_antigravity_connections_with_deadline(
+    deadline: Option<&SyncDeadline>,
+) -> Result<Vec<AntigravityConnection>> {
+    if deadline.is_some_and(SyncDeadline::is_expired) {
+        return Err(SyncDeadlineExpiredError.into());
+    }
+    connections_from_candidates(detect_process_candidates(true, deadline)?, true, deadline)
 }
 
 pub(crate) fn detect_legacy_antigravity_connections() -> Result<Vec<AntigravityConnection>> {
-    connections_from_candidates(detect_process_candidates(false)?, false)
+    connections_from_candidates(detect_process_candidates(false, None)?, false, None)
 }
 
 fn connections_from_candidates(
     candidates: Vec<ProcessCandidate>,
     include_desktop_descriptors: bool,
+    deadline: Option<&SyncDeadline>,
 ) -> Result<Vec<AntigravityConnection>> {
     let mut connections = Vec::new();
 
@@ -1891,7 +1910,8 @@ fn connections_from_candidates(
         if !include_desktop_descriptors && candidate.daemon_port.is_some() {
             continue;
         }
-        let listeners = find_listening_ports(candidate.pid, candidate.daemon_port.is_some())?;
+        let listeners =
+            find_listening_ports(candidate.pid, candidate.daemon_port.is_some(), deadline)?;
         let ports = candidate_probe_ports(&candidate, listeners);
         for port in ports {
             let connection = AntigravityConnection {
@@ -1907,12 +1927,12 @@ fn connections_from_candidates(
                     &connection,
                     "Heartbeat",
                     &body,
-                    DEFAULT_RPC_TIMEOUT,
+                    rpc_timeout_for_deadline(deadline)?,
                     MAX_IDENTITY_PROBE_BYTES,
                 )
                 .is_ok_and(|response| heartbeat_value_looks_well_formed(&response))
             } else {
-                probe_heartbeat(candidate.pid, port, &candidate.csrf_token)
+                probe_heartbeat(candidate.pid, port, &candidate.csrf_token, deadline)?
             };
             if reachable {
                 connections.push(connection);
@@ -1948,7 +1968,10 @@ fn candidate_probe_ports(candidate: &ProcessCandidate, mut ports: Vec<u16>) -> V
     ports
 }
 
-fn detect_process_candidates(include_desktop_descriptors: bool) -> Result<Vec<ProcessCandidate>> {
+fn detect_process_candidates(
+    include_desktop_descriptors: bool,
+    deadline: Option<&SyncDeadline>,
+) -> Result<Vec<ProcessCandidate>> {
     let desktop_hubs = if include_desktop_descriptors {
         home_dir()
             .map(|home| read_desktop_hubs(&home.join(".gemini/antigravity/daemon")))
@@ -1958,20 +1981,21 @@ fn detect_process_candidates(include_desktop_descriptors: bool) -> Result<Vec<Pr
     };
     #[cfg(target_os = "windows")]
     {
-        detect_windows_process_candidates(&desktop_hubs)
+        detect_windows_process_candidates(&desktop_hubs, deadline)
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        detect_unix_process_candidates(&desktop_hubs)
+        detect_unix_process_candidates(&desktop_hubs, deadline)
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 fn detect_unix_process_candidates(
     desktop_hubs: &HashMap<u32, DesktopHub>,
+    deadline: Option<&SyncDeadline>,
 ) -> Result<Vec<ProcessCandidate>> {
-    let output = run_command("ps", &["-ww", "-eo", "pid,ppid,args"])?;
+    let output = run_command("ps", &["-ww", "-eo", "pid,ppid,args"], deadline)?;
     let mut candidates = Vec::new();
 
     for line in output.lines() {
@@ -2005,7 +2029,7 @@ fn detect_unix_process_candidates(
         // against a generic `language_server` binary). Default to true on
         // platforms where exe-path lookup is unavailable so detection does
         // not regress.
-        let exe_ok = process_executable_path(pid)
+        let exe_ok = process_executable_path(pid, deadline)
             .map(|path| {
                 let lower = path.to_string_lossy().to_lowercase();
                 lower.contains("antigravity") || is_language_server_text(&lower)
@@ -2035,9 +2059,10 @@ fn detect_unix_process_candidates(
 #[cfg(target_os = "windows")]
 fn detect_windows_process_candidates(
     desktop_hubs: &HashMap<u32, DesktopHub>,
+    deadline: Option<&SyncDeadline>,
 ) -> Result<Vec<ProcessCandidate>> {
     let script = "$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress";
-    let output = run_windows_powershell(script)?;
+    let output = run_windows_powershell(script, deadline)?;
     if output.trim().is_empty() {
         anyhow::bail!(
             "Windows process discovery returned no data; cannot discover Antigravity language servers"
@@ -2143,7 +2168,7 @@ fn is_antigravity_process(command: &str) -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn process_executable_path(pid: u32) -> Option<PathBuf> {
+fn process_executable_path(pid: u32, _deadline: Option<&SyncDeadline>) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let link = format!("/proc/{pid}/exe");
@@ -2152,7 +2177,7 @@ fn process_executable_path(pid: u32) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let pid_str = pid.to_string();
-        let output = run_command("lsof", &["-p", &pid_str, "-Fn"]).ok()?;
+        let output = run_command("lsof", &["-p", &pid_str, "-Fn"], _deadline).ok()?;
         for line in output.lines() {
             if let Some(rest) = line.strip_prefix('n') {
                 if rest.contains(".app/Contents/MacOS/") {
@@ -2261,20 +2286,28 @@ fn extract_flag_value(command: &str, flag: &str) -> Option<String> {
         .map(|value| value.trim().to_string())
 }
 
-fn find_listening_ports(pid: u32, ipv4_loopback_only: bool) -> Result<Vec<u16>> {
+fn find_listening_ports(
+    pid: u32,
+    ipv4_loopback_only: bool,
+    deadline: Option<&SyncDeadline>,
+) -> Result<Vec<u16>> {
     #[cfg(target_os = "windows")]
     {
-        find_windows_listening_ports(pid, ipv4_loopback_only)
+        find_windows_listening_ports(pid, ipv4_loopback_only, deadline)
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        find_unix_listening_ports(pid, ipv4_loopback_only)
+        find_unix_listening_ports(pid, ipv4_loopback_only, deadline)
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn find_unix_listening_ports(pid: u32, ipv4_loopback_only: bool) -> Result<Vec<u16>> {
+fn find_unix_listening_ports(
+    pid: u32,
+    ipv4_loopback_only: bool,
+    deadline: Option<&SyncDeadline>,
+) -> Result<Vec<u16>> {
     let pid_str = pid.to_string();
     if ipv4_loopback_only {
         return run_port_query_with_parser(
@@ -2282,16 +2315,18 @@ fn find_unix_listening_ports(pid: u32, ipv4_loopback_only: bool) -> Result<Vec<u
             "lsof",
             &["-nP", "-a", "-p", &pid_str, "-i4TCP", "-sTCP:LISTEN", "-Fn"],
             parse_ipv4_loopback_lsof_ports,
+            deadline,
         );
     }
     let mut ports = run_port_query(
         "lsof",
         "lsof",
         &["-Pan", "-p", &pid_str, "-iTCP", "-sTCP:LISTEN"],
+        deadline,
     )?;
 
     if ports.is_empty() {
-        ports = run_port_query("lsof", "lsof", &["-Pan", "-p", &pid_str, "-i"])?;
+        ports = run_port_query("lsof", "lsof", &["-Pan", "-p", &pid_str, "-i"], deadline)?;
     }
 
     ports.sort_unstable();
@@ -2300,8 +2335,12 @@ fn find_unix_listening_ports(pid: u32, ipv4_loopback_only: bool) -> Result<Vec<u
 }
 
 #[cfg(target_os = "windows")]
-fn find_windows_listening_ports(pid: u32, ipv4_loopback_only: bool) -> Result<Vec<u16>> {
-    let output = run_command_required("netstat", &["-ano", "-p", "TCP"])
+fn find_windows_listening_ports(
+    pid: u32,
+    ipv4_loopback_only: bool,
+    deadline: Option<&SyncDeadline>,
+) -> Result<Vec<u16>> {
+    let output = run_command_required("netstat", &["-ano", "-p", "TCP"], deadline)
         .context("Failed to discover Windows TCP listeners with netstat")?;
     Ok(parse_windows_netstat_ports(
         &output,
@@ -2346,8 +2385,13 @@ fn parse_port_from_windows_address(address: &str) -> Option<u16> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn run_port_query(program: &str, warning_label: &str, args: &[&str]) -> Result<Vec<u16>> {
-    run_port_query_with_parser(program, warning_label, args, parse_ports)
+fn run_port_query(
+    program: &str,
+    warning_label: &str,
+    args: &[&str],
+    deadline: Option<&SyncDeadline>,
+) -> Result<Vec<u16>> {
+    run_port_query_with_parser(program, warning_label, args, parse_ports, deadline)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2356,8 +2400,9 @@ fn run_port_query_with_parser(
     warning_label: &str,
     args: &[&str],
     parse: fn(&str) -> Vec<u16>,
+    deadline: Option<&SyncDeadline>,
 ) -> Result<Vec<u16>> {
-    match run_command(program, args) {
+    match run_command(program, args, deadline) {
         Ok(output) => Ok(parse(&output)),
         Err(err) if is_command_not_found(&err) => {
             eprintln!(
@@ -2424,7 +2469,12 @@ fn parse_port_from_line(line: &str) -> Option<u16> {
     None
 }
 
-fn probe_heartbeat(pid: u32, port: u16, csrf_token: &str) -> bool {
+fn probe_heartbeat(
+    pid: u32,
+    port: u16,
+    csrf_token: &str,
+    deadline: Option<&SyncDeadline>,
+) -> Result<bool> {
     // On a new port, a plaintext request makes TLS-only agy listeners log an
     // error in the user's terminal. Reuse a known transport across refreshes.
     let transports = match cached_rpc_transport(pid, port) {
@@ -2433,19 +2483,21 @@ fn probe_heartbeat(pid: u32, port: u16, csrf_token: &str) -> bool {
     };
     for transport in transports {
         let answered = match transport {
-            RpcTransport::Https => probe_https_heartbeat(port, csrf_token),
-            RpcTransport::PlainHttp => probe_plain_http_heartbeat(port, csrf_token),
+            RpcTransport::Https => {
+                probe_https_heartbeat(port, csrf_token, rpc_timeout_for_deadline(deadline)?)
+            }
+            RpcTransport::PlainHttp => probe_plain_http_heartbeat(port, csrf_token, deadline),
         };
         if answered {
             remember_rpc_transport(pid, port, transport);
-            return true;
+            return Ok(true);
         }
     }
 
-    false
+    Ok(false)
 }
 
-fn probe_https_heartbeat(port: u16, csrf_token: &str) -> bool {
+fn probe_https_heartbeat(port: u16, csrf_token: &str, timeout: Duration) -> bool {
     let connection = AntigravityConnection {
         pid: 0,
         port,
@@ -2454,74 +2506,18 @@ fn probe_https_heartbeat(port: u16, csrf_token: &str) -> bool {
         fingerprint: format!("port:{port}"),
     };
     let body = serde_json::json!({ "uuid": "00000000-0000-0000-0000-000000000000" });
-    let Ok(response) = https_rpc_request(&connection, "Heartbeat", &body, DEFAULT_RPC_TIMEOUT)
-    else {
-        return false;
-    };
-    if !heartbeat_value_looks_well_formed(&response) {
-        return false;
-    }
-
-    true
+    https_rpc_request(&connection, "Heartbeat", &body, timeout)
+        .is_ok_and(|response| heartbeat_value_looks_well_formed(&response))
 }
 
-fn probe_plain_http_heartbeat(port: u16, csrf_token: &str) -> bool {
-    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
-        return false;
-    };
-
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-
-    let body = r#"{"uuid":"00000000-0000-0000-0000-000000000000"}"#;
-    let request = format!(
-        "POST /exa.language_server_pb.LanguageServerService/Heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnect-Protocol-Version: 1\r\nX-Codeium-Csrf-Token: {}\r\nConnection: close\r\n\r\n{}",
-        port,
-        body.len(),
-        csrf_token,
-        body
-    );
-
-    if stream.write_all(request.as_bytes()).is_err() {
-        return false;
-    }
-
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    if reader.read_line(&mut status_line).is_err() {
-        return false;
-    }
-
-    let status_ok = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|value| value.parse::<u16>().ok())
-        .is_some_and(|status| status == 200);
-    if !status_ok {
-        return false;
-    }
-
-    loop {
-        let mut header = String::new();
-        if reader.read_line(&mut header).is_err() {
-            return false;
-        }
-        if header.trim().is_empty() {
-            break;
-        }
-    }
-
-    let mut buffer = String::new();
-    let _ = reader
-        .by_ref()
-        .take(MAX_IDENTITY_PROBE_BYTES as u64)
-        .read_to_string(&mut buffer);
-
-    if !heartbeat_response_looks_well_formed(&buffer) {
-        return false;
-    }
-
-    probe_endpoint_identity(port, csrf_token)
+fn probe_plain_http_heartbeat(
+    port: u16,
+    csrf_token: &str,
+    deadline: Option<&SyncDeadline>,
+) -> bool {
+    plain_http_probe_request(port, csrf_token, "Heartbeat", deadline)
+        .is_some_and(|body| heartbeat_response_looks_well_formed(&body))
+        && probe_endpoint_identity(port, csrf_token, deadline)
 }
 
 fn heartbeat_value_looks_well_formed(value: &Value) -> bool {
@@ -2537,12 +2533,12 @@ fn heartbeat_response_looks_well_formed(body: &str) -> bool {
     serde_json::from_str::<Value>(slice).is_ok()
 }
 
-fn probe_endpoint_identity(port: u16, csrf_token: &str) -> bool {
+fn probe_endpoint_identity(port: u16, csrf_token: &str, deadline: Option<&SyncDeadline>) -> bool {
     for method in [
         "GetCascadeTrajectoryGeneratorMetadata",
         "GetAllCascadeTrajectories",
     ] {
-        if let Some(body) = identity_probe_request(port, csrf_token, method) {
+        if let Some(body) = identity_probe_request(port, csrf_token, method, deadline) {
             if response_contains_antigravity_marker(&body) {
                 return true;
             }
@@ -2551,15 +2547,25 @@ fn probe_endpoint_identity(port: u16, csrf_token: &str) -> bool {
     false
 }
 
-fn identity_probe_request(port: u16, csrf_token: &str, method: &str) -> Option<String> {
-    if let Some(body) = plain_http_identity_probe_request(port, csrf_token, method) {
+fn identity_probe_request(
+    port: u16,
+    csrf_token: &str,
+    method: &str,
+    deadline: Option<&SyncDeadline>,
+) -> Option<String> {
+    if let Some(body) = plain_http_probe_request(port, csrf_token, method, deadline) {
         return Some(body);
     }
 
-    https_identity_probe_request(port, csrf_token, method)
+    https_identity_probe_request(port, csrf_token, method, deadline)
 }
 
-fn https_identity_probe_request(port: u16, csrf_token: &str, method: &str) -> Option<String> {
+fn https_identity_probe_request(
+    port: u16,
+    csrf_token: &str,
+    method: &str,
+    deadline: Option<&SyncDeadline>,
+) -> Option<String> {
     let connection = AntigravityConnection {
         pid: 0,
         port,
@@ -2571,18 +2577,36 @@ fn https_identity_probe_request(port: u16, csrf_token: &str, method: &str) -> Op
         &connection,
         method,
         &serde_json::json!({}),
-        DEFAULT_RPC_TIMEOUT,
+        rpc_timeout_for_deadline(deadline).ok()?,
     )
     .ok()?;
     serde_json::to_string(&response).ok()
 }
 
-fn plain_http_identity_probe_request(port: u16, csrf_token: &str, method: &str) -> Option<String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+fn plain_http_probe_request(
+    port: u16,
+    csrf_token: &str,
+    method: &str,
+    deadline: Option<&SyncDeadline>,
+) -> Option<String> {
+    let io_timeout = Duration::from_secs(2);
+    let mut stream = if let Some(deadline) = deadline {
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        TcpStream::connect_timeout(&address, deadline.remaining_timeout().ok()?.min(io_timeout))
+            .ok()?
+    } else {
+        TcpStream::connect(("127.0.0.1", port)).ok()?
+    };
+    let timeout = rpc_timeout_for_deadline(deadline).ok()?.min(io_timeout);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
 
-    let body = r#"{}"#;
+    let heartbeat = method == "Heartbeat";
+    let body = if heartbeat {
+        r#"{"uuid":"00000000-0000-0000-0000-000000000000"}"#
+    } else {
+        "{}"
+    };
     let request = format!(
         "POST /exa.language_server_pb.LanguageServerService/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnect-Protocol-Version: 1\r\nX-Codeium-Csrf-Token: {}\r\nConnection: close\r\n\r\n{}",
         method,
@@ -2597,6 +2621,18 @@ fn plain_http_identity_probe_request(port: u16, csrf_token: &str, method: &str) 
     }
 
     let mut reader = BufReader::new(stream);
+    if let Some(deadline) = deadline {
+        let expires_at = Instant::now() + deadline.remaining_timeout().ok()?.min(io_timeout);
+        read_plain_probe_response(
+            &mut DeadlineTcpReader::new(&mut reader, expires_at),
+            heartbeat,
+        )
+    } else {
+        read_plain_probe_response(&mut reader, heartbeat)
+    }
+}
+
+fn read_plain_probe_response(mut reader: impl BufRead, heartbeat: bool) -> Option<String> {
     let mut status_line = String::new();
     if reader.read_line(&mut status_line).is_err() {
         return None;
@@ -2607,6 +2643,10 @@ fn plain_http_identity_probe_request(port: u16, csrf_token: &str, method: &str) 
         .nth(1)
         .and_then(|value| value.parse::<u16>().ok())
         .is_some_and(|status| status == 200);
+
+    if !status_ok {
+        return None;
+    }
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
@@ -2629,8 +2669,12 @@ fn plain_http_identity_probe_request(port: u16, csrf_token: &str, method: &str) 
         }
     }
 
-    if !status_ok {
-        return None;
+    if heartbeat {
+        let mut buffer = String::new();
+        let _ = reader
+            .take(MAX_IDENTITY_PROBE_BYTES as u64)
+            .read_to_string(&mut buffer);
+        return Some(buffer);
     }
 
     // RFC 7230 §3.3.3: when Transfer-Encoding is present, Content-Length MUST
@@ -2718,8 +2762,8 @@ fn contains_antigravity_marker(value: &Value) -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn run_command(program: &str, args: &[&str]) -> Result<String> {
-    let output = run_command_output(program, args)?;
+fn run_command(program: &str, args: &[&str], deadline: Option<&SyncDeadline>) -> Result<String> {
+    let output = run_command_output(program, args, deadline)?;
 
     if !output.status.success() && output.stdout.is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2741,8 +2785,12 @@ fn run_command(program: &str, args: &[&str]) -> Result<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn run_command_required(program: &str, args: &[&str]) -> Result<String> {
-    let output = run_command_output(program, args)?;
+fn run_command_required(
+    program: &str,
+    args: &[&str],
+    deadline: Option<&SyncDeadline>,
+) -> Result<String> {
+    let output = run_command_output(program, args, deadline)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!(
@@ -2762,7 +2810,7 @@ fn run_command_required(program: &str, args: &[&str]) -> Result<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn run_windows_powershell(script: &str) -> Result<String> {
+fn run_windows_powershell(script: &str, deadline: Option<&SyncDeadline>) -> Result<String> {
     let args = [
         "-NoProfile",
         "-NonInteractive",
@@ -2771,9 +2819,11 @@ fn run_windows_powershell(script: &str) -> Result<String> {
         "-Command",
         script,
     ];
-    match run_command_required("powershell", &args) {
+    match run_command_required("powershell", &args, deadline) {
         Ok(output) => Ok(output),
-        Err(err) if is_command_not_found(&err) => run_command_required("powershell.exe", &args),
+        Err(err) if is_command_not_found(&err) => {
+            run_command_required("powershell.exe", &args, deadline)
+        }
         Err(err) => Err(err),
     }
 }
@@ -2790,7 +2840,19 @@ fn hide_windows_console(cmd: &mut Command) {
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
-fn run_command_output(program: &str, args: &[&str]) -> Result<std::process::Output> {
+fn run_command_output(
+    program: &str,
+    args: &[&str],
+    deadline: Option<&SyncDeadline>,
+) -> Result<std::process::Output> {
+    if let Some(deadline) = deadline {
+        return command_output_before(
+            program,
+            args,
+            deadline.expires_at,
+            "Antigravity discovery timed out",
+        );
+    }
     let mut cmd = Command::new(program);
     cmd.args(args);
     #[cfg(target_os = "windows")]
@@ -3825,10 +3887,7 @@ fn owns_connected_peer(
     }
 }
 
-async fn peer_ownership_output(
-    program: &str,
-    args: &[&str],
-) -> std::io::Result<std::process::Output> {
+async fn command_output(program: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args).kill_on_drop(true);
     #[cfg(target_os = "windows")]
@@ -3836,10 +3895,11 @@ async fn peer_ownership_output(
     cmd.output().await
 }
 
-fn peer_ownership_output_before(
+fn command_output_before(
     program: &str,
     args: &[&str],
     expires_at: Instant,
+    timeout_message: &'static str,
 ) -> Result<std::process::Output> {
     // Desktop discovery can run inside the quota provider's Tokio runtime.
     std::thread::scope(|scope| {
@@ -3847,14 +3907,14 @@ fn peer_ownership_output_before(
             .spawn(|| {
                 antigravity_rpc_runtime().block_on(async {
                     let timeout = desktop_rpc_time_remaining(expires_at)?;
-                    tokio::time::timeout(timeout, peer_ownership_output(program, args))
+                    tokio::time::timeout(timeout, command_output(program, args))
                         .await
-                        .context("Antigravity RPC socket ownership check timed out")?
+                        .context(timeout_message)?
                         .with_context(|| format!("Failed to run {program}"))
                 })
             })
             .join()
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("Antigravity RPC ownership worker panicked")))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Antigravity command worker panicked")))
     })
 }
 
@@ -3877,7 +3937,12 @@ fn connect_desktop_rpc(
     let server = stream.peer_addr()?;
     let client = stream.local_addr()?;
     for attempt in 0..2 {
-        let output = peer_ownership_output_before(program, &args, expires_at)?;
+        let output = command_output_before(
+            program,
+            &args,
+            expires_at,
+            "Antigravity RPC socket ownership check timed out",
+        )?;
         if output.status.success()
             && owns_connected_peer(
                 &String::from_utf8_lossy(&output.stdout),
@@ -4085,10 +4150,7 @@ fn read_plain_rpc_message(
     })
 }
 
-fn read_chunked_body_prefix(
-    reader: &mut BufReader<TcpStream>,
-    max_body_bytes: usize,
-) -> Result<String> {
+fn read_chunked_body_prefix(reader: &mut impl BufRead, max_body_bytes: usize) -> Result<String> {
     let mut body = Vec::new();
     while body.len() < max_body_bytes {
         let mut size_line = String::new();
@@ -5807,6 +5869,7 @@ mod tests {
             "__tokscale_missing_lsof__",
             "lsof",
             &["-Pan", "-p", "1", "-i"],
+            None,
         )
         .unwrap();
 
@@ -5888,6 +5951,7 @@ mod tests {
                 csrf_token: "fixture-token".into(),
             }],
             false,
+            None,
         )
         .unwrap();
 
@@ -5902,10 +5966,11 @@ mod tests {
     #[test]
     fn desktop_ownership_query_obeys_the_request_deadline() {
         let started = Instant::now();
-        let error = peer_ownership_output_before(
+        let error = command_output_before(
             "/bin/sleep",
             &["10"],
             started + Duration::from_millis(500),
+            "Antigravity RPC socket ownership check timed out",
         )
         .unwrap_err();
         assert!(
@@ -5923,7 +5988,8 @@ mod tests {
 
         let pid = std::process::id().to_string();
         let (program, args) = peer_ownership_query(&pid);
-        if run_command_output(program, &args).is_err_and(|error| is_command_not_found(&error)) {
+        if run_command_output(program, &args, None).is_err_and(|error| is_command_not_found(&error))
+        {
             return;
         }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6893,15 +6959,15 @@ mod tests {
                 }
             });
 
-            assert!(probe_heartbeat(1, port, "test-token"));
+            assert!(probe_heartbeat(1, port, "test-token", None).unwrap());
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), 0x16);
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
             assert_eq!(cached_rpc_transport(1, port), Some(RpcTransport::PlainHttp));
-            assert!(probe_heartbeat(1, port, "test-token"));
+            assert!(probe_heartbeat(1, port, "test-token", None).unwrap());
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
-            assert!(probe_heartbeat(2, port, "test-token"));
+            assert!(probe_heartbeat(2, port, "test-token", None).unwrap());
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), 0x16);
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
@@ -7139,7 +7205,8 @@ mod tests {
         let pid = std::process::id();
         let pid_arg = pid.to_string();
         let (program, args) = peer_ownership_query(&pid_arg);
-        if run_command_output(program, &args).is_err_and(|error| is_command_not_found(&error)) {
+        if run_command_output(program, &args, None).is_err_and(|error| is_command_not_found(&error))
+        {
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -8522,6 +8589,7 @@ mod tests {
             port,
             "abcdef0123456789abcdef0123456789",
             "GetAllCascadeTrajectories",
+            None,
         )
         .unwrap();
 
@@ -8541,6 +8609,7 @@ mod tests {
             content_length_port,
             "abcdef0123456789abcdef0123456789",
             "GetAllCascadeTrajectories",
+            None,
         )
         .unwrap();
         assert_eq!(content_length_response.len(), MAX_IDENTITY_PROBE_BYTES);
@@ -8559,6 +8628,7 @@ mod tests {
             chunked_port,
             "abcdef0123456789abcdef0123456789",
             "GetAllCascadeTrajectories",
+            None,
         )
         .unwrap();
         assert_eq!(chunked_response.len(), MAX_IDENTITY_PROBE_BYTES);
@@ -8578,6 +8648,7 @@ mod tests {
             port,
             "abcdef0123456789abcdef0123456789",
             "GetAllCascadeTrajectories",
+            None,
         )
         .unwrap();
 
@@ -9222,6 +9293,55 @@ mod tests {
         assert_eq!(result.sessions, 0);
         assert_eq!(result.connections, 0);
         assert!(result.error.is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn explicit_budget_exhausted_during_discovery_preserves_checkpoint() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _guard = TestEnvGuard::redirect_to(temp_dir.path());
+        save_antigravity_manifest(&sample_manifest()).unwrap();
+        let path = get_antigravity_manifest_path().unwrap();
+        let previous = fs::read(&path).unwrap();
+
+        // Process discovery used 24.9s. The first probe gets 100ms and the
+        // fallback must not start after the deadline.
+        static START: OnceLock<Instant> = OnceLock::new();
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        fn clock() -> Instant {
+            let elapsed_ms = match READS.fetch_add(1, Ordering::SeqCst) {
+                0 => 0,
+                1 => 24_900,
+                _ => 25_000,
+            };
+            *START.get_or_init(Instant::now) + Duration::from_millis(elapsed_ms)
+        }
+
+        // Leave the TLS handshake unanswered so only the client timeout can end it.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        remember_rpc_transport(1, port, RpcTransport::Https);
+        let deadline = SyncDeadline::with_clock(Duration::from_secs(25), clock);
+        let started = Instant::now();
+        let result = sync_antigravity_cache_with_discovery(true, Some(deadline), |deadline| {
+            assert!(!probe_heartbeat(1, port, "fixture-token", deadline)?);
+            // A server found before the stall must not start a new export budget.
+            Ok(vec![enrichment_test_connection(port)])
+        });
+        assert!(started.elapsed() < Duration::from_secs(5));
+        listener.set_nonblocking(true).unwrap();
+        let _first = listener.accept().expect("expected a heartbeat");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        assert!(
+            result.synced && !result.partial && result.error.is_none(),
+            "{result:?}"
+        );
+        assert_eq!(result.connections, 0);
+        assert_eq!(fs::read(path).unwrap(), previous);
     }
 
     #[test]
