@@ -632,6 +632,26 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
             .collect();
     }
 
+    // Built-in `~/.workbuddy` and `~/.workbuddy-ai` roots keep `workbuddy.db`
+    // directly at the root while also holding tens of thousands of plugin/cache
+    // files. Keep `"workbuddy.db"` recursive for `TOKSCALE_EXTRA_DIRS` and
+    // `scanner.extraScanPaths`.
+    if pattern == "workbuddy-root-db" {
+        let candidate = Path::new(root).join("workbuddy.db");
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            return Vec::new();
+        };
+        let regular = meta.file_type().is_file();
+        return if regular || (meta.file_type().is_symlink() && candidate.is_file()) {
+            vec![DiscoveredFile {
+                path: candidate,
+                regular_dirent: regular,
+            }]
+        } else {
+            Vec::new()
+        };
+    }
+
     // #1153: `~/.config/Code/logs` can hold tens of thousands of entries
     // (34,598 measured) from many extensions. The `codebuddy-extension-log`
     // pattern only cares about `Tencent-Cloud.coding-copilot`, and every
@@ -2528,11 +2548,12 @@ fn push_unique_scan_task_with_pattern(
     }
 
     let key = std::fs::canonicalize(&raw_path).unwrap_or_else(|_| raw_path.clone());
-    // Grok registers distinct file patterns (`updates.jsonl`, `grok-home-root`,
-    // `updates.jsonl|usage.json`, `usage.json`, `unified.jsonl`) that can
-    // share one canonical path, so its roots stay unique per pattern. Every
-    // other client keeps the one-walk-per-root dedup.
-    let pattern_key = if client_id == ClientId::Grok {
+    // Grok (`updates.jsonl`, `grok-home-root`, `updates.jsonl|usage.json`,
+    // `usage.json`, `unified.jsonl`) and WorkBuddy (`workbuddy-root-db` vs
+    // extra-dir recursive `workbuddy.db`) can register distinct patterns on one
+    // canonical root, so their roots stay unique per pattern. Every other
+    // client keeps the one-walk-per-root dedup.
+    let pattern_key = if matches!(client_id, ClientId::Grok | ClientId::WorkBuddy) {
         pattern
     } else {
         ""
@@ -3132,7 +3153,17 @@ fn scan_all_clients_with_env_strategy_inner(
 
         let def = client_id.data();
         let path = def.resolve_path_with_env_strategy(home_dir, use_env_roots);
-        push_unique_scan_task(&mut tasks, &mut seen_scan_roots, *client_id, path);
+        if *client_id == ClientId::WorkBuddy {
+            push_unique_scan_task_with_pattern(
+                &mut tasks,
+                &mut seen_scan_roots,
+                *client_id,
+                PathBuf::from(path),
+                "workbuddy-root-db",
+            );
+        } else {
+            push_unique_scan_task(&mut tasks, &mut seen_scan_roots, *client_id, path);
+        }
     }
 
     if enabled.contains(&ClientId::Grok) {
@@ -3311,7 +3342,7 @@ fn scan_all_clients_with_env_strategy_inner(
             &mut seen_scan_roots,
             ClientId::WorkBuddy,
             PathBuf::from(home_dir).join(".workbuddy-ai"),
-            "workbuddy.db",
+            "workbuddy-root-db",
         );
     }
 
@@ -5081,10 +5112,19 @@ mod tests {
         File::create(path.join("workbuddy.db")).unwrap();
         File::create(path.join("workbuddy.db-wal")).unwrap();
         File::create(path.join("workbuddy.db-shm")).unwrap();
+        let nested = path.join("cache/nested");
+        fs::create_dir_all(&nested).unwrap();
+        File::create(nested.join("workbuddy.db")).unwrap();
 
-        let db_files = scan_directory(path.to_str().unwrap(), "workbuddy.db");
+        let root_only = scan_directory(path.to_str().unwrap(), "workbuddy-root-db");
+        assert_eq!(root_only, vec![path.join("workbuddy.db")]);
 
-        assert_eq!(db_files, vec![path.join("workbuddy.db")]);
+        let mut recursive = scan_directory(path.to_str().unwrap(), "workbuddy.db");
+        recursive.sort();
+        assert_eq!(
+            recursive,
+            vec![nested.join("workbuddy.db"), path.join("workbuddy.db")]
+        );
     }
 
     #[test]
@@ -5611,6 +5651,39 @@ mod tests {
         assert!(files.contains(&session));
         assert!(files.contains(&legacy_session));
         assert!(files.contains(&dir.path().join(".workbuddy-ai/workbuddy.db")));
+    }
+
+    #[test]
+    fn test_workbuddy_default_root_precedes_extra_scan_paths_and_keeps_project_jsonl() {
+        let dir = TempDir::new().unwrap();
+        let local_db = dir.path().join(".workbuddy/workbuddy.db");
+        let projects_dir = dir.path().join(".workbuddy/projects");
+        let session = projects_dir.join("proj/session.jsonl");
+        let mirror_dir = dir.path().join("mirrors/laptopB");
+        let mirror_db = mirror_dir.join("workbuddy.db");
+        fs::create_dir_all(session.parent().unwrap()).unwrap();
+        fs::create_dir_all(&mirror_dir).unwrap();
+        File::create(&local_db).unwrap();
+        File::create(&session).unwrap();
+        File::create(&mirror_db).unwrap();
+
+        let mut settings = ScannerSettings::default();
+        settings
+            .extra_scan_paths
+            .insert("workbuddy".to_string(), vec![mirror_dir, projects_dir]);
+
+        let result = scan_all_clients_with_scanner_settings(
+            dir.path().to_str().unwrap(),
+            &["workbuddy".to_string()],
+            false,
+            &settings,
+        );
+        let files = result.get(ClientId::WorkBuddy);
+        let local_idx = files.iter().position(|p| p == &local_db).unwrap();
+        let mirror_idx = files.iter().position(|p| p == &mirror_db).unwrap();
+        assert!(local_idx < mirror_idx);
+        assert!(files.contains(&session));
+        assert_eq!(files.len(), 3);
     }
 
     #[test]
