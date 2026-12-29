@@ -5,7 +5,7 @@
 //! extension writes final agent usage into extension logs.
 
 use super::UnifiedMessage;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 
 const DEFAULT_MODEL: &str = "codebuddy";
@@ -85,69 +85,63 @@ pub(crate) fn reconcile_settlements(
         }
     }
 
-    let mut by_ide = HashMap::<usize, HashSet<usize>>::new();
-    let mut by_project = HashMap::<usize, HashSet<usize>>::new();
-    let mut supported = HashSet::new();
+    let mut by_ide = HashMap::new();
+    let mut by_project = HashMap::new();
+    let mut supported = HashMap::new();
     for s in settlements.iter().filter(|s| s.ide) {
         let row = &rows[s.index];
         let ide = disjoint_set_root(parents, s.index);
-        for offset in -MAX_SKEW_MS..=MAX_SKEW_MS {
-            let Some(at) = row.timestamp.checked_add(offset) else {
+        let start = row.timestamp.saturating_sub(MAX_SKEW_MS);
+        let end = row.timestamp.saturating_add(MAX_SKEW_MS);
+        let calls = (start..=end).filter_map(|at| projects.get(&(&s.signature, at)));
+        for &index in calls.flatten() {
+            let project = disjoint_set_root(parents, index);
+            let reasoning = rows[index].tokens.reasoning;
+            // Some loggers omit the reasoning subset of output.
+            if reasoning != 0 && row.tokens.reasoning != 0 && reasoning != row.tokens.reasoning {
                 continue;
-            };
-            let Some(calls) = projects.get(&(&s.signature, at)) else {
-                continue;
-            };
-            for &index in calls {
-                let project = disjoint_set_root(parents, index);
-                let reasoning = rows[index].tokens.reasoning;
-                // Some loggers omit the reasoning subset of output.
-                if reasoning != 0 && row.tokens.reasoning != 0 && reasoning != row.tokens.reasoning
-                {
-                    continue;
+            }
+            // A second distinct peer makes that group permanently ambiguous.
+            // Even conflicting observations count towards ambiguity on both sides.
+            for (peers, group, peer) in
+                [(&mut by_ide, ide, project), (&mut by_project, project, ide)]
+            {
+                let only = peers.entry(group).or_insert(Some(peer));
+                if *only != Some(peer) {
+                    *only = None;
                 }
-                by_ide.entry(ide).or_default().insert(project);
-                by_project.entry(project).or_default().insert(ide);
-                // Keep all candidates for ambiguity checks. Only compatible
-                // observations can justify discarding the IDE group.
-                if project == index
-                    || (compatible_project_rows(&rows[project], &rows[index])
-                        && traces
-                            .get(&project)
-                            .is_none_or(|trace| *trace == settlement_trace(&s.signature)))
-                {
-                    supported.insert((ide, project));
-                }
+            }
+            if project == index
+                || (compatible_project_rows(&rows[project], &rows[index])
+                    && traces
+                        .get(&project)
+                        .is_none_or(|trace| *trace == settlement_trace(&s.signature)))
+            {
+                supported.insert(ide, (project, None));
             }
         }
     }
-    // Timing can live on a different mirror from the one with a raw
-    // total. Pick one measured window per execution, independent of order.
-    let mut timings = HashMap::new();
+    supported.retain(|ide, (project, _)| {
+        by_ide[ide] == Some(*project) && by_project[project] == Some(*ide)
+    });
+    if supported.is_empty() {
+        return;
+    }
+    // A different mirror may carry the only timing sample.
     for (index, row) in rows.iter().enumerate() {
         if let Some(ms) = row.performance_duration_ms().filter(|&ms| ms > 0) {
             let root = disjoint_set_root(parents, index);
-            if by_ide.contains_key(&root) {
+            if let Some((_, timing)) = supported.get_mut(&root) {
                 let sample = (row.timestamp, ms);
-                let best = timings.entry(root).or_insert(sample);
-                *best = (*best).min(sample);
+                *timing = Some(timing.map_or(sample, |old| sample.min(old)));
             }
         }
     }
-    for (ide, calls) in by_ide {
-        if calls.len() == 1 {
-            let project = *calls.iter().next().unwrap();
-            if by_project[&project].len() == 1 && supported.contains(&(ide, project)) {
-                parents[ide] = project;
-                if rows[project]
-                    .performance_duration_ms()
-                    .is_none_or(|ms| ms <= 0)
-                {
-                    if let Some(&(_, ms)) = timings.get(&ide) {
-                        rows[project].performance_timing =
-                            Some(super::PerformanceTiming::Duration(ms));
-                    }
-                }
+    for (ide, (project, timing)) in supported {
+        parents[ide] = project;
+        if let Some((_, ms)) = timing {
+            if rows[project].performance_duration_ms().unwrap_or(0) <= 0 {
+                rows[project].performance_timing = Some(super::PerformanceTiming::Duration(ms));
             }
         }
     }
@@ -282,13 +276,8 @@ mod tests {
             "inputTokens": 100, "outputTokens": 20, "totalTokens": 120,
             "cacheTokens": 40, "cachedMissTokens": 50, "cachedWriteTokens": 10
         });
-        std::fs::write(
-            &path,
-            format!(
-            "[{at}] [info] [AgentReporter] [{agent}] Agent execution successful with usage: {usage}"
-        ),
-        )
-        .unwrap();
+        let line = format!("[{at}] [info] [AgentReporter] [{agent}] Agent execution successful with usage: {usage}");
+        std::fs::write(&path, line).unwrap();
         parse_codebuddy_file(&path).pop().unwrap()
     }
 
@@ -301,6 +290,17 @@ mod tests {
             "completion_thinking_tokens": 5
         });
         row
+    }
+
+    fn merge_files(
+        first: &serde_json::Value,
+        second: &serde_json::Value,
+        report: &UnifiedMessage,
+    ) -> Vec<UnifiedMessage> {
+        let mut rows = parse(std::slice::from_ref(first));
+        rows.extend(parse(std::slice::from_ref(second)));
+        rows.push(report.clone());
+        crate::merge_buddy_transcripts(rows)
     }
 
     #[test]
@@ -374,10 +374,7 @@ mod tests {
             (&conflict, &matched, vec![240, 120]),
             (&matched, &conflict, vec![120]),
         ] {
-            let mut rows = parse(std::slice::from_ref(first));
-            rows.extend(parse(std::slice::from_ref(second)));
-            rows.push(report.clone());
-            let merged = crate::merge_buddy_transcripts(rows);
+            let merged = merge_files(first, second, &report);
             assert_eq!(
                 merged.iter().map(|m| m.tokens.total()).collect::<Vec<_>>(),
                 expected
@@ -396,10 +393,7 @@ mod tests {
             let mut winner = matched.clone();
             winner["providerData"]["traceId"] = serde_json::Value::Null;
             *winner.pointer_mut(field).unwrap() = value;
-            let mut rows = parse(&[winner]);
-            rows.extend(parse(std::slice::from_ref(&matched)));
-            rows.push(report.clone());
-            assert_eq!(crate::merge_buddy_transcripts(rows).len(), 2, "{field}");
+            assert_eq!(merge_files(&winner, &matched, &report).len(), 2, "{field}");
         }
     }
 
@@ -413,28 +407,17 @@ mod tests {
             partial["providerData"]["conversationRequestId"] = serde_json::Value::Null;
             partial["providerData"]["usage"]["total_tokens"] = serde_json::Value::Null;
             partial["providerData"]["usage"]["cachedMissTokens"] = 50.into();
-            for partial_first in [true, false] {
-                let (first, second) = if partial_first {
-                    (&partial, &full)
-                } else {
-                    (&full, &partial)
-                };
-                let mut rows = parse(std::slice::from_ref(first));
-                rows.extend(parse(std::slice::from_ref(second)));
-                rows.push(report.clone());
-                let conflict = trace == Some("other");
-                assert_eq!(
-                    crate::merge_buddy_transcripts(rows).len(),
-                    if partial_first && conflict { 2 } else { 1 }
-                );
+            let partial_count = if trace == Some("other") { 2 } else { 1 };
+            for (first, second, across, within) in [
+                (&partial, &full, partial_count, 1),
+                (&full, &partial, 1, partial_count),
+            ] {
+                assert_eq!(merge_files(first, second, &report).len(), across);
 
                 // Equal-sized observations in the same file keep the last row.
                 let mut rows = parse(&[first.clone(), second.clone()]);
                 rows.push(report.clone());
-                assert_eq!(
-                    crate::merge_buddy_transcripts(rows).len(),
-                    if !partial_first && conflict { 2 } else { 1 }
-                );
+                assert_eq!(crate::merge_buddy_transcripts(rows).len(), within);
             }
         }
     }
@@ -468,10 +451,16 @@ mod tests {
     #[test]
     fn codebuddy_matches_logical_groups_instead_of_individual_files() {
         let report = ide("trace", "2025/1/15 12:00:00.100");
-        let mut mirror = report.clone();
-        // The other log sink has the native key but no raw total.
-        take_settlements(std::slice::from_mut(&mut mirror));
         let source = project(report.timestamp);
+        // Only the retained row supports the match, regardless of lookup order.
+        for skew in [-1, 1] {
+            let sibling = project(report.timestamp + skew);
+            assert_eq!(merge_files(&source, &sibling, &report).len(), 1);
+        }
+
+        // The other log sink has the native key but no raw total.
+        let mut mirror = report.clone();
+        take_settlements(std::slice::from_mut(&mut mirror));
         let mut partial = source.clone();
         partial["providerData"]["conversationRequestId"] = serde_json::Value::Null;
         let mut rows = parse(&[source.clone()]);

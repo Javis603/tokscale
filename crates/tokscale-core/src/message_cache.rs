@@ -9330,6 +9330,16 @@ mod tests {
         assert_eq!(scan(), rebuilt, "the rebuilt v2 entry must be a warm hit");
     }
 
+    fn scan_buddy(home: &Path, client: &str) -> Vec<UnifiedMessage> {
+        crate::parse_all_messages_with_pricing_with_env_strategy(
+            home.to_str().unwrap(),
+            &[client.to_string()],
+            None,
+            false,
+            &crate::scanner::ScannerSettings::default(),
+        )
+    }
+
     #[test]
     #[serial_test::serial]
     fn codebuddy_reconciles_cached_forks_when_the_parent_appears_or_disappears() {
@@ -9348,15 +9358,7 @@ mod tests {
             })
             .to_string()
         };
-        let scan = || {
-            crate::parse_all_messages_with_pricing_with_env_strategy(
-                home.path().to_str().unwrap(),
-                &["codebuddy".to_string()],
-                None,
-                false,
-                &crate::scanner::ScannerSettings::default(),
-            )
-        };
+        let scan = || scan_buddy(home.path(), "codebuddy");
         std::fs::write(project.join("branch.jsonl"), record("copy")).unwrap();
         let parent = project.join("parent.jsonl");
         assert_eq!(scan().len(), 1);
@@ -9385,13 +9387,7 @@ mod tests {
             "[2025/1/15 11:59:59.000] [info] [CraftInvokableAgent] [trace] Model prepared: Demo (demo)\n[2025/1/15 12:00:00.000] [info] [AgentReporter] [trace] Agent execution successful with usage: {usage}"
         )).unwrap();
         let scan = || {
-            let rows = crate::parse_all_messages_with_pricing_with_env_strategy(
-                home.path().to_str().unwrap(),
-                &["codebuddy".to_string()],
-                None,
-                false,
-                &crate::scanner::ScannerSettings::default(),
-            );
+            let rows = scan_buddy(home.path(), "codebuddy");
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].tokens.total(), 120);
             assert_eq!(rows[0].performance_duration_ms(), Some(1000));
@@ -9536,13 +9532,7 @@ mod tests {
         write_shard_with_limit(&shard, old, &[entry], MAX_CACHE_SHARD_BYTES).unwrap();
 
         for _ in 0..2 {
-            let rows = crate::parse_all_messages_with_pricing_with_env_strategy(
-                home.path().to_str().unwrap(),
-                &["workbuddy".to_string()],
-                None,
-                false,
-                &crate::scanner::ScannerSettings::default(),
-            );
+            let rows = scan_buddy(home.path(), "workbuddy");
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].tokens.input, 50);
             assert_eq!(rows[0].tokens.cache_write, 10);
