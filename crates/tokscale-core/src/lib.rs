@@ -27349,6 +27349,37 @@ mod tests {
         .is_none());
         drop(old_file);
 
+        // Equal-size in-place overwrite with restored mtime must also be rejected on Unix.
+        #[cfg(unix)]
+        {
+            let mut in_place_file = std::fs::File::open(&path).unwrap();
+            let in_place_before = in_place_file.metadata().unwrap();
+            let orig_mtime = in_place_before.modified().unwrap();
+            let mut mutated = std::fs::read(&path).unwrap();
+            assert!(!mutated.is_empty());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            mutated[0] ^= 0xff;
+            {
+                use std::io::Write;
+                let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                writer.write_all(&mutated).unwrap();
+                writer.set_modified(orig_mtime).unwrap();
+            }
+            assert!(
+                message_cache::SourceFingerprint::from_codex_archive_file(
+                    &path,
+                    &mut in_place_file,
+                    Some(&in_place_before),
+                )
+                .is_none(),
+                "in-place equal-size overwrite with restored mtime must not reuse stale generation"
+            );
+            drop(in_place_file);
+            // Restore valid bytes before the next scan assertion below.
+            mutated[0] ^= 0xff;
+            std::fs::write(&path, &mutated).unwrap();
+        }
+
         // Next scan sees the replacement and reparses from offset 0 with the resolved model.
         let updated = scan();
         assert_eq!(updated.len(), 1);

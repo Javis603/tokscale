@@ -6348,7 +6348,11 @@ fn same_file_generation(left: &std::fs::Metadata, right: &std::fs::Metadata) -> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if left.dev() != right.dev() || left.ino() != right.ino() {
+        if left.dev() != right.dev()
+            || left.ino() != right.ino()
+            || left.ctime() != right.ctime()
+            || left.ctime_nsec() != right.ctime_nsec()
+        {
             return false;
         }
     }
@@ -16702,6 +16706,53 @@ mod tests {
                 CodexCacheLookup::Full(None)
             ));
             drop(cache);
+        }
+        // Corrupting both the TCXIDX05 magic and a payload byte must still reject the shard
+        // rather than treating it as an unchecked legacy envelope.
+        {
+            let mut damaged_magic = indexed_bytes.clone();
+            damaged_magic[session] = b'C';
+            let last = damaged_magic.len() - 1;
+            damaged_magic[last] ^= 0xff;
+            fs::write(&shard, &damaged_magic).unwrap();
+            assert!(
+                matches!(read_shard(&shard, identity), ShardReadStatus::Stale),
+                "damaged v5 footer magic plus payload edit must be rejected as Stale"
+            );
+            let cache =
+                SourceMessageCache::load().with_codex_mode(CodexReadMode::IndexedWithHistory);
+            assert!(matches!(
+                cache.take_codex(&source, Some(|_: &CodexHistory, _| true)),
+                CodexCacheLookup::Full(None)
+            ));
+            drop(cache);
+        }
+        // A genuine legacy TCXIDX04 shard with a valid SHA-256 footer remains readable for
+        // seamless upgrade, while a corrupted TCXIDX04 shard is rejected as Stale.
+        {
+            let env: CachedShardEnvelope = bincode::options().deserialize(&v2).unwrap();
+            let fake_index = b"legacy-v4-index-bytes";
+            let mut v4_shard = v2.clone();
+            v4_shard.extend_from_slice(fake_index);
+            let mut hasher = Sha256::new();
+            hasher.update(&env.payload);
+            hasher.update(fake_index);
+            let digest = hasher.finalize();
+            v4_shard.extend_from_slice(&(fake_index.len() as u64).to_le_bytes());
+            v4_shard.extend_from_slice(&digest);
+            v4_shard.extend_from_slice(b"TCXIDX04");
+            fs::write(&shard, &v4_shard).unwrap();
+            assert!(matches!(
+                read_shard(&shard, identity),
+                ShardReadStatus::Loaded(_)
+            ));
+            let mut v4_corrupt = v4_shard.clone();
+            v4_corrupt[session] = b'C';
+            fs::write(&shard, &v4_corrupt).unwrap();
+            assert!(matches!(
+                read_shard(&shard, identity),
+                ShardReadStatus::Stale
+            ));
         }
         fs::write(&shard, indexed_bytes).unwrap();
         let mut cache =

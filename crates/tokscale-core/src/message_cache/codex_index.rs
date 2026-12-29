@@ -11,6 +11,9 @@ use std::io::{BufRead, BufReader};
 const MAGIC: [u8; 8] = *b"TCXIDX05";
 // summaries_len (8) + headers_len (8) + crc32c (4) + MAGIC (8)
 const FOOTER_SIZE: u64 = 8 + 8 + 4 + MAGIC.len() as u64;
+const LEGACY_V4_MAGIC: [u8; 8] = *b"TCXIDX04";
+// index_len (8) + sha256 (32) + LEGACY_V4_MAGIC (8)
+const LEGACY_V4_FOOTER_SIZE: usize = 8 + 32 + LEGACY_V4_MAGIC.len();
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct IndexedEntry {
@@ -235,21 +238,52 @@ pub(super) fn encode(
 }
 
 // The bulk reader also handles index misses and reads before shard rewrites.
-// It may accept an unindexed or legacy envelope, but must never carry forward
-// bytes that failed a known checksum, even if they still deserialize.
+// It accepts an unindexed v2 envelope (no trailing bytes) or a verified v5/v4
+// indexed shard, and rejects damaged trailing footers so corrupted shards are
+// rebuilt from live sources instead of carried forward.
 pub(super) fn valid_envelope_checksum(shard: &[u8], payload: &[u8]) -> bool {
-    let Some((body, footer)) = shard.split_last_chunk::<{ FOOTER_SIZE as usize }>() else {
-        return true;
+    let Some(start) = payload.as_ptr().addr().checked_sub(shard.as_ptr().addr()) else {
+        return false;
     };
-    if footer[20..] != MAGIC {
+    let Some(payload_end) = start.checked_add(payload.len()) else {
+        return false;
+    };
+    if payload_end > shard.len() {
+        return false;
+    }
+    if payload_end == shard.len() {
         return true;
     }
-    // bincode borrows the payload from this shard. Use its actual start, not
-    // the two (possibly damaged) index lengths, to cover exactly what we wrote.
-    let start = payload.as_ptr().addr() - shard.as_ptr().addr();
-    body.get(start..).is_some_and(|covered| {
-        covered.len() >= payload.len() && crc32c::crc32c(covered).to_le_bytes() == footer[16..20]
-    })
+    if let Some((body, footer)) = shard
+        .split_last_chunk::<{ FOOTER_SIZE as usize }>()
+        .filter(|(_, footer)| footer[20..] == MAGIC)
+    {
+        let Some(trailing_len) = body.len().checked_sub(payload_end) else {
+            return false;
+        };
+        let summaries_len = u64::from_le_bytes(footer[0..8].try_into().unwrap());
+        let headers_len = u64::from_le_bytes(footer[8..16].try_into().unwrap());
+        return summaries_len.checked_add(headers_len) == Some(trailing_len as u64)
+            && body.get(start..).is_some_and(|covered| {
+                covered.len() >= payload.len()
+                    && crc32c::crc32c(covered).to_le_bytes() == footer[16..20]
+            });
+    }
+    if let Some((body, footer)) = shard
+        .split_last_chunk::<LEGACY_V4_FOOTER_SIZE>()
+        .filter(|(_, footer)| footer[40..] == LEGACY_V4_MAGIC)
+    {
+        let Some(trailing_len) = body.len().checked_sub(payload_end) else {
+            return false;
+        };
+        let index_len = u64::from_le_bytes(footer[0..8].try_into().unwrap());
+        return index_len == trailing_len as u64
+            && body.get(start..).is_some_and(|covered| {
+                covered.len() >= payload.len()
+                    && Sha256::digest(covered).as_slice() == &footer[8..40]
+            });
+    }
+    false
 }
 
 pub(super) fn read(
