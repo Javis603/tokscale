@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -15,9 +15,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_MAX_RPC_BODY_BYTES: usize = 128 * 1024 * 1024;
 const MAX_IDENTITY_PROBE_BYTES: usize = 4096;
 const ANTIGRAVITY_MANIFEST_VERSION: i32 = 1;
-// Summaries expose no revision for generator metadata. Recheck the endpoint
-// periodically even when both the summary and local database look unchanged.
-const DESKTOP_RPC_RECHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 pub fn max_rpc_body_bytes() -> usize {
     std::env::var("TOKSCALE_ANTIGRAVITY_MAX_RPC_BODY_BYTES")
@@ -51,6 +48,17 @@ struct SyncDeadline {
     now: fn() -> Instant,
 }
 
+#[derive(Debug)]
+struct SyncDeadlineExpiredError;
+
+impl std::fmt::Display for SyncDeadlineExpiredError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Antigravity implicit sync deadline expired")
+    }
+}
+
+impl std::error::Error for SyncDeadlineExpiredError {}
+
 impl SyncDeadline {
     fn new(budget: Duration) -> Self {
         Self::with_clock(budget, Instant::now)
@@ -63,10 +71,16 @@ impl SyncDeadline {
         }
     }
 
+    fn is_expired(&self) -> bool {
+        self.expires_at
+            .saturating_duration_since((self.now)())
+            .is_zero()
+    }
+
     fn remaining_timeout(&self) -> Result<Duration> {
         let remaining = self.expires_at.saturating_duration_since((self.now)());
         if remaining.is_zero() {
-            anyhow::bail!("Antigravity implicit sync deadline expired")
+            return Err(SyncDeadlineExpiredError.into());
         }
         Ok(remaining.min(DEFAULT_RPC_TIMEOUT))
     }
@@ -261,6 +275,12 @@ pub struct AntigravityManifest {
     pub synced_at: Option<String>,
     pub connections: Vec<ManifestConnectionEntry>,
     pub sessions: Vec<ManifestSessionEntry>,
+    #[serde(
+        rename = "lastAttemptedMs",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    last_attempted_ms: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,6 +372,7 @@ impl Default for AntigravityManifest {
             synced_at: None,
             connections: Vec::new(),
             sessions: Vec::new(),
+            last_attempted_ms: BTreeMap::new(),
         }
     }
 }
@@ -383,6 +404,12 @@ pub struct ManifestSessionEntry {
         skip_serializing_if = "Option::is_none"
     )]
     desktop_rpc_cache: Option<DesktopRpcCache>,
+    #[serde(
+        rename = "historicalRpcReusable",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    historical_rpc_reusable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -448,7 +475,7 @@ pub struct SyncAntigravityResult {
     pub partial: bool,
     /// Artifacts fetched from a live language server in this run.
     pub sessions: usize,
-    /// Older artifacts retained after a recoverable failure.
+    /// Older artifacts retained after a recoverable failure or cache reuse.
     pub retained_sessions: usize,
     /// Sessions or connection lists that could not be refreshed in this run.
     pub failed_sessions: usize,
@@ -460,7 +487,9 @@ pub struct SyncAntigravityResult {
 struct SyncCacheOutcome {
     synced_sessions: usize,
     retained_sessions: usize,
+    deferred_sessions: usize,
     failed_sessions: usize,
+    budget_exhausted: bool,
     partial_error: Option<anyhow::Error>,
 }
 
@@ -482,18 +511,30 @@ pub fn sync_antigravity_cache_with_connections(
     connections: &[AntigravityConnection],
     explicit: bool,
 ) -> SyncAntigravityResult {
+    sync_antigravity_cache_with_connections_and_budget(connections, explicit, None)
+}
+
+pub fn sync_antigravity_cache_with_connections_and_budget(
+    connections: &[AntigravityConnection],
+    explicit: bool,
+    budget_ms: Option<u64>,
+) -> SyncAntigravityResult {
+    let deadline = budget_ms.map(|ms| SyncDeadline::new(Duration::from_millis(ms)));
+    sync_antigravity_cache_with_connections_and_deadline(connections, explicit, deadline)
+}
+
+fn sync_antigravity_cache_with_connections_and_deadline(
+    connections: &[AntigravityConnection],
+    explicit: bool,
+    deadline: Option<SyncDeadline>,
+) -> SyncAntigravityResult {
     if connections.is_empty() {
-        return SyncAntigravityResult {
-            synced: false,
-            partial: false,
-            sessions: 0,
-            retained_sessions: 0,
-            failed_sessions: 0,
-            connections: 0,
-            error: None,
-        };
+        return SyncAntigravityResult::default();
     }
-    match sync_antigravity_cache_impl(connections, explicit) {
+    // Only the implicit submit timeout starts after discovery.
+    let deadline =
+        deadline.or_else(|| (!explicit).then(|| SyncDeadline::new(IMPLICIT_SYNC_DEADLINE)));
+    match sync_antigravity_cache_impl_with_deadline(connections, explicit, deadline) {
         Ok(outcome) => {
             let partial = outcome.partial_error.is_some();
             SyncAntigravityResult {
@@ -518,30 +559,41 @@ pub fn sync_antigravity_cache_with_connections(
     }
 }
 
-pub fn sync_antigravity_cache(explicit: bool) -> SyncAntigravityResult {
-    let connections = match detect_antigravity_connections() {
-        Ok(conns) => conns,
-        Err(err) => {
-            return SyncAntigravityResult {
-                synced: false,
-                partial: false,
-                sessions: 0,
-                retained_sessions: 0,
-                failed_sessions: 0,
-                connections: 0,
-                error: Some(err.to_string()),
-            };
-        }
-    };
-    sync_antigravity_cache_with_connections(&connections, explicit)
+pub fn sync_antigravity_cache_with_budget(
+    explicit: bool,
+    budget_ms: Option<u64>,
+) -> SyncAntigravityResult {
+    let deadline = budget_ms.map(|ms| SyncDeadline::new(Duration::from_millis(ms)));
+    sync_antigravity_cache_with_discovery(
+        explicit,
+        deadline,
+        detect_antigravity_connections_with_deadline,
+    )
 }
 
-fn sync_antigravity_cache_impl(
-    connections: &[AntigravityConnection],
+fn sync_antigravity_cache_with_discovery(
     explicit: bool,
-) -> Result<SyncCacheOutcome> {
-    let deadline = (!explicit).then(|| SyncDeadline::new(IMPLICIT_SYNC_DEADLINE));
-    sync_antigravity_cache_impl_with_deadline(connections, explicit, deadline)
+    deadline: Option<SyncDeadline>,
+    discover: impl FnOnce(Option<&SyncDeadline>) -> Result<Vec<AntigravityConnection>>,
+) -> SyncAntigravityResult {
+    let discovered = discover(deadline.as_ref());
+    if explicit && deadline.is_some_and(|d| d.is_expired()) {
+        // No work has been exported yet. The existing manifest is the checkpoint,
+        // even if we only discovered a subset of the running servers.
+        return SyncAntigravityResult {
+            synced: true,
+            ..Default::default()
+        };
+    }
+    match discovered {
+        Ok(connections) => {
+            sync_antigravity_cache_with_connections_and_deadline(&connections, explicit, deadline)
+        }
+        Err(err) => SyncAntigravityResult {
+            error: Some(err.to_string()),
+            ..Default::default()
+        },
+    }
 }
 
 fn sync_antigravity_cache_impl_with_deadline(
@@ -565,10 +617,22 @@ fn sync_antigravity_cache_impl_with_deadline(
         deadline: deadline.as_ref(),
         ..SyncRpc::default()
     };
+    let explicit_budget = explicit && deadline.is_some();
+    let is_explicit_budget_expiry = |err: &anyhow::Error| -> bool {
+        explicit_budget
+            && (is_deadline_expired_error(err)
+                || (deadline.is_some_and(|d| d.is_expired()) && is_rpc_timeout_error(err)))
+    };
     let (summaries, list_errors) = list_trajectory_summaries_with_errors(connections, &mut rpc);
-    outcome.failed_sessions += list_errors.len();
-    if let Some(err) = list_errors.into_iter().next() {
-        outcome.partial_error = Some(err);
+    for err in list_errors {
+        if is_explicit_budget_expiry(&err) {
+            outcome.budget_exhausted = true;
+        } else {
+            outcome.failed_sessions += 1;
+            if outcome.partial_error.is_none() {
+                outcome.partial_error = Some(err);
+            }
+        }
     }
     let filesystem_candidates = scan_filesystem_session_candidates()?;
     let export_candidates = merge_export_candidates(&manifest, &summaries, &filesystem_candidates);
@@ -596,123 +660,234 @@ fn sync_antigravity_cache_impl_with_deadline(
             })
             .collect(),
         sessions: Vec::new(),
+        last_attempted_ms: manifest.last_attempted_ms.clone(),
+    };
+
+    let mut attempt_clock_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1)
+        .max(1);
+    let mut record_attempt = |session_id: &str, map: &mut BTreeMap<String, u64>| {
+        // Strictly monotonic within a sync pass so even sub-millisecond
+        // attempts preserve FIFO rotation order across budgeted passes.
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(attempt_clock_ms);
+        attempt_clock_ms = attempt_clock_ms.saturating_add(1).max(now_ms);
+        map.insert(session_id.to_string(), attempt_clock_ms);
     };
 
     // One budget for the whole sync: the enrichment RPCs it bounds all run
     // under the exclusive cache lock acquired above.
     let mut enrichment = TrajectoryEnrichmentBudget::new();
+    let mut visited_session_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
 
-    for candidate in &export_candidates {
-        let previous = previous_sessions
-            .get(candidate.session_id.as_str())
-            .copied();
-        let summary = find_summary_for_candidate(&summaries, &candidate.session_id);
-        if let Some(summary) = summary {
-            let desktop_database = desktop_dir
-                .as_deref()
-                .and_then(|dir| desktop_database_path(dir, summary));
-            let stamp = desktop_database.as_deref().and_then(desktop_database_stamp);
-            if let (Some(previous), Some(database), Some(stamp)) =
-                (previous, &desktop_database, &stamp)
-            {
-                if can_reuse_desktop_export(previous, summary, stamp)
-                    && desktop_database_stamp(database).as_ref() == Some(stamp)
-                {
-                    next_manifest.sessions.push(previous.clone());
-                    outcome.retained_sessions += 1;
-                    continue;
-                }
-            }
-            match fetch_session_artifact(summary, connections, &mut enrichment, &mut rpc) {
-                Ok(Some(artifact)) => {
-                    let path = write_session_artifact(
-                        &summary.session_id,
-                        &artifact.contents,
-                        artifact.uses_file_mtime,
-                    )?;
-                    let relative_path = to_relative_artifact_path(&path)?;
-                    let desktop_rpc_cache = if artifact.can_reuse_rpc {
-                        stamp
-                            .filter(|stamp| {
-                                desktop_database
-                                    .as_deref()
-                                    .and_then(desktop_database_stamp)
-                                    .as_ref()
-                                    == Some(stamp)
-                            })
-                            .map(|database| DesktopRpcCache {
-                                database,
-                                fetched_at: SystemTime::now(),
-                            })
-                    } else {
-                        None
-                    };
-
-                    next_manifest.sessions.push(ManifestSessionEntry {
-                        session_id: summary.session_id.clone(),
-                        artifact_path: relative_path,
-                        last_modified_ms: artifact.last_modified_ms,
-                        step_count: artifact.step_count,
-                        connection_fingerprint: summary.connection_fingerprint.clone(),
-                        artifact_hash: artifact.artifact_hash,
-                        desktop_rpc_cache,
-                    });
-                    outcome.synced_sessions += 1;
-                    continue;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    outcome.failed_sessions += 1;
-                    if outcome.partial_error.is_none() {
-                        outcome.partial_error = Some(err);
-                    }
-                }
-            }
-        } else {
-            match fetch_historical_session_artifact(
-                &candidate.session_id,
-                connections,
-                candidate,
-                &mut enrichment,
-                &mut rpc,
+    let carry_forward_deferred = |candidates: &[SessionCandidate],
+                                  next_manifest: &mut AntigravityManifest,
+                                  outcome: &mut SyncCacheOutcome| {
+        for deferred in candidates {
+            outcome.deferred_sessions += 1;
+            if let Some(previous) = previous_sessions.get(deferred.session_id.as_str()).copied() {
+                next_manifest.sessions.push(previous.clone());
+                outcome.retained_sessions += 1;
+            } else if let Some(preserved) = cached_manifest_session_entry(
+                &deferred.session_id,
+                deferred.last_modified_ms,
+                find_summary_for_candidate(&summaries, &deferred.session_id)
+                    .map(|summary| summary.connection_fingerprint.as_str())
+                    .or_else(|| {
+                        connections
+                            .first()
+                            .map(|connection| connection.fingerprint.as_str())
+                    })
+                    .unwrap_or_default(),
             ) {
-                Ok(Some(entry)) => {
-                    next_manifest.sessions.push(entry);
-                    outcome.synced_sessions += 1;
-                    continue;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    outcome.failed_sessions += 1;
-                    if outcome.partial_error.is_none() {
-                        outcome.partial_error = Some(err);
-                    }
-                }
+                next_manifest.sessions.push(preserved);
+                outcome.retained_sessions += 1;
             }
         }
+    };
 
-        if let Some(previous) = previous {
-            // Keep the last export, but retry RPC next time even if its
-            // summary and database stamp still match.
-            next_manifest.sessions.push(ManifestSessionEntry {
-                desktop_rpc_cache: None,
-                ..previous.clone()
-            });
-            outcome.retained_sessions += 1;
-        } else if let Some(preserved) = cached_manifest_session_entry(
-            &candidate.session_id,
-            candidate.last_modified_ms,
-            summary
-                .map(|summary| summary.connection_fingerprint.as_str())
-                .or_else(|| {
-                    connections
-                        .first()
-                        .map(|connection| connection.fingerprint.as_str())
-                })
-                .unwrap_or_default(),
-        ) {
-            next_manifest.sessions.push(preserved);
-            outcome.retained_sessions += 1;
+    if outcome.budget_exhausted {
+        carry_forward_deferred(&export_candidates, &mut next_manifest, &mut outcome);
+    } else {
+        for (idx, candidate) in export_candidates.iter().enumerate() {
+            let previous = previous_sessions
+                .get(candidate.session_id.as_str())
+                .copied();
+            let summary = find_summary_for_candidate(&summaries, &candidate.session_id);
+            if let Some(summary) = summary {
+                let desktop_database = desktop_dir
+                    .as_deref()
+                    .and_then(|dir| desktop_database_path(dir, summary));
+                let stamp = desktop_database.as_deref().and_then(desktop_database_stamp);
+                if let (Some(previous), Some(database), Some(stamp)) =
+                    (previous, &desktop_database, &stamp)
+                {
+                    if can_reuse_desktop_export(previous, summary, stamp)
+                        && desktop_database_stamp(database).as_ref() == Some(stamp)
+                    {
+                        visited_session_ids.insert(candidate.session_id.clone());
+                        next_manifest.sessions.push(previous.clone());
+                        outcome.retained_sessions += 1;
+                        continue;
+                    }
+                }
+                if explicit_budget && deadline.is_some_and(|d| d.is_expired()) {
+                    outcome.budget_exhausted = true;
+                    carry_forward_deferred(
+                        &export_candidates[idx..],
+                        &mut next_manifest,
+                        &mut outcome,
+                    );
+                    break;
+                }
+                record_attempt(&candidate.session_id, &mut next_manifest.last_attempted_ms);
+                match fetch_session_artifact(summary, connections, &mut enrichment, &mut rpc) {
+                    Ok(Some(artifact)) => {
+                        visited_session_ids.insert(candidate.session_id.clone());
+                        let path = write_session_artifact(
+                            &summary.session_id,
+                            &artifact.contents,
+                            artifact.uses_file_mtime,
+                            artifact.last_modified_ms,
+                        )?;
+                        let relative_path = to_relative_artifact_path(&path)?;
+                        let desktop_rpc_cache = if artifact.can_reuse_rpc {
+                            stamp
+                                .filter(|stamp| {
+                                    desktop_database
+                                        .as_deref()
+                                        .and_then(desktop_database_stamp)
+                                        .as_ref()
+                                        == Some(stamp)
+                                })
+                                .map(|database| DesktopRpcCache {
+                                    database,
+                                    fetched_at: SystemTime::now(),
+                                })
+                        } else {
+                            None
+                        };
+
+                        next_manifest.sessions.push(ManifestSessionEntry {
+                            session_id: summary.session_id.clone(),
+                            artifact_path: relative_path,
+                            last_modified_ms: artifact.last_modified_ms,
+                            step_count: artifact.step_count,
+                            connection_fingerprint: summary.connection_fingerprint.clone(),
+                            artifact_hash: artifact.artifact_hash,
+                            desktop_rpc_cache,
+                            historical_rpc_reusable: false,
+                        });
+                        outcome.synced_sessions += 1;
+                        continue;
+                    }
+                    Ok(None) => {
+                        visited_session_ids.insert(candidate.session_id.clone());
+                    }
+                    Err(err) => {
+                        if is_explicit_budget_expiry(&err) {
+                            outcome.budget_exhausted = true;
+                            carry_forward_deferred(
+                                &export_candidates[idx..],
+                                &mut next_manifest,
+                                &mut outcome,
+                            );
+                            break;
+                        }
+                        visited_session_ids.insert(candidate.session_id.clone());
+                        outcome.failed_sessions += 1;
+                        if outcome.partial_error.is_none() {
+                            outcome.partial_error = Some(err);
+                        }
+                    }
+                }
+            } else {
+                if let Some(previous) = previous {
+                    if previous.historical_rpc_reusable
+                        && candidate.last_modified_ms.is_some_and(|ms| ms > 0)
+                        && previous.last_modified_ms == candidate.last_modified_ms
+                        && stored_artifact_matches_hash(previous)
+                    {
+                        visited_session_ids.insert(candidate.session_id.clone());
+                        next_manifest.sessions.push(previous.clone());
+                        outcome.retained_sessions += 1;
+                        continue;
+                    }
+                }
+                if explicit_budget && deadline.is_some_and(|d| d.is_expired()) {
+                    outcome.budget_exhausted = true;
+                    carry_forward_deferred(
+                        &export_candidates[idx..],
+                        &mut next_manifest,
+                        &mut outcome,
+                    );
+                    break;
+                }
+                record_attempt(&candidate.session_id, &mut next_manifest.last_attempted_ms);
+                match fetch_historical_session_artifact(
+                    &candidate.session_id,
+                    connections,
+                    candidate,
+                    &mut enrichment,
+                    &mut rpc,
+                ) {
+                    Ok(Some(entry)) => {
+                        visited_session_ids.insert(candidate.session_id.clone());
+                        next_manifest.sessions.push(entry);
+                        outcome.synced_sessions += 1;
+                        continue;
+                    }
+                    Ok(None) => {
+                        visited_session_ids.insert(candidate.session_id.clone());
+                    }
+                    Err(err) => {
+                        if is_explicit_budget_expiry(&err) {
+                            outcome.budget_exhausted = true;
+                            carry_forward_deferred(
+                                &export_candidates[idx..],
+                                &mut next_manifest,
+                                &mut outcome,
+                            );
+                            break;
+                        }
+                        visited_session_ids.insert(candidate.session_id.clone());
+                        outcome.failed_sessions += 1;
+                        if outcome.partial_error.is_none() {
+                            outcome.partial_error = Some(err);
+                        }
+                    }
+                }
+            }
+
+            if let Some(previous) = previous {
+                // Keep the last export, but retry RPC next time even if its
+                // summary and database stamp still match.
+                next_manifest.sessions.push(ManifestSessionEntry {
+                    desktop_rpc_cache: None,
+                    historical_rpc_reusable: false,
+                    ..previous.clone()
+                });
+                outcome.retained_sessions += 1;
+            } else if let Some(preserved) = cached_manifest_session_entry(
+                &candidate.session_id,
+                candidate.last_modified_ms,
+                summary
+                    .map(|summary| summary.connection_fingerprint.as_str())
+                    .or_else(|| {
+                        connections
+                            .first()
+                            .map(|connection| connection.fingerprint.as_str())
+                    })
+                    .unwrap_or_default(),
+            ) {
+                next_manifest.sessions.push(preserved);
+                outcome.retained_sessions += 1;
+            }
         }
     }
 
@@ -722,8 +897,25 @@ fn sync_antigravity_cache_impl_with_deadline(
     next_manifest
         .sessions
         .dedup_by(|left, right| left.session_id == right.session_id);
+    if !outcome.budget_exhausted {
+        let live_candidate_ids: std::collections::HashSet<&str> = export_candidates
+            .iter()
+            .map(|candidate| candidate.session_id.as_str())
+            .collect();
+        next_manifest
+            .last_attempted_ms
+            .retain(|session_id, _| live_candidate_ids.contains(session_id.as_str()));
+    }
     save_antigravity_manifest(&next_manifest)?;
-    cleanup_stale_session_artifacts(&manifest, &next_manifest)?;
+    if !outcome.budget_exhausted {
+        cleanup_stale_session_artifacts(&manifest, &next_manifest)?;
+    } else if !visited_session_ids.is_empty() {
+        cleanup_stale_session_artifacts_for_visited(
+            &manifest,
+            &next_manifest,
+            &visited_session_ids,
+        )?;
+    }
 
     let count = next_manifest.sessions.len();
 
@@ -761,18 +953,51 @@ fn sync_antigravity_cache_impl_with_deadline(
             "  {}",
             format!("cached sessions after sync: {}", count).bright_black()
         );
+        if outcome.budget_exhausted {
+            println!(
+                "  {}",
+                format!(
+                    "budget reached: {} synced, {} retained, {} deferred (manifest checkpointed)",
+                    outcome.synced_sessions, outcome.retained_sessions, outcome.deferred_sessions
+                )
+                .bright_black()
+            );
+        }
         println!();
     }
 
     Ok(outcome)
 }
 
-pub fn run_antigravity_sync() -> Result<()> {
-    let result = sync_antigravity_cache(true);
+fn is_deadline_expired_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.is::<SyncDeadlineExpiredError>())
+}
+
+fn is_rpc_timeout_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if cause.is::<SyncDeadlineExpiredError>() {
+            return true;
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io_err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            );
+        }
+        let message = cause.to_string().to_ascii_lowercase();
+        message.contains("timed out") || message.contains("timeout")
+    })
+}
+
+pub fn run_antigravity_sync(budget_ms: Option<u64>) -> Result<()> {
+    let result = sync_antigravity_cache_with_budget(true, budget_ms);
     if let Some(err) = result.error {
         anyhow::bail!("{err}");
     }
-    if result.connections == 0 {
+    if result.connections == 0 && result.synced {
+        println!("Antigravity sync budget reached during discovery. Cache unchanged.");
+    } else if result.connections == 0 {
         println!(
             "No Antigravity language-server connections detected. Desktop usage was not synced."
         );
@@ -972,6 +1197,15 @@ impl CacheOperationLockGuard {
     }
 }
 
+impl Drop for CacheOperationLockGuard {
+    fn drop(&mut self) {
+        // Explicitly release the OS lock before closing the descriptor. On
+        // Unix, `close()` alone leaves an `flock` held while a concurrently
+        // forked child still shares the open file description before `exec`.
+        let _ = self._file.unlock();
+    }
+}
+
 impl SyncLockGuard {
     /// Take exclusive ownership of the Antigravity sync for as long as the
     /// returned guard lives.
@@ -1139,6 +1373,7 @@ impl Drop for SyncLockGuard {
         if std::fs::read_to_string(&self.path).ok().as_deref() == Some(&self.record) {
             let _ = fs::remove_file(&self.path);
         }
+        let _ = self._os_file.unlock();
     }
 }
 
@@ -1222,24 +1457,26 @@ fn write_session_artifact(
     session_id: &str,
     contents: &str,
     uses_file_mtime: bool,
+    last_modified_ms: Option<i64>,
 ) -> Result<PathBuf> {
     let file_name = session_artifact_file_stem(session_id);
     let path = get_antigravity_sessions_dir()?.join(format!("{}.jsonl", file_name));
     // Verify the artifact itself so a missing or corrupted cache is repaired
-    // even when the manifest still describes the expected content.
-    // The reader dates usage with no timestamp from the file mtime. Preserve
-    // that fallback on a successful sync without rewriting the payload.
-    if cached_artifact_matches(&path, contents.as_bytes()).unwrap_or(false)
-        && (!uses_file_mtime
-            || fs::File::options()
-                .write(true)
-                .open(&path)
-                .and_then(|file| file.set_modified(SystemTime::now()))
-                .is_ok())
-    {
+    // even when the manifest still describes the expected content. Never bump
+    // mtime on an unchanged artifact: untimestamped usage falls back to file
+    // mtime, so touching it would shift historical usage into today.
+    if cached_artifact_matches(&path, contents.as_bytes()).unwrap_or(false) {
         return Ok(path);
     }
-    atomic_write_file(&path, contents)?;
+    let target_mtime = if uses_file_mtime {
+        last_modified_ms
+            .filter(|&ms| ms > 0)
+            .map(|ms| UNIX_EPOCH + Duration::from_millis(ms as u64))
+            .or_else(|| fs::metadata(&path).and_then(|meta| meta.modified()).ok())
+    } else {
+        None
+    };
+    atomic_write_file_with_mtime(&path, contents, target_mtime)?;
     Ok(path)
 }
 
@@ -1315,10 +1552,6 @@ fn can_reuse_desktop_export(
         return false;
     };
     cached.database == *database
-        && SystemTime::now()
-            .duration_since(cached.fetched_at)
-            .is_ok_and(|elapsed| elapsed < DESKTOP_RPC_RECHECK_INTERVAL)
-        && previous.connection_fingerprint == summary.connection_fingerprint
         && previous.last_modified_ms == summary.last_modified_ms
         && previous.step_count == summary.step_count
         && stored_artifact_matches_hash(previous)
@@ -1570,10 +1803,19 @@ fn cached_manifest_session_entry(
         connection_fingerprint: connection_fingerprint.to_string(),
         artifact_hash,
         desktop_rpc_cache: None,
+        historical_rpc_reusable: false,
     })
 }
 
 fn atomic_write_file(path: &Path, contents: &str) -> Result<()> {
+    atomic_write_file_with_mtime(path, contents, None)
+}
+
+fn atomic_write_file_with_mtime(
+    path: &Path,
+    contents: &str,
+    mtime: Option<SystemTime>,
+) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Invalid cache path"))?;
@@ -1602,11 +1844,20 @@ fn atomic_write_file(path: &Path, contents: &str) -> Result<()> {
             .mode(0o600)
             .open(&temp_path)?;
         file.write_all(contents.as_bytes())?;
+        if let Some(target_time) = mtime {
+            let _ = file.set_modified(target_time);
+        }
     }
 
     #[cfg(not(unix))]
     {
         fs::write(&temp_path, contents)?;
+        if let Some(target_time) = mtime {
+            let _ = fs::File::options()
+                .write(true)
+                .open(&temp_path)
+                .and_then(|file| file.set_modified(target_time));
+        }
     }
 
     if let Err(err) = tokscale_core::fs_atomic::replace_file(&temp_path, path) {
@@ -1631,16 +1882,26 @@ fn bool_label(value: bool) -> &'static str {
 }
 
 pub fn detect_antigravity_connections() -> Result<Vec<AntigravityConnection>> {
-    connections_from_candidates(detect_process_candidates(true)?, true)
+    detect_antigravity_connections_with_deadline(None)
+}
+
+fn detect_antigravity_connections_with_deadline(
+    deadline: Option<&SyncDeadline>,
+) -> Result<Vec<AntigravityConnection>> {
+    if deadline.is_some_and(SyncDeadline::is_expired) {
+        return Err(SyncDeadlineExpiredError.into());
+    }
+    connections_from_candidates(detect_process_candidates(true, deadline)?, true, deadline)
 }
 
 pub(crate) fn detect_legacy_antigravity_connections() -> Result<Vec<AntigravityConnection>> {
-    connections_from_candidates(detect_process_candidates(false)?, false)
+    connections_from_candidates(detect_process_candidates(false, None)?, false, None)
 }
 
 fn connections_from_candidates(
     candidates: Vec<ProcessCandidate>,
     include_desktop_descriptors: bool,
+    deadline: Option<&SyncDeadline>,
 ) -> Result<Vec<AntigravityConnection>> {
     let mut connections = Vec::new();
 
@@ -1649,7 +1910,8 @@ fn connections_from_candidates(
         if !include_desktop_descriptors && candidate.daemon_port.is_some() {
             continue;
         }
-        let listeners = find_listening_ports(candidate.pid, candidate.daemon_port.is_some())?;
+        let listeners =
+            find_listening_ports(candidate.pid, candidate.daemon_port.is_some(), deadline)?;
         let ports = candidate_probe_ports(&candidate, listeners);
         for port in ports {
             let connection = AntigravityConnection {
@@ -1665,12 +1927,12 @@ fn connections_from_candidates(
                     &connection,
                     "Heartbeat",
                     &body,
-                    DEFAULT_RPC_TIMEOUT,
+                    rpc_timeout_for_deadline(deadline)?,
                     MAX_IDENTITY_PROBE_BYTES,
                 )
                 .is_ok_and(|response| heartbeat_value_looks_well_formed(&response))
             } else {
-                probe_heartbeat(candidate.pid, port, &candidate.csrf_token)
+                probe_heartbeat(candidate.pid, port, &candidate.csrf_token, deadline)?
             };
             if reachable {
                 connections.push(connection);
@@ -1706,7 +1968,10 @@ fn candidate_probe_ports(candidate: &ProcessCandidate, mut ports: Vec<u16>) -> V
     ports
 }
 
-fn detect_process_candidates(include_desktop_descriptors: bool) -> Result<Vec<ProcessCandidate>> {
+fn detect_process_candidates(
+    include_desktop_descriptors: bool,
+    deadline: Option<&SyncDeadline>,
+) -> Result<Vec<ProcessCandidate>> {
     let desktop_hubs = if include_desktop_descriptors {
         home_dir()
             .map(|home| read_desktop_hubs(&home.join(".gemini/antigravity/daemon")))
@@ -1716,20 +1981,21 @@ fn detect_process_candidates(include_desktop_descriptors: bool) -> Result<Vec<Pr
     };
     #[cfg(target_os = "windows")]
     {
-        detect_windows_process_candidates(&desktop_hubs)
+        detect_windows_process_candidates(&desktop_hubs, deadline)
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        detect_unix_process_candidates(&desktop_hubs)
+        detect_unix_process_candidates(&desktop_hubs, deadline)
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 fn detect_unix_process_candidates(
     desktop_hubs: &HashMap<u32, DesktopHub>,
+    deadline: Option<&SyncDeadline>,
 ) -> Result<Vec<ProcessCandidate>> {
-    let output = run_command("ps", &["-ww", "-eo", "pid,ppid,args"])?;
+    let output = run_command("ps", &["-ww", "-eo", "pid,ppid,args"], deadline)?;
     let mut candidates = Vec::new();
 
     for line in output.lines() {
@@ -1763,7 +2029,7 @@ fn detect_unix_process_candidates(
         // against a generic `language_server` binary). Default to true on
         // platforms where exe-path lookup is unavailable so detection does
         // not regress.
-        let exe_ok = process_executable_path(pid)
+        let exe_ok = process_executable_path(pid, deadline)
             .map(|path| {
                 let lower = path.to_string_lossy().to_lowercase();
                 lower.contains("antigravity") || is_language_server_text(&lower)
@@ -1793,9 +2059,10 @@ fn detect_unix_process_candidates(
 #[cfg(target_os = "windows")]
 fn detect_windows_process_candidates(
     desktop_hubs: &HashMap<u32, DesktopHub>,
+    deadline: Option<&SyncDeadline>,
 ) -> Result<Vec<ProcessCandidate>> {
     let script = "$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress";
-    let output = run_windows_powershell(script)?;
+    let output = run_windows_powershell(script, deadline)?;
     if output.trim().is_empty() {
         anyhow::bail!(
             "Windows process discovery returned no data; cannot discover Antigravity language servers"
@@ -1901,7 +2168,7 @@ fn is_antigravity_process(command: &str) -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn process_executable_path(pid: u32) -> Option<PathBuf> {
+fn process_executable_path(pid: u32, _deadline: Option<&SyncDeadline>) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let link = format!("/proc/{pid}/exe");
@@ -1910,7 +2177,7 @@ fn process_executable_path(pid: u32) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let pid_str = pid.to_string();
-        let output = run_command("lsof", &["-p", &pid_str, "-Fn"]).ok()?;
+        let output = run_command("lsof", &["-p", &pid_str, "-Fn"], _deadline).ok()?;
         for line in output.lines() {
             if let Some(rest) = line.strip_prefix('n') {
                 if rest.contains(".app/Contents/MacOS/") {
@@ -2019,20 +2286,28 @@ fn extract_flag_value(command: &str, flag: &str) -> Option<String> {
         .map(|value| value.trim().to_string())
 }
 
-fn find_listening_ports(pid: u32, ipv4_loopback_only: bool) -> Result<Vec<u16>> {
+fn find_listening_ports(
+    pid: u32,
+    ipv4_loopback_only: bool,
+    deadline: Option<&SyncDeadline>,
+) -> Result<Vec<u16>> {
     #[cfg(target_os = "windows")]
     {
-        find_windows_listening_ports(pid, ipv4_loopback_only)
+        find_windows_listening_ports(pid, ipv4_loopback_only, deadline)
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        find_unix_listening_ports(pid, ipv4_loopback_only)
+        find_unix_listening_ports(pid, ipv4_loopback_only, deadline)
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn find_unix_listening_ports(pid: u32, ipv4_loopback_only: bool) -> Result<Vec<u16>> {
+fn find_unix_listening_ports(
+    pid: u32,
+    ipv4_loopback_only: bool,
+    deadline: Option<&SyncDeadline>,
+) -> Result<Vec<u16>> {
     let pid_str = pid.to_string();
     if ipv4_loopback_only {
         return run_port_query_with_parser(
@@ -2040,16 +2315,18 @@ fn find_unix_listening_ports(pid: u32, ipv4_loopback_only: bool) -> Result<Vec<u
             "lsof",
             &["-nP", "-a", "-p", &pid_str, "-i4TCP", "-sTCP:LISTEN", "-Fn"],
             parse_ipv4_loopback_lsof_ports,
+            deadline,
         );
     }
     let mut ports = run_port_query(
         "lsof",
         "lsof",
         &["-Pan", "-p", &pid_str, "-iTCP", "-sTCP:LISTEN"],
+        deadline,
     )?;
 
     if ports.is_empty() {
-        ports = run_port_query("lsof", "lsof", &["-Pan", "-p", &pid_str, "-i"])?;
+        ports = run_port_query("lsof", "lsof", &["-Pan", "-p", &pid_str, "-i"], deadline)?;
     }
 
     ports.sort_unstable();
@@ -2058,8 +2335,12 @@ fn find_unix_listening_ports(pid: u32, ipv4_loopback_only: bool) -> Result<Vec<u
 }
 
 #[cfg(target_os = "windows")]
-fn find_windows_listening_ports(pid: u32, ipv4_loopback_only: bool) -> Result<Vec<u16>> {
-    let output = run_command_required("netstat", &["-ano", "-p", "TCP"])
+fn find_windows_listening_ports(
+    pid: u32,
+    ipv4_loopback_only: bool,
+    deadline: Option<&SyncDeadline>,
+) -> Result<Vec<u16>> {
+    let output = run_command_required("netstat", &["-ano", "-p", "TCP"], deadline)
         .context("Failed to discover Windows TCP listeners with netstat")?;
     Ok(parse_windows_netstat_ports(
         &output,
@@ -2104,8 +2385,13 @@ fn parse_port_from_windows_address(address: &str) -> Option<u16> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn run_port_query(program: &str, warning_label: &str, args: &[&str]) -> Result<Vec<u16>> {
-    run_port_query_with_parser(program, warning_label, args, parse_ports)
+fn run_port_query(
+    program: &str,
+    warning_label: &str,
+    args: &[&str],
+    deadline: Option<&SyncDeadline>,
+) -> Result<Vec<u16>> {
+    run_port_query_with_parser(program, warning_label, args, parse_ports, deadline)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2114,8 +2400,9 @@ fn run_port_query_with_parser(
     warning_label: &str,
     args: &[&str],
     parse: fn(&str) -> Vec<u16>,
+    deadline: Option<&SyncDeadline>,
 ) -> Result<Vec<u16>> {
-    match run_command(program, args) {
+    match run_command(program, args, deadline) {
         Ok(output) => Ok(parse(&output)),
         Err(err) if is_command_not_found(&err) => {
             eprintln!(
@@ -2182,7 +2469,12 @@ fn parse_port_from_line(line: &str) -> Option<u16> {
     None
 }
 
-fn probe_heartbeat(pid: u32, port: u16, csrf_token: &str) -> bool {
+fn probe_heartbeat(
+    pid: u32,
+    port: u16,
+    csrf_token: &str,
+    deadline: Option<&SyncDeadline>,
+) -> Result<bool> {
     // On a new port, a plaintext request makes TLS-only agy listeners log an
     // error in the user's terminal. Reuse a known transport across refreshes.
     let transports = match cached_rpc_transport(pid, port) {
@@ -2191,19 +2483,21 @@ fn probe_heartbeat(pid: u32, port: u16, csrf_token: &str) -> bool {
     };
     for transport in transports {
         let answered = match transport {
-            RpcTransport::Https => probe_https_heartbeat(port, csrf_token),
-            RpcTransport::PlainHttp => probe_plain_http_heartbeat(port, csrf_token),
+            RpcTransport::Https => {
+                probe_https_heartbeat(port, csrf_token, rpc_timeout_for_deadline(deadline)?)
+            }
+            RpcTransport::PlainHttp => probe_plain_http_heartbeat(port, csrf_token, deadline),
         };
         if answered {
             remember_rpc_transport(pid, port, transport);
-            return true;
+            return Ok(true);
         }
     }
 
-    false
+    Ok(false)
 }
 
-fn probe_https_heartbeat(port: u16, csrf_token: &str) -> bool {
+fn probe_https_heartbeat(port: u16, csrf_token: &str, timeout: Duration) -> bool {
     let connection = AntigravityConnection {
         pid: 0,
         port,
@@ -2212,74 +2506,18 @@ fn probe_https_heartbeat(port: u16, csrf_token: &str) -> bool {
         fingerprint: format!("port:{port}"),
     };
     let body = serde_json::json!({ "uuid": "00000000-0000-0000-0000-000000000000" });
-    let Ok(response) = https_rpc_request(&connection, "Heartbeat", &body, DEFAULT_RPC_TIMEOUT)
-    else {
-        return false;
-    };
-    if !heartbeat_value_looks_well_formed(&response) {
-        return false;
-    }
-
-    true
+    https_rpc_request(&connection, "Heartbeat", &body, timeout)
+        .is_ok_and(|response| heartbeat_value_looks_well_formed(&response))
 }
 
-fn probe_plain_http_heartbeat(port: u16, csrf_token: &str) -> bool {
-    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
-        return false;
-    };
-
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-
-    let body = r#"{"uuid":"00000000-0000-0000-0000-000000000000"}"#;
-    let request = format!(
-        "POST /exa.language_server_pb.LanguageServerService/Heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnect-Protocol-Version: 1\r\nX-Codeium-Csrf-Token: {}\r\nConnection: close\r\n\r\n{}",
-        port,
-        body.len(),
-        csrf_token,
-        body
-    );
-
-    if stream.write_all(request.as_bytes()).is_err() {
-        return false;
-    }
-
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    if reader.read_line(&mut status_line).is_err() {
-        return false;
-    }
-
-    let status_ok = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|value| value.parse::<u16>().ok())
-        .is_some_and(|status| status == 200);
-    if !status_ok {
-        return false;
-    }
-
-    loop {
-        let mut header = String::new();
-        if reader.read_line(&mut header).is_err() {
-            return false;
-        }
-        if header.trim().is_empty() {
-            break;
-        }
-    }
-
-    let mut buffer = String::new();
-    let _ = reader
-        .by_ref()
-        .take(MAX_IDENTITY_PROBE_BYTES as u64)
-        .read_to_string(&mut buffer);
-
-    if !heartbeat_response_looks_well_formed(&buffer) {
-        return false;
-    }
-
-    probe_endpoint_identity(port, csrf_token)
+fn probe_plain_http_heartbeat(
+    port: u16,
+    csrf_token: &str,
+    deadline: Option<&SyncDeadline>,
+) -> bool {
+    plain_http_probe_request(port, csrf_token, "Heartbeat", deadline)
+        .is_some_and(|body| heartbeat_response_looks_well_formed(&body))
+        && probe_endpoint_identity(port, csrf_token, deadline)
 }
 
 fn heartbeat_value_looks_well_formed(value: &Value) -> bool {
@@ -2295,12 +2533,12 @@ fn heartbeat_response_looks_well_formed(body: &str) -> bool {
     serde_json::from_str::<Value>(slice).is_ok()
 }
 
-fn probe_endpoint_identity(port: u16, csrf_token: &str) -> bool {
+fn probe_endpoint_identity(port: u16, csrf_token: &str, deadline: Option<&SyncDeadline>) -> bool {
     for method in [
         "GetCascadeTrajectoryGeneratorMetadata",
         "GetAllCascadeTrajectories",
     ] {
-        if let Some(body) = identity_probe_request(port, csrf_token, method) {
+        if let Some(body) = identity_probe_request(port, csrf_token, method, deadline) {
             if response_contains_antigravity_marker(&body) {
                 return true;
             }
@@ -2309,15 +2547,25 @@ fn probe_endpoint_identity(port: u16, csrf_token: &str) -> bool {
     false
 }
 
-fn identity_probe_request(port: u16, csrf_token: &str, method: &str) -> Option<String> {
-    if let Some(body) = plain_http_identity_probe_request(port, csrf_token, method) {
+fn identity_probe_request(
+    port: u16,
+    csrf_token: &str,
+    method: &str,
+    deadline: Option<&SyncDeadline>,
+) -> Option<String> {
+    if let Some(body) = plain_http_probe_request(port, csrf_token, method, deadline) {
         return Some(body);
     }
 
-    https_identity_probe_request(port, csrf_token, method)
+    https_identity_probe_request(port, csrf_token, method, deadline)
 }
 
-fn https_identity_probe_request(port: u16, csrf_token: &str, method: &str) -> Option<String> {
+fn https_identity_probe_request(
+    port: u16,
+    csrf_token: &str,
+    method: &str,
+    deadline: Option<&SyncDeadline>,
+) -> Option<String> {
     let connection = AntigravityConnection {
         pid: 0,
         port,
@@ -2329,18 +2577,36 @@ fn https_identity_probe_request(port: u16, csrf_token: &str, method: &str) -> Op
         &connection,
         method,
         &serde_json::json!({}),
-        DEFAULT_RPC_TIMEOUT,
+        rpc_timeout_for_deadline(deadline).ok()?,
     )
     .ok()?;
     serde_json::to_string(&response).ok()
 }
 
-fn plain_http_identity_probe_request(port: u16, csrf_token: &str, method: &str) -> Option<String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+fn plain_http_probe_request(
+    port: u16,
+    csrf_token: &str,
+    method: &str,
+    deadline: Option<&SyncDeadline>,
+) -> Option<String> {
+    let io_timeout = Duration::from_secs(2);
+    let mut stream = if let Some(deadline) = deadline {
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        TcpStream::connect_timeout(&address, deadline.remaining_timeout().ok()?.min(io_timeout))
+            .ok()?
+    } else {
+        TcpStream::connect(("127.0.0.1", port)).ok()?
+    };
+    let timeout = rpc_timeout_for_deadline(deadline).ok()?.min(io_timeout);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
 
-    let body = r#"{}"#;
+    let heartbeat = method == "Heartbeat";
+    let body = if heartbeat {
+        r#"{"uuid":"00000000-0000-0000-0000-000000000000"}"#
+    } else {
+        "{}"
+    };
     let request = format!(
         "POST /exa.language_server_pb.LanguageServerService/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnect-Protocol-Version: 1\r\nX-Codeium-Csrf-Token: {}\r\nConnection: close\r\n\r\n{}",
         method,
@@ -2355,6 +2621,18 @@ fn plain_http_identity_probe_request(port: u16, csrf_token: &str, method: &str) 
     }
 
     let mut reader = BufReader::new(stream);
+    if let Some(deadline) = deadline {
+        let expires_at = Instant::now() + deadline.remaining_timeout().ok()?.min(io_timeout);
+        read_plain_probe_response(
+            &mut DeadlineTcpReader::new(&mut reader, expires_at),
+            heartbeat,
+        )
+    } else {
+        read_plain_probe_response(&mut reader, heartbeat)
+    }
+}
+
+fn read_plain_probe_response(mut reader: impl BufRead, heartbeat: bool) -> Option<String> {
     let mut status_line = String::new();
     if reader.read_line(&mut status_line).is_err() {
         return None;
@@ -2365,6 +2643,10 @@ fn plain_http_identity_probe_request(port: u16, csrf_token: &str, method: &str) 
         .nth(1)
         .and_then(|value| value.parse::<u16>().ok())
         .is_some_and(|status| status == 200);
+
+    if !status_ok {
+        return None;
+    }
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
@@ -2387,8 +2669,12 @@ fn plain_http_identity_probe_request(port: u16, csrf_token: &str, method: &str) 
         }
     }
 
-    if !status_ok {
-        return None;
+    if heartbeat {
+        let mut buffer = String::new();
+        let _ = reader
+            .take(MAX_IDENTITY_PROBE_BYTES as u64)
+            .read_to_string(&mut buffer);
+        return Some(buffer);
     }
 
     // RFC 7230 §3.3.3: when Transfer-Encoding is present, Content-Length MUST
@@ -2476,8 +2762,8 @@ fn contains_antigravity_marker(value: &Value) -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn run_command(program: &str, args: &[&str]) -> Result<String> {
-    let output = run_command_output(program, args)?;
+fn run_command(program: &str, args: &[&str], deadline: Option<&SyncDeadline>) -> Result<String> {
+    let output = run_command_output(program, args, deadline)?;
 
     if !output.status.success() && output.stdout.is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2499,8 +2785,12 @@ fn run_command(program: &str, args: &[&str]) -> Result<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn run_command_required(program: &str, args: &[&str]) -> Result<String> {
-    let output = run_command_output(program, args)?;
+fn run_command_required(
+    program: &str,
+    args: &[&str],
+    deadline: Option<&SyncDeadline>,
+) -> Result<String> {
+    let output = run_command_output(program, args, deadline)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!(
@@ -2520,7 +2810,7 @@ fn run_command_required(program: &str, args: &[&str]) -> Result<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn run_windows_powershell(script: &str) -> Result<String> {
+fn run_windows_powershell(script: &str, deadline: Option<&SyncDeadline>) -> Result<String> {
     let args = [
         "-NoProfile",
         "-NonInteractive",
@@ -2529,9 +2819,11 @@ fn run_windows_powershell(script: &str) -> Result<String> {
         "-Command",
         script,
     ];
-    match run_command_required("powershell", &args) {
+    match run_command_required("powershell", &args, deadline) {
         Ok(output) => Ok(output),
-        Err(err) if is_command_not_found(&err) => run_command_required("powershell.exe", &args),
+        Err(err) if is_command_not_found(&err) => {
+            run_command_required("powershell.exe", &args, deadline)
+        }
         Err(err) => Err(err),
     }
 }
@@ -2548,7 +2840,19 @@ fn hide_windows_console(cmd: &mut Command) {
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
-fn run_command_output(program: &str, args: &[&str]) -> Result<std::process::Output> {
+fn run_command_output(
+    program: &str,
+    args: &[&str],
+    deadline: Option<&SyncDeadline>,
+) -> Result<std::process::Output> {
+    if let Some(deadline) = deadline {
+        return command_output_before(
+            program,
+            args,
+            deadline.expires_at,
+            "Antigravity discovery timed out",
+        );
+    }
     let mut cmd = Command::new(program);
     cmd.args(args);
     #[cfg(target_os = "windows")]
@@ -2715,12 +3019,75 @@ fn merge_export_candidates(
         );
     }
 
+    let summary_by_id: HashMap<&str, &TrajectorySummary> = summaries
+        .iter()
+        .map(|summary| (summary.session_id.as_str(), summary))
+        .collect();
+    let previous_by_id: HashMap<&str, &ManifestSessionEntry> = manifest
+        .sessions
+        .iter()
+        .map(|entry| (entry.session_id.as_str(), entry))
+        .collect();
+
+    let priority_key = |candidate: &SessionCandidate| {
+        let summary = summary_by_id.get(candidate.session_id.as_str()).copied();
+        let previous = previous_by_id.get(candidate.session_id.as_str()).copied();
+        let attempted_ms = manifest
+            .last_attempted_ms
+            .get(&candidate.session_id)
+            .copied()
+            .unwrap_or(0);
+        // Prioritize active sessions and changed/new listed summaries first.
+        // For background work (unchanged tier-2 summaries and historical
+        // filesystem sessions), unattempted candidates run ahead of previously
+        // attempted/timed-out ones, and previously attempted non-reusable work
+        // rotates FIFO by `last_attempted_ms` so no slow prefix can starve later
+        // sessions across budgeted passes.
+        let tier: u8 = match summary {
+            Some(summary) if !summary.idle => 0,
+            Some(summary)
+                if previous.is_none_or(|entry| {
+                    entry.last_modified_ms != summary.last_modified_ms
+                        || entry.step_count != summary.step_count
+                }) =>
+            {
+                1
+            }
+            Some(_) if attempted_ms == 0 => 2,
+            Some(_) => 4,
+            None if previous
+                .is_none_or(|entry| entry.last_modified_ms != candidate.last_modified_ms) =>
+            {
+                if attempted_ms == 0 {
+                    3
+                } else {
+                    4
+                }
+            }
+            None if previous.is_some_and(|entry| !entry.historical_rpc_reusable) => 4,
+            None => 5,
+        };
+        let attempt_order = if tier == 0 || tier == 5 {
+            0
+        } else {
+            attempted_ms
+        };
+        let summary_modified = summary
+            .and_then(|summary| summary.last_modified_ms)
+            .unwrap_or_default();
+        let candidate_modified = candidate.last_modified_ms.unwrap_or_default();
+        (
+            tier,
+            attempt_order,
+            std::cmp::Reverse(summary_modified),
+            std::cmp::Reverse(candidate_modified),
+        )
+    };
+
     let mut values: Vec<SessionCandidate> = merged.into_values().collect();
     values.sort_by(|left, right| {
-        right
-            .last_modified_ms
-            .unwrap_or_default()
-            .cmp(&left.last_modified_ms.unwrap_or_default())
+        priority_key(left)
+            .cmp(&priority_key(right))
             .then_with(|| left.session_id.cmp(&right.session_id))
     });
     values
@@ -2791,8 +3158,12 @@ fn fetch_historical_session_artifact(
     };
 
     if let Some(artifact) = fetch_session_artifact(&fallback_summary, connections, budget, rpc)? {
-        let path =
-            write_session_artifact(session_id, &artifact.contents, artifact.uses_file_mtime)?;
+        let path = write_session_artifact(
+            session_id,
+            &artifact.contents,
+            artifact.uses_file_mtime,
+            artifact.last_modified_ms,
+        )?;
         return Ok(Some(ManifestSessionEntry {
             session_id: session_id.to_string(),
             artifact_path: to_relative_artifact_path(&path)?,
@@ -2801,6 +3172,7 @@ fn fetch_historical_session_artifact(
             connection_fingerprint: fallback_summary.connection_fingerprint,
             artifact_hash: artifact.artifact_hash,
             desktop_rpc_cache: None,
+            historical_rpc_reusable: artifact.can_reuse_rpc,
         }));
     }
 
@@ -2885,26 +3257,24 @@ fn legacy_rpc_request(
         .with_context(|| format!("HTTPS RPC failed for Antigravity RPC {method}"));
     }
 
-    match open_plain_http_rpc_response(
-        connection,
-        method,
-        body,
-        rpc_timeout_for_deadline(deadline)?,
-    ) {
+    let plain_timeout = rpc_timeout_for_deadline(deadline)?;
+    let expires_at = Instant::now() + plain_timeout;
+    match open_plain_http_rpc_response(connection, method, body, expires_at) {
         Ok((mut reader, status)) => {
             // Once the peer speaks HTTP, neither an application error nor an
             // invalid response body is a reason to resend the RPC over TLS.
             remember_rpc_transport(connection.pid, connection.port, RpcTransport::PlainHttp);
+            let mut deadline_reader = DeadlineTcpReader::new(&mut reader, expires_at);
             if status != 200 {
                 let response_body =
                     if status == 404 && method == "GetCascadeTrajectoryGeneratorMetadata" {
-                        read_plain_http_rpc_body(&mut reader).unwrap_or_default()
+                        read_plain_http_rpc_body(&mut deadline_reader).unwrap_or_default()
                     } else {
                         String::new()
                     };
                 return Err(rpc_status_error(method, status, &response_body, false));
             }
-            let response_body = read_plain_http_rpc_body(&mut reader)?;
+            let response_body = read_plain_http_rpc_body(&mut deadline_reader)?;
             Ok(serde_json::from_str(&response_body)?)
         }
         Err(http_err) => {
@@ -3320,22 +3690,76 @@ pub(crate) async fn read_reqwest_response_with_cap(
 
 const MAX_RPC_HEADER_BYTES: u64 = 32 * 1024;
 
+/// Wraps a buffered `TcpStream` so every underlying socket refill clamps its
+/// read timeout to the remaining wall-clock budget until `expires_at`.
+struct DeadlineTcpReader<'a> {
+    inner: &'a mut BufReader<TcpStream>,
+    expires_at: Instant,
+}
+
+impl<'a> DeadlineTcpReader<'a> {
+    fn new(inner: &'a mut BufReader<TcpStream>, expires_at: Instant) -> Self {
+        Self { inner, expires_at }
+    }
+
+    fn apply_remaining_timeout(&mut self) -> std::io::Result<()> {
+        let remaining = self.expires_at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                SyncDeadlineExpiredError,
+            ));
+        }
+        self.inner.get_mut().set_read_timeout(Some(remaining))
+    }
+}
+
+impl Read for DeadlineTcpReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.inner.buffer().is_empty() {
+            self.apply_remaining_timeout()?;
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl BufRead for DeadlineTcpReader<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.inner.buffer().is_empty() {
+            self.apply_remaining_timeout()?;
+        }
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
+    }
+}
+
 fn open_plain_http_rpc_response(
     connection: &AntigravityConnection,
     method: &str,
     body: &Value,
-    timeout: Duration,
+    expires_at: Instant,
 ) -> Result<(BufReader<TcpStream>, u16)> {
+    let connect_timeout = expires_at.saturating_duration_since(Instant::now());
+    if connect_timeout.is_zero() {
+        return Err(SyncDeadlineExpiredError.into());
+    }
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], connection.port));
-    let mut stream = TcpStream::connect_timeout(&address, timeout).with_context(|| {
+    let mut stream = TcpStream::connect_timeout(&address, connect_timeout).with_context(|| {
         format!(
             "Failed to connect to Antigravity RPC on port {}",
             connection.port
         )
     })?;
 
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout.min(Duration::from_secs(5))))?;
+    let write_timeout = expires_at.saturating_duration_since(Instant::now());
+    if write_timeout.is_zero() {
+        return Err(SyncDeadlineExpiredError.into());
+    }
+    stream.set_read_timeout(Some(write_timeout))?;
+    stream.set_write_timeout(Some(write_timeout.min(Duration::from_secs(5))))?;
 
     let body_text = serde_json::to_string(body)?;
     let request = format!(
@@ -3351,10 +3775,13 @@ fn open_plain_http_rpc_response(
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    reader
-        .by_ref()
-        .take(MAX_RPC_HEADER_BYTES)
-        .read_line(&mut status_line)?;
+    {
+        let mut deadline_reader = DeadlineTcpReader::new(&mut reader, expires_at);
+        deadline_reader
+            .by_ref()
+            .take(MAX_RPC_HEADER_BYTES)
+            .read_line(&mut status_line)?;
+    }
 
     let mut parts = status_line.split_ascii_whitespace();
     if !status_line.ends_with('\n') || !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
@@ -3369,7 +3796,7 @@ fn open_plain_http_rpc_response(
     Ok((reader, status))
 }
 
-fn read_plain_http_rpc_body(reader: &mut BufReader<TcpStream>) -> Result<String> {
+fn read_plain_http_rpc_body(reader: &mut impl BufRead) -> Result<String> {
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
     let mut headers = reader.by_ref().take(MAX_RPC_HEADER_BYTES);
@@ -3460,10 +3887,7 @@ fn owns_connected_peer(
     }
 }
 
-async fn peer_ownership_output(
-    program: &str,
-    args: &[&str],
-) -> std::io::Result<std::process::Output> {
+async fn command_output(program: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args).kill_on_drop(true);
     #[cfg(target_os = "windows")]
@@ -3471,10 +3895,11 @@ async fn peer_ownership_output(
     cmd.output().await
 }
 
-fn peer_ownership_output_before(
+fn command_output_before(
     program: &str,
     args: &[&str],
     expires_at: Instant,
+    timeout_message: &'static str,
 ) -> Result<std::process::Output> {
     // Desktop discovery can run inside the quota provider's Tokio runtime.
     std::thread::scope(|scope| {
@@ -3482,14 +3907,14 @@ fn peer_ownership_output_before(
             .spawn(|| {
                 antigravity_rpc_runtime().block_on(async {
                     let timeout = desktop_rpc_time_remaining(expires_at)?;
-                    tokio::time::timeout(timeout, peer_ownership_output(program, args))
+                    tokio::time::timeout(timeout, command_output(program, args))
                         .await
-                        .context("Antigravity RPC socket ownership check timed out")?
+                        .context(timeout_message)?
                         .with_context(|| format!("Failed to run {program}"))
                 })
             })
             .join()
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("Antigravity RPC ownership worker panicked")))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Antigravity command worker panicked")))
     })
 }
 
@@ -3512,7 +3937,12 @@ fn connect_desktop_rpc(
     let server = stream.peer_addr()?;
     let client = stream.local_addr()?;
     for attempt in 0..2 {
-        let output = peer_ownership_output_before(program, &args, expires_at)?;
+        let output = command_output_before(
+            program,
+            &args,
+            expires_at,
+            "Antigravity RPC socket ownership check timed out",
+        )?;
         if output.status.success()
             && owns_connected_peer(
                 &String::from_utf8_lossy(&output.stdout),
@@ -3545,8 +3975,8 @@ fn exchange_desktop_rpc(
     let remaining = desktop_rpc_time_remaining(expires_at)?;
     stream.set_write_timeout(Some(remaining.min(Duration::from_secs(5))))?;
     stream.write_all(request.as_bytes())?;
-    stream.set_read_timeout(Some(desktop_rpc_time_remaining(expires_at)?))?;
-    read_plain_rpc_message(reader, cap, keep_alive)
+    let mut deadline_reader = DeadlineTcpReader::new(reader, expires_at);
+    read_plain_rpc_message(&mut deadline_reader, cap, keep_alive)
 }
 
 fn rpc_socket_disconnected(err: &anyhow::Error) -> bool {
@@ -3584,6 +4014,7 @@ fn rpc_request_plain_http(
         .into_value(method);
     }
 
+    let expires_at = Instant::now() + timeout;
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], connection.port));
     let mut stream = TcpStream::connect_timeout(&address, timeout).with_context(|| {
         format!(
@@ -3595,7 +4026,9 @@ fn rpc_request_plain_http(
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout.min(Duration::from_secs(5))))?;
     stream.write_all(request.as_bytes())?;
-    read_plain_rpc_response(BufReader::new(stream), method, cap)
+    let mut reader = BufReader::new(stream);
+    let mut deadline_reader = DeadlineTcpReader::new(&mut reader, expires_at);
+    read_plain_rpc_response(&mut deadline_reader, method, cap)
 }
 
 fn plain_rpc_request(
@@ -3717,10 +4150,7 @@ fn read_plain_rpc_message(
     })
 }
 
-fn read_chunked_body_prefix(
-    reader: &mut BufReader<TcpStream>,
-    max_body_bytes: usize,
-) -> Result<String> {
+fn read_chunked_body_prefix(reader: &mut impl BufRead, max_body_bytes: usize) -> Result<String> {
     let mut body = Vec::new();
     while body.len() < max_body_bytes {
         let mut size_line = String::new();
@@ -4227,7 +4657,7 @@ fn try_fetch_session_artifact(
     Ok(Some(SessionArtifact {
         contents,
         uses_file_mtime,
-        can_reuse_rpc: !uses_file_mtime && !enrichment_failed,
+        can_reuse_rpc: !enrichment_failed,
         last_modified_ms: summary.last_modified_ms,
         step_count: summary.step_count,
         artifact_hash,
@@ -4474,6 +4904,35 @@ fn cleanup_stale_session_artifacts(
     previous: &AntigravityManifest,
     next: &AntigravityManifest,
 ) -> Result<()> {
+    cleanup_stale_relative_paths(stale_relative_paths(previous, next), next)
+}
+
+fn cleanup_stale_session_artifacts_for_visited(
+    previous: &AntigravityManifest,
+    next: &AntigravityManifest,
+    visited_session_ids: &std::collections::HashSet<String>,
+) -> Result<()> {
+    let next_paths: std::collections::HashSet<String> = next
+        .sessions
+        .iter()
+        .map(|session| normalize_artifact_path_separators(&session.artifact_path))
+        .collect();
+    let stale: Vec<String> = previous
+        .sessions
+        .iter()
+        .filter(|session| visited_session_ids.contains(&session.session_id))
+        .filter(|session| {
+            !next_paths.contains(&normalize_artifact_path_separators(&session.artifact_path))
+        })
+        .map(|session| session.artifact_path.clone())
+        .collect();
+    cleanup_stale_relative_paths(stale, next)
+}
+
+fn cleanup_stale_relative_paths(
+    stale_paths: Vec<String>,
+    next: &AntigravityManifest,
+) -> Result<()> {
     // Second gate, on the resolved path rather than the text. Cleanup runs
     // after `save_antigravity_manifest`, so a deletion here is unrecoverable
     // and unannounced: the manifest already advertises the artifact. Any future
@@ -4485,7 +4944,7 @@ fn cleanup_stale_session_artifacts(
         .filter_map(|session| resolve_cache_relative_artifact_path(&session.artifact_path).ok())
         .collect();
 
-    for relative_path in stale_relative_paths(previous, next) {
+    for relative_path in stale_paths {
         let resolved = resolve_cache_relative_artifact_path(&relative_path)?;
         if live.contains(&resolved) {
             continue;
@@ -4676,7 +5135,9 @@ mod tests {
                 connection_fingerprint: "pid:1:port:1234".to_string(),
                 artifact_hash: Some("sha256:abc".to_string()),
                 desktop_rpc_cache: None,
+                historical_rpc_reusable: false,
             }],
+            last_attempted_ms: BTreeMap::new(),
         }
     }
 
@@ -5408,6 +5869,7 @@ mod tests {
             "__tokscale_missing_lsof__",
             "lsof",
             &["-Pan", "-p", "1", "-i"],
+            None,
         )
         .unwrap();
 
@@ -5489,6 +5951,7 @@ mod tests {
                 csrf_token: "fixture-token".into(),
             }],
             false,
+            None,
         )
         .unwrap();
 
@@ -5503,10 +5966,11 @@ mod tests {
     #[test]
     fn desktop_ownership_query_obeys_the_request_deadline() {
         let started = Instant::now();
-        let error = peer_ownership_output_before(
+        let error = command_output_before(
             "/bin/sleep",
             &["10"],
             started + Duration::from_millis(500),
+            "Antigravity RPC socket ownership check timed out",
         )
         .unwrap_err();
         assert!(
@@ -5524,7 +5988,8 @@ mod tests {
 
         let pid = std::process::id().to_string();
         let (program, args) = peer_ownership_query(&pid);
-        if run_command_output(program, &args).is_err_and(|error| is_command_not_found(&error)) {
+        if run_command_output(program, &args, None).is_err_and(|error| is_command_not_found(&error))
+        {
             return;
         }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6068,7 +6533,7 @@ mod tests {
         let legacy_path = get_antigravity_cache_dir().unwrap().join(&legacy_relative);
         std::fs::write(&legacy_path, "legacy\n").unwrap();
 
-        let new_path = write_session_artifact("session/one", "new\n", false).unwrap();
+        let new_path = write_session_artifact("session/one", "new\n", false, None).unwrap();
         let new_relative = to_relative_artifact_path(&new_path).unwrap();
 
         let previous = AntigravityManifest {
@@ -6080,6 +6545,7 @@ mod tests {
                 connection_fingerprint: "pid:1:port:1111".to_string(),
                 artifact_hash: None,
                 desktop_rpc_cache: None,
+                historical_rpc_reusable: false,
             }],
             ..AntigravityManifest::default()
         };
@@ -6092,6 +6558,7 @@ mod tests {
                 connection_fingerprint: "pid:1:port:1111".to_string(),
                 artifact_hash: None,
                 desktop_rpc_cache: None,
+                historical_rpc_reusable: false,
             }],
             ..AntigravityManifest::default()
         };
@@ -6126,6 +6593,7 @@ mod tests {
             connection_fingerprint: "pid:1:port:1111".to_string(),
             artifact_hash: None,
             desktop_rpc_cache: None,
+            historical_rpc_reusable: false,
         };
 
         let previous = AntigravityManifest {
@@ -6296,7 +6764,7 @@ mod tests {
         assert_eq!(loaded.sessions.len(), 1);
         assert_eq!(loaded.connections.len(), 1);
 
-        let artifact_path = write_session_artifact("session/one", "{}\n", false).unwrap();
+        let artifact_path = write_session_artifact("session/one", "{}\n", false, None).unwrap();
         assert!(artifact_path.exists());
         assert!(artifact_path
             .file_name()
@@ -6491,15 +6959,15 @@ mod tests {
                 }
             });
 
-            assert!(probe_heartbeat(1, port, "test-token"));
+            assert!(probe_heartbeat(1, port, "test-token", None).unwrap());
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), 0x16);
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
             assert_eq!(cached_rpc_transport(1, port), Some(RpcTransport::PlainHttp));
-            assert!(probe_heartbeat(1, port, "test-token"));
+            assert!(probe_heartbeat(1, port, "test-token", None).unwrap());
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
-            assert!(probe_heartbeat(2, port, "test-token"));
+            assert!(probe_heartbeat(2, port, "test-token", None).unwrap());
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), 0x16);
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
@@ -6737,7 +7205,8 @@ mod tests {
         let pid = std::process::id();
         let pid_arg = pid.to_string();
         let (program, args) = peer_ownership_query(&pid_arg);
-        if run_command_output(program, &args).is_err_and(|error| is_command_not_found(&error)) {
+        if run_command_output(program, &args, None).is_err_and(|error| is_command_not_found(&error))
+        {
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -6890,12 +7359,13 @@ mod tests {
         }
 
         entry.desktop_rpc_cache.as_mut().unwrap().fetched_at = UNIX_EPOCH;
+        entry.connection_fingerprint = "pid:999999:port:1".to_string();
         save_antigravity_manifest(&manifest).unwrap();
-        // An age-expired session rechecks RPC even if every local signal
-        // remains unchanged since the last successful export.
+        // Unchanged idle sessions continue reusing their cached export across
+        // both elapsed wall time (>5 min) and language-server restarts.
         input.store(15, Ordering::SeqCst);
-        sync(1);
-        assert_eq!(usage(), Some(15));
+        sync(0);
+        assert_eq!(usage(), Some(14));
     }
 
     #[test]
@@ -6973,7 +7443,10 @@ mod tests {
             "unchanged sync rewrote a session artifact"
         );
         assert_eq!(fs::read_to_string(&active).unwrap(), initial_usage);
-        assert!(!reused(&undated) && !reused(&undated_link));
+        assert!(
+            reused(&undated) && reused(&undated_link),
+            "unchanged uses_file_mtime artifact must not have its mtime bumped"
+        );
 
         // Token changes still replace the artifact even when the RPC summary
         // and the serialized length remain unchanged.
@@ -7027,7 +7500,7 @@ mod tests {
                 )
                 .unwrap();
                 let contents = format!("{}\n", lines.join("\n"));
-                let path = write_session_artifact(session_id, &contents, false).unwrap();
+                let path = write_session_artifact(session_id, &contents, false, None).unwrap();
                 if session_id.starts_with("deleted-") {
                     cached.push((path.clone(), contents));
                 }
@@ -7039,6 +7512,7 @@ mod tests {
                     connection_fingerprint: String::new(),
                     artifact_hash: None,
                     desktop_rpc_cache: None,
+                    historical_rpc_reusable: false,
                 });
             }
             save_antigravity_manifest(&manifest).unwrap();
@@ -7684,7 +8158,7 @@ mod tests {
         })
         .to_string()
             + "\n";
-        write_session_artifact("null-session", &session_with_null, false).unwrap();
+        write_session_artifact("null-session", &session_with_null, false, None).unwrap();
         assert!(!cached_artifact_has_timestamps("null-session"));
 
         let session_with_ts = serde_json::json!({
@@ -7694,7 +8168,7 @@ mod tests {
         })
         .to_string()
             + "\n";
-        write_session_artifact("ts-session", &session_with_ts, false).unwrap();
+        write_session_artifact("ts-session", &session_with_ts, false, None).unwrap();
         assert!(cached_artifact_has_timestamps("ts-session"));
     }
 
@@ -7802,7 +8276,8 @@ mod tests {
         })
         .to_string()
             + "\n";
-        let session_file = write_session_artifact(session_id, &existing_content, false).unwrap();
+        let session_file =
+            write_session_artifact(session_id, &existing_content, false, None).unwrap();
         assert!(session_file.exists());
         assert!(cached_artifact_has_timestamps(session_id));
 
@@ -7872,7 +8347,7 @@ mod tests {
         })
         .to_string()
             + "\n";
-        write_session_artifact(session_id, &cached_content, false).unwrap();
+        write_session_artifact(session_id, &cached_content, false, None).unwrap();
 
         let metadata = serde_json::json!({
             "generatorMetadata": [{
@@ -7959,8 +8434,13 @@ mod tests {
                 "round {round}: r1 keeps its cached timestamp, r2 keeps its own, no duplicates"
             );
             // `sync` writes the artifact back, so the next round reads this one.
-            write_session_artifact(session_id, &artifact.contents, artifact.uses_file_mtime)
-                .unwrap();
+            write_session_artifact(
+                session_id,
+                &artifact.contents,
+                artifact.uses_file_mtime,
+                artifact.last_modified_ms,
+            )
+            .unwrap();
         }
 
         let seen = seen.lock().unwrap();
@@ -8060,7 +8540,13 @@ mod tests {
         let usage = usage_rows(&artifact);
         assert_eq!(usage.len(), 1, "round 1: {}", artifact.contents);
         assert_eq!(usage[0]["timestamp"], 1700000000000_i64, "round 1");
-        write_session_artifact(session_id, &artifact.contents, artifact.uses_file_mtime).unwrap();
+        write_session_artifact(
+            session_id,
+            &artifact.contents,
+            artifact.uses_file_mtime,
+            artifact.last_modified_ms,
+        )
+        .unwrap();
         assert!(cached_artifact_has_timestamps(session_id));
 
         // Round 2: the trajectory has grown past the cap, so enrichment
@@ -8103,6 +8589,7 @@ mod tests {
             port,
             "abcdef0123456789abcdef0123456789",
             "GetAllCascadeTrajectories",
+            None,
         )
         .unwrap();
 
@@ -8122,6 +8609,7 @@ mod tests {
             content_length_port,
             "abcdef0123456789abcdef0123456789",
             "GetAllCascadeTrajectories",
+            None,
         )
         .unwrap();
         assert_eq!(content_length_response.len(), MAX_IDENTITY_PROBE_BYTES);
@@ -8140,6 +8628,7 @@ mod tests {
             chunked_port,
             "abcdef0123456789abcdef0123456789",
             "GetAllCascadeTrajectories",
+            None,
         )
         .unwrap();
         assert_eq!(chunked_response.len(), MAX_IDENTITY_PROBE_BYTES);
@@ -8159,6 +8648,7 @@ mod tests {
             port,
             "abcdef0123456789abcdef0123456789",
             "GetAllCascadeTrajectories",
+            None,
         )
         .unwrap();
 
@@ -8447,6 +8937,7 @@ mod tests {
     /// paused in that exact interval and holds no OS lock, so new code must
     /// still fail closed rather than unlink its pending inode.
     #[test]
+    #[serial]
     fn sync_lock_guard_refuses_an_empty_legacy_inode_without_an_os_lock() {
         let temp_dir = tempfile::tempdir().unwrap();
         let cache_dir = temp_dir.path();
@@ -8806,6 +9297,55 @@ mod tests {
 
     #[test]
     #[serial]
+    fn explicit_budget_exhausted_during_discovery_preserves_checkpoint() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _guard = TestEnvGuard::redirect_to(temp_dir.path());
+        save_antigravity_manifest(&sample_manifest()).unwrap();
+        let path = get_antigravity_manifest_path().unwrap();
+        let previous = fs::read(&path).unwrap();
+
+        // Process discovery used 24.9s. The first probe gets 100ms and the
+        // fallback must not start after the deadline.
+        static START: OnceLock<Instant> = OnceLock::new();
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        fn clock() -> Instant {
+            let elapsed_ms = match READS.fetch_add(1, Ordering::SeqCst) {
+                0 => 0,
+                1 => 24_900,
+                _ => 25_000,
+            };
+            *START.get_or_init(Instant::now) + Duration::from_millis(elapsed_ms)
+        }
+
+        // Leave the TLS handshake unanswered so only the client timeout can end it.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        remember_rpc_transport(1, port, RpcTransport::Https);
+        let deadline = SyncDeadline::with_clock(Duration::from_secs(25), clock);
+        let started = Instant::now();
+        let result = sync_antigravity_cache_with_discovery(true, Some(deadline), |deadline| {
+            assert!(!probe_heartbeat(1, port, "fixture-token", deadline)?);
+            // A server found before the stall must not start a new export budget.
+            Ok(vec![enrichment_test_connection(port)])
+        });
+        assert!(started.elapsed() < Duration::from_secs(5));
+        listener.set_nonblocking(true).unwrap();
+        let _first = listener.accept().expect("expected a heartbeat");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        assert!(
+            result.synced && !result.partial && result.error.is_none(),
+            "{result:?}"
+        );
+        assert_eq!(result.connections, 0);
+        assert_eq!(fs::read(path).unwrap(), previous);
+    }
+
+    #[test]
+    #[serial]
     fn explicit_sync_without_connections_preserves_the_manifest() {
         let temp_dir = tempfile::tempdir().unwrap();
         let _guard = TestEnvGuard::redirect_to(temp_dir.path());
@@ -8815,6 +9355,7 @@ mod tests {
             synced_at: Some("2026-01-01T00:00:00Z".to_owned()),
             connections: Vec::new(),
             sessions: Vec::new(),
+            last_attempted_ms: BTreeMap::new(),
         })
         .unwrap();
         let path = get_antigravity_manifest_path().unwrap();
@@ -8843,5 +9384,956 @@ mod tests {
         let dummy_file = sessions_dir.join("test-session.jsonl");
         fs::write(&dummy_file, "{\"type\":\"session_meta\"}\n").unwrap();
         assert!(has_antigravity_cache());
+    }
+
+    #[test]
+    #[serial]
+    fn write_session_artifact_sets_summary_mtime_for_new_uses_file_mtime_and_preserves_when_unchanged(
+    ) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _guard = TestEnvGuard::redirect_to(temp_dir.path());
+
+        let historical_ms: i64 = 1_732_406_400_000; // 2024-11-24T00:00:00Z
+        let expected_mtime = UNIX_EPOCH + Duration::from_millis(historical_ms as u64);
+        let contents = "{\"type\":\"usage\",\"timestamp\":null,\"input\":10}\n";
+
+        let path =
+            write_session_artifact("old-undated", contents, true, Some(historical_ms)).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            expected_mtime
+        );
+
+        // Re-writing identical contents must NOT bump mtime to SystemTime::now().
+        let path_again =
+            write_session_artifact("old-undated", contents, true, Some(historical_ms + 999_000))
+                .unwrap();
+        assert_eq!(path_again, path);
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            expected_mtime
+        );
+
+        // Rewriting with new contents updates mtime to the new summary last_modified_ms.
+        let updated_ms = historical_ms + 3_600_000;
+        let updated_contents = "{\"type\":\"usage\",\"timestamp\":null,\"input\":25}\n";
+        write_session_artifact("old-undated", updated_contents, true, Some(updated_ms)).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            UNIX_EPOCH + Duration::from_millis(updated_ms as u64)
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn idle_uses_file_mtime_session_reuses_desktop_export_across_age_and_connection_change() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _guard = TestEnvGuard::redirect_to(temp_dir.path());
+
+        let session_id = "22222222-2222-4222-8222-222222222222";
+        let db_dir = temp_dir.path().join(".gemini/antigravity/conversations");
+        fs::create_dir_all(&db_dir).unwrap();
+        let mut header = [0u8; 100];
+        header[..16].copy_from_slice(b"SQLite format 3\0");
+        fs::write(db_dir.join(format!("{session_id}.db")), header).unwrap();
+
+        let historical_ms: i64 = 1_732_406_400_000;
+        let summaries = serde_json::json!({
+            "cascadeTrajectories": [{
+                "cascadeId": session_id,
+                "lastModifiedTime": historical_ms,
+                "stepCount": 4,
+                "status": "CASCADE_RUN_STATUS_IDLE"
+            }]
+        })
+        .to_string();
+
+        let (port, seen) = serve_rpc_requests(move |method, _| match method {
+            "GetAllCascadeTrajectories" => Some((200, summaries.clone())),
+            "GetCascadeTrajectoryGeneratorMetadata" => Some((200, metadata_needing_enrichment())),
+            "GetCascadeTrajectory" => Some((200, r#"{"trajectory":{"steps":[]}}"#.to_string())),
+            _ => None,
+        });
+        let connection = AntigravityConnection {
+            verify_peer: true,
+            ..enrichment_test_connection(port)
+        };
+        let mut desktop_conn = connection.clone();
+        desktop_conn.verify_peer = true;
+        // Bind to local test port with verify_peer = false? Note: desktop_dir
+        // requires verify_peer = true; test can_reuse_desktop_export directly
+        // AND test full sync with desktop_rpc_cache.
+        let mut budget = TrajectoryEnrichmentBudget::new();
+        let summary = TrajectorySummary {
+            session_id: session_id.to_string(),
+            last_modified_ms: Some(historical_ms),
+            step_count: Some(4),
+            idle: true,
+            connection_fingerprint: format!("pid:100:port:{port}"),
+        };
+        let plain_conn = enrichment_test_connection(port);
+        let artifact =
+            try_fetch_session_artifact(&summary, &plain_conn, &mut budget, &mut SyncRpc::default())
+                .unwrap()
+                .expect("undated session should export");
+        assert!(artifact.uses_file_mtime);
+        assert!(
+            artifact.can_reuse_rpc,
+            "unchanged uses_file_mtime session without enrichment failure must be cacheable"
+        );
+
+        let path = write_session_artifact(
+            session_id,
+            &artifact.contents,
+            artifact.uses_file_mtime,
+            artifact.last_modified_ms,
+        )
+        .unwrap();
+        let stamp = desktop_database_stamp(&db_dir.join(format!("{session_id}.db"))).unwrap();
+        let entry = ManifestSessionEntry {
+            session_id: session_id.to_string(),
+            artifact_path: to_relative_artifact_path(&path).unwrap(),
+            last_modified_ms: artifact.last_modified_ms,
+            step_count: artifact.step_count,
+            connection_fingerprint: "pid:999:port:12345".to_string(),
+            artifact_hash: artifact.artifact_hash,
+            desktop_rpc_cache: Some(DesktopRpcCache {
+                database: stamp.clone(),
+                fetched_at: UNIX_EPOCH,
+            }),
+            historical_rpc_reusable: false,
+        };
+        assert!(
+            can_reuse_desktop_export(&entry, &summary, &stamp),
+            "idle uses_file_mtime session must reuse cache even when fetched_at > 5 min and connection_fingerprint changed"
+        );
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|m| *m == "GetCascadeTrajectory")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn explicit_budget_checkpoints_manifest_without_pruning_unvisited_and_finishes_on_next_pass() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _guard = TestEnvGuard::redirect_to(temp_dir.path());
+
+        // Seed an existing manifest with an older session ("session-old") whose
+        // artifact must NOT be pruned when a budgeted sync stops early.
+        let old_contents = "{\"type\":\"usage\",\"timestamp\":1700000000000,\"input\":7}\n";
+        let old_path = write_session_artifact("session-old", old_contents, false, None).unwrap();
+        let initial_manifest = AntigravityManifest {
+            version: ANTIGRAVITY_MANIFEST_VERSION,
+            synced_at: Some("2026-12-01T00:00:00Z".to_string()),
+            connections: Vec::new(),
+            sessions: vec![ManifestSessionEntry {
+                session_id: "session-old".to_string(),
+                artifact_path: to_relative_artifact_path(&old_path).unwrap(),
+                last_modified_ms: Some(100),
+                step_count: Some(1),
+                connection_fingerprint: "pid:1:port:1".to_string(),
+                artifact_hash: None,
+                desktop_rpc_cache: None,
+                historical_rpc_reusable: false,
+            }],
+            last_attempted_ms: BTreeMap::new(),
+        };
+        save_antigravity_manifest(&initial_manifest).unwrap();
+
+        let summaries = serde_json::json!({
+            "cascadeTrajectories": [
+                {"cascadeId": "session-first", "lastModifiedTime": 300, "stepCount": 2},
+                {"cascadeId": "session-second", "lastModifiedTime": 200, "stepCount": 2},
+                {"cascadeId": "session-old", "lastModifiedTime": 100, "stepCount": 1}
+            ]
+        })
+        .to_string();
+
+        static BUDGET_CLOCK_START: OnceLock<Instant> = OnceLock::new();
+        static BUDGET_CLOCK_ELAPSED_MS: AtomicUsize = AtomicUsize::new(0);
+        fn budget_test_clock() -> Instant {
+            *BUDGET_CLOCK_START.get_or_init(Instant::now)
+                + Duration::from_millis(BUDGET_CLOCK_ELAPSED_MS.load(Ordering::SeqCst) as u64)
+        }
+        BUDGET_CLOCK_ELAPSED_MS.store(0, Ordering::SeqCst);
+
+        let (port, _) = serve_rpc_requests(move |method, body| match method {
+            "GetAllCascadeTrajectories" => Some((200, summaries.clone())),
+            "GetCascadeTrajectoryGeneratorMetadata" => {
+                if body["cascadeId"] == "session-first" {
+                    // Simulate exhausting the 100ms budget right after syncing session-first.
+                    BUDGET_CLOCK_ELAPSED_MS.store(200, Ordering::SeqCst);
+                    Some((200, timestamped_test_metadata(10, 5)))
+                } else {
+                    Some((200, timestamped_test_metadata(20, 5)))
+                }
+            }
+            _ => None,
+        });
+        let connection = enrichment_test_connection(port);
+        let deadline = SyncDeadline::with_clock(Duration::from_millis(100), budget_test_clock);
+
+        let first_pass = sync_antigravity_cache_impl_with_deadline(
+            std::slice::from_ref(&connection),
+            true,
+            Some(deadline),
+        )
+        .unwrap();
+        assert!(first_pass.budget_exhausted);
+        assert!(
+            first_pass.partial_error.is_none(),
+            "explicit budget expiry must exit cleanly without partial_error"
+        );
+        assert_eq!(first_pass.synced_sessions, 1);
+        assert_eq!(first_pass.deferred_sessions, 2);
+        assert!(
+            old_path.exists(),
+            "unvisited artifact must not be pruned on a partial budgeted pass"
+        );
+
+        let checkpointed = load_antigravity_manifest().unwrap();
+        let ids: Vec<&str> = checkpointed
+            .sessions
+            .iter()
+            .map(|entry| entry.session_id.as_str())
+            .collect();
+        assert!(ids.contains(&"session-first"));
+        assert!(ids.contains(&"session-old"));
+
+        // Second pass with no budget completes the remaining sessions cleanly.
+        let second_pass =
+            sync_antigravity_cache_with_connections(std::slice::from_ref(&connection), true);
+        assert!(second_pass.synced && !second_pass.partial);
+        let final_manifest = load_antigravity_manifest().unwrap();
+        assert_eq!(final_manifest.sessions.len(), 3);
+    }
+
+    #[test]
+    fn merge_export_candidates_prioritizes_active_and_changed_summaries_over_brain_mtime_bumps() {
+        let manifest = AntigravityManifest {
+            version: ANTIGRAVITY_MANIFEST_VERSION,
+            synced_at: None,
+            connections: Vec::new(),
+            sessions: vec![
+                ManifestSessionEntry {
+                    session_id: "old-idle-brain-touched".to_string(),
+                    artifact_path: "sessions/old.jsonl".to_string(),
+                    last_modified_ms: Some(1_000),
+                    step_count: Some(50),
+                    connection_fingerprint: "pid:1:port:1".to_string(),
+                    artifact_hash: None,
+                    desktop_rpc_cache: None,
+                    historical_rpc_reusable: false,
+                },
+                ManifestSessionEntry {
+                    session_id: "idle-changed".to_string(),
+                    artifact_path: "sessions/changed.jsonl".to_string(),
+                    last_modified_ms: Some(2_000),
+                    step_count: Some(5),
+                    connection_fingerprint: "pid:1:port:1".to_string(),
+                    artifact_hash: None,
+                    desktop_rpc_cache: None,
+                    historical_rpc_reusable: false,
+                },
+            ],
+            last_attempted_ms: BTreeMap::new(),
+        };
+        let summaries = vec![
+            TrajectorySummary {
+                session_id: "old-idle-brain-touched".to_string(),
+                last_modified_ms: Some(1_000),
+                step_count: Some(50),
+                idle: true,
+                connection_fingerprint: "pid:1:port:1".to_string(),
+            },
+            TrajectorySummary {
+                session_id: "idle-changed".to_string(),
+                last_modified_ms: Some(3_000),
+                step_count: Some(6),
+                idle: true,
+                connection_fingerprint: "pid:1:port:1".to_string(),
+            },
+            TrajectorySummary {
+                session_id: "active-session".to_string(),
+                last_modified_ms: Some(2_500),
+                step_count: Some(3),
+                idle: false,
+                connection_fingerprint: "pid:1:port:1".to_string(),
+            },
+        ];
+        // Simulate Antigravity touching brain/old-idle-brain-touched/.system_generated
+        // at a huge timestamp (9_999_999) well above both active and changed sessions.
+        let filesystem = vec![SessionCandidate {
+            session_id: "old-idle-brain-touched".to_string(),
+            last_modified_ms: Some(9_999_999),
+            artifact_path: None,
+        }];
+
+        let merged = merge_export_candidates(&manifest, &summaries, &filesystem);
+        let ordered_ids: Vec<&str> = merged
+            .iter()
+            .map(|candidate| candidate.session_id.as_str())
+            .collect();
+        assert_eq!(
+            ordered_ids,
+            vec!["active-session", "idle-changed", "old-idle-brain-touched"]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn explicit_budget_classifies_in_flight_rpc_timeout_as_clean_checkpoint() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _guard = TestEnvGuard::redirect_to(temp_dir.path());
+
+        let summaries = serde_json::json!({
+            "cascadeTrajectories": [
+                {"cascadeId": "session-fast", "lastModifiedTime": 300, "stepCount": 1},
+                {"cascadeId": "session-stalled", "lastModifiedTime": 200, "stepCount": 1},
+                {"cascadeId": "session-later", "lastModifiedTime": 100, "stepCount": 1}
+            ]
+        })
+        .to_string();
+
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (port, _) = serve_rpc_requests(move |method, body| match method {
+            "GetAllCascadeTrajectories" => Some((200, summaries.clone())),
+            "GetCascadeTrajectoryGeneratorMetadata" if body["cascadeId"] == "session-fast" => {
+                Some((200, timestamped_test_metadata(10, 5)))
+            }
+            "GetCascadeTrajectoryGeneratorMetadata" if body["cascadeId"] == "session-stalled" => {
+                // Stall until the explicit budget expires so the in-flight transport
+                // returns an I/O timeout (not SyncDeadlineExpiredError).
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                None
+            }
+            _ => None,
+        });
+        remember_rpc_transport(1, port, RpcTransport::PlainHttp);
+        let connection = enrichment_test_connection(port);
+
+        let result = sync_antigravity_cache_with_connections_and_budget(
+            std::slice::from_ref(&connection),
+            true,
+            Some(250),
+        );
+        drop(release_tx);
+
+        assert!(
+            result.synced && !result.partial && result.error.is_none(),
+            "in-flight RPC timeout at explicit budget expiry must checkpoint cleanly without partial_error: {result:?}"
+        );
+        assert_eq!(result.sessions, 1);
+        assert_eq!(result.failed_sessions, 0);
+
+        let checkpointed = load_antigravity_manifest().unwrap();
+        assert_eq!(checkpointed.sessions.len(), 1);
+        assert_eq!(checkpointed.sessions[0].session_id, "session-fast");
+    }
+
+    #[test]
+    #[serial]
+    fn repeated_budgeted_syncs_complete_historical_filesystem_sessions_past_first_prefix() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _guard = TestEnvGuard::redirect_to(temp_dir.path());
+
+        let brain_dir = temp_dir.path().join(".gemini/antigravity/brain");
+        fs::create_dir_all(&brain_dir).unwrap();
+        for (idx, session_id) in ["hist-1", "hist-2", "hist-3"].iter().enumerate() {
+            let dir = brain_dir.join(session_id);
+            fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join("note.txt");
+            fs::write(&marker, "x").unwrap();
+            let ts = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + (3 - idx) as u64 * 100);
+            fs::File::options()
+                .write(true)
+                .open(&marker)
+                .unwrap()
+                .set_modified(ts)
+                .unwrap();
+        }
+
+        // RPC summary list omits all historical filesystem-discovered sessions.
+        let empty_summaries = serde_json::json!({ "cascadeTrajectories": [] }).to_string();
+
+        static HIST_CLOCK_START: OnceLock<Instant> = OnceLock::new();
+        static HIST_CLOCK_ELAPSED_MS: AtomicUsize = AtomicUsize::new(0);
+        fn hist_test_clock() -> Instant {
+            *HIST_CLOCK_START.get_or_init(Instant::now)
+                + Duration::from_millis(HIST_CLOCK_ELAPSED_MS.load(Ordering::SeqCst) as u64)
+        }
+
+        let (port, seen) = serve_rpc_requests(move |method, _| match method {
+            "GetAllCascadeTrajectories" => Some((200, empty_summaries.clone())),
+            "GetCascadeTrajectoryGeneratorMetadata" => {
+                // Exhaust the 100ms budget after each single historical metadata fetch.
+                HIST_CLOCK_ELAPSED_MS.store(200, Ordering::SeqCst);
+                Some((200, timestamped_test_metadata(10, 5)))
+            }
+            _ => None,
+        });
+        let connection = enrichment_test_connection(port);
+
+        // Pass 1: syncs 1 historical session, defers the other 2.
+        HIST_CLOCK_ELAPSED_MS.store(0, Ordering::SeqCst);
+        let pass1 = sync_antigravity_cache_impl_with_deadline(
+            std::slice::from_ref(&connection),
+            true,
+            Some(SyncDeadline::with_clock(
+                Duration::from_millis(100),
+                hist_test_clock,
+            )),
+        )
+        .unwrap();
+        assert!(pass1.budget_exhausted && pass1.partial_error.is_none());
+        assert_eq!(pass1.synced_sessions, 1);
+        assert_eq!(load_antigravity_manifest().unwrap().sessions.len(), 1);
+
+        // Pass 2: skips the already-checkpointed session and advances to the 2nd.
+        HIST_CLOCK_ELAPSED_MS.store(0, Ordering::SeqCst);
+        let pass2 = sync_antigravity_cache_impl_with_deadline(
+            std::slice::from_ref(&connection),
+            true,
+            Some(SyncDeadline::with_clock(
+                Duration::from_millis(100),
+                hist_test_clock,
+            )),
+        )
+        .unwrap();
+        assert!(pass2.budget_exhausted && pass2.partial_error.is_none());
+        assert_eq!(pass2.synced_sessions, 1);
+        assert_eq!(load_antigravity_manifest().unwrap().sessions.len(), 2);
+
+        // Pass 3: advances to the 3rd and finishes all historical sessions.
+        HIST_CLOCK_ELAPSED_MS.store(0, Ordering::SeqCst);
+        let pass3 = sync_antigravity_cache_impl_with_deadline(
+            std::slice::from_ref(&connection),
+            true,
+            Some(SyncDeadline::with_clock(
+                Duration::from_millis(100),
+                hist_test_clock,
+            )),
+        )
+        .unwrap();
+        assert!(!pass3.budget_exhausted && pass3.partial_error.is_none());
+        assert_eq!(pass3.synced_sessions, 1);
+        assert_eq!(pass3.retained_sessions, 2);
+        assert_eq!(load_antigravity_manifest().unwrap().sessions.len(), 3);
+
+        // Pass 4: all 3 unchanged historical sessions reuse cache with 0 metadata RPCs.
+        seen.lock().unwrap().clear();
+        HIST_CLOCK_ELAPSED_MS.store(0, Ordering::SeqCst);
+        let pass4 = sync_antigravity_cache_impl_with_deadline(
+            std::slice::from_ref(&connection),
+            true,
+            Some(SyncDeadline::with_clock(
+                Duration::from_millis(100),
+                hist_test_clock,
+            )),
+        )
+        .unwrap();
+        assert!(!pass4.budget_exhausted && pass4.partial_error.is_none());
+        assert_eq!(pass4.synced_sessions, 0);
+        assert_eq!(pass4.retained_sessions, 3);
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|m| *m == "GetCascadeTrajectoryGeneratorMetadata")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn historical_session_with_failed_enrichment_retries_and_does_not_starve_unvisited() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _guard = TestEnvGuard::redirect_to(temp_dir.path());
+
+        let brain_dir = temp_dir.path().join(".gemini/antigravity/brain");
+        fs::create_dir_all(&brain_dir).unwrap();
+        // `hist-a` has the newer mtime so it runs first; `hist-b` is unvisited until pass 2.
+        // Use timestamps strictly after directory creation so `latest_modified_in_dir`
+        // picks each marker's mtime rather than the parent directory's creation time.
+        let base_time = SystemTime::now();
+        for (session_id, offset_secs) in [("hist-a", 200u64), ("hist-b", 100u64)] {
+            let dir = brain_dir.join(session_id);
+            fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join("note.txt");
+            fs::write(&marker, "x").unwrap();
+            let ts = base_time + Duration::from_secs(offset_secs);
+            fs::File::options()
+                .write(true)
+                .open(&marker)
+                .unwrap()
+                .set_modified(ts)
+                .unwrap();
+        }
+
+        let empty_summaries = serde_json::json!({ "cascadeTrajectories": [] }).to_string();
+        let fail_enrichment = Arc::new(AtomicBool::new(true));
+        let fail_enrichment_srv = Arc::clone(&fail_enrichment);
+
+        static ENRICH_CLOCK_START: OnceLock<Instant> = OnceLock::new();
+        static ENRICH_CLOCK_ELAPSED_MS: AtomicUsize = AtomicUsize::new(0);
+        fn enrich_test_clock() -> Instant {
+            *ENRICH_CLOCK_START.get_or_init(Instant::now)
+                + Duration::from_millis(ENRICH_CLOCK_ELAPSED_MS.load(Ordering::SeqCst) as u64)
+        }
+
+        let recovered_ts: i64 = 1_712_345_678_000;
+        let recovered_trajectory = serde_json::json!({
+            "trajectory": {
+                "steps": [{
+                    "metadata": {
+                        "createdAt": recovered_ts,
+                        "modelUsage": {
+                            "responseId": "response-1",
+                            "messageId": "message-1"
+                        }
+                    }
+                }]
+            }
+        })
+        .to_string();
+
+        let (port, seen) = serve_rpc_requests(move |method, body| match method {
+            "GetAllCascadeTrajectories" => Some((200, empty_summaries.clone())),
+            "GetCascadeTrajectoryGeneratorMetadata" => {
+                // Exhaust the 100ms budget after each historical session so pass 1
+                // only visits hist-a and pass 2 must prioritize unvisited hist-b.
+                ENRICH_CLOCK_ELAPSED_MS.store(200, Ordering::SeqCst);
+                if body["cascadeId"] == "hist-a" {
+                    Some((200, metadata_needing_enrichment()))
+                } else {
+                    Some((200, timestamped_test_metadata(10, 5)))
+                }
+            }
+            "GetCascadeTrajectory" => {
+                if fail_enrichment_srv.load(Ordering::SeqCst) {
+                    Some((500, "temporary enrichment error".to_string()))
+                } else {
+                    Some((200, recovered_trajectory.clone()))
+                }
+            }
+            _ => None,
+        });
+        let connection = enrichment_test_connection(port);
+
+        // Pass 1: hist-a exports with failed enrichment -> historical_rpc_reusable = false.
+        ENRICH_CLOCK_ELAPSED_MS.store(0, Ordering::SeqCst);
+        let pass1 = sync_antigravity_cache_impl_with_deadline(
+            std::slice::from_ref(&connection),
+            true,
+            Some(SyncDeadline::with_clock(
+                Duration::from_millis(100),
+                enrich_test_clock,
+            )),
+        )
+        .unwrap();
+        assert!(pass1.budget_exhausted && pass1.partial_error.is_none());
+        let manifest1 = load_antigravity_manifest().unwrap();
+        let entry_a = manifest1
+            .sessions
+            .iter()
+            .find(|e| e.session_id == "hist-a")
+            .expect("hist-a should be checkpointed");
+        assert!(
+            !entry_a.historical_rpc_reusable,
+            "failed enrichment must not mark historical session reusable"
+        );
+
+        // Pass 2 (budgeted, enrichment still failing): unvisited hist-b MUST run ahead of
+        // hist-a so a failing historical session never starves unvisited sessions.
+        ENRICH_CLOCK_ELAPSED_MS.store(0, Ordering::SeqCst);
+        let pass2 = sync_antigravity_cache_impl_with_deadline(
+            std::slice::from_ref(&connection),
+            true,
+            Some(SyncDeadline::with_clock(
+                Duration::from_millis(100),
+                enrich_test_clock,
+            )),
+        )
+        .unwrap();
+        assert!(pass2.budget_exhausted && pass2.partial_error.is_none());
+        let manifest2 = load_antigravity_manifest().unwrap();
+        assert!(
+            manifest2.sessions.iter().any(|e| e.session_id == "hist-b"),
+            "unvisited hist-b must not be starved by hist-a's enrichment retry"
+        );
+        assert!(
+            manifest2
+                .sessions
+                .iter()
+                .find(|e| e.session_id == "hist-b")
+                .unwrap()
+                .historical_rpc_reusable
+        );
+
+        // Pass 3 (enrichment endpoint recovered, unbounded): hist-a is retried and recovers
+        // real timestamps, while hist-b is reused without another metadata RPC.
+        fail_enrichment.store(false, Ordering::SeqCst);
+        seen.lock().unwrap().clear();
+        let pass3 =
+            sync_antigravity_cache_with_connections(std::slice::from_ref(&connection), true);
+        assert!(pass3.synced && !pass3.partial);
+        assert_eq!(pass3.sessions, 1, "only hist-a should be re-fetched");
+        assert_eq!(pass3.retained_sessions, 1, "hist-b should be reused");
+        let manifest3 = load_antigravity_manifest().unwrap();
+        let entry_a_recovered = manifest3
+            .sessions
+            .iter()
+            .find(|e| e.session_id == "hist-a")
+            .unwrap();
+        assert!(
+            entry_a_recovered.historical_rpc_reusable,
+            "hist-a should become reusable once enrichment succeeds"
+        );
+        let artifact_a_path =
+            resolve_cache_relative_artifact_path(&entry_a_recovered.artifact_path).unwrap();
+        let usage_row =
+            cached_artifact_usage_lines(BufReader::new(fs::File::open(artifact_a_path).unwrap()))
+                .next()
+                .expect("usage row present");
+        assert_eq!(
+            usage_row["timestamp"].as_i64(),
+            Some(recovered_ts),
+            "hist-a must recover real usage timestamp after enrichment recovers"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn rewritten_uses_file_mtime_without_summary_timestamp_preserves_prior_mtime() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _guard = TestEnvGuard::redirect_to(temp_dir.path());
+
+        let historical_ms: i64 = 1_732_406_400_000;
+        let expected_mtime = UNIX_EPOCH + Duration::from_millis(historical_ms as u64);
+        let initial = "{\"type\":\"usage\",\"timestamp\":null,\"input\":10}\n";
+        let path =
+            write_session_artifact("undated-preserve", initial, true, Some(historical_ms)).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            expected_mtime
+        );
+
+        // Rewriting with changed contents when summary last_modified_ms is None
+        // (or <= 0) must preserve the existing file's mtime instead of dating it now().
+        let updated = "{\"type\":\"usage\",\"timestamp\":null,\"input\":25}\n";
+        write_session_artifact("undated-preserve", updated, true, None).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            expected_mtime,
+            "rewritten uses_file_mtime artifact with None last_modified_ms must preserve prior mtime"
+        );
+
+        let updated_zero = "{\"type\":\"usage\",\"timestamp\":null,\"input\":30}\n";
+        write_session_artifact("undated-preserve", updated_zero, true, Some(0)).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            expected_mtime,
+            "rewritten uses_file_mtime artifact with <=0 last_modified_ms must preserve prior mtime"
+        );
+    }
+
+    #[test]
+    fn plaintext_rpc_multi_chunk_read_enforces_total_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            // Trickle 1-byte chunks every 70ms so each individual read is faster than
+            // the 180ms total budget, while the full transfer exceeds it.
+            for _ in 0..8 {
+                if stream.write_all(b"1\r\na\r\n").is_err() {
+                    return;
+                }
+                let _ = stream.flush();
+                thread::sleep(Duration::from_millis(70));
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        });
+
+        let connection = enrichment_test_connection(port);
+        let started = Instant::now();
+        let err = rpc_request_plain_http(
+            &connection,
+            "GetCascadeTrajectory",
+            &serde_json::json!({}),
+            Duration::from_millis(180),
+            64 * 1024,
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        let _ = server.join();
+
+        assert!(
+            is_deadline_expired_error(&err) || is_rpc_timeout_error(&err),
+            "expected deadline/timeout error on slow multi-chunk transfer, got: {err:#}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "multi-chunk read must enforce total deadline rather than per-read timeout; elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn slow_uncached_historical_session_does_not_starve_faster_historical_session() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _guard = TestEnvGuard::redirect_to(temp_dir.path());
+
+        let brain_dir = temp_dir.path().join(".gemini/antigravity/brain");
+        fs::create_dir_all(&brain_dir).unwrap();
+        let base_time = SystemTime::now();
+        // `hist-slow` is newer than `hist-fast` so pass 1 attempts `hist-slow` first.
+        for (session_id, offset_secs) in [("hist-slow", 200u64), ("hist-fast", 100u64)] {
+            let dir = brain_dir.join(session_id);
+            fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join("note.txt");
+            fs::write(&marker, "x").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&marker)
+                .unwrap()
+                .set_modified(base_time + Duration::from_secs(offset_secs))
+                .unwrap();
+        }
+
+        let empty_summaries = serde_json::json!({ "cascadeTrajectories": [] }).to_string();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (port, _) = serve_rpc_requests(move |method, body| match method {
+            "GetAllCascadeTrajectories" => Some((200, empty_summaries.clone())),
+            "GetCascadeTrajectoryGeneratorMetadata" if body["cascadeId"] == "hist-slow" => {
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                None
+            }
+            "GetCascadeTrajectoryGeneratorMetadata" if body["cascadeId"] == "hist-fast" => {
+                Some((200, timestamped_test_metadata(10, 5)))
+            }
+            _ => None,
+        });
+        remember_rpc_transport(1, port, RpcTransport::PlainHttp);
+        let connection = enrichment_test_connection(port);
+
+        // Pass 1: attempts `hist-slow`, times out cleanly on explicit budget, and persists
+        // its attempt timestamp in `manifest.last_attempted_ms`.
+        let pass1 = sync_antigravity_cache_with_connections_and_budget(
+            std::slice::from_ref(&connection),
+            true,
+            Some(150),
+        );
+        // Unblock the single-threaded mock server's pass-1 handler before starting pass 2.
+        let _ = release_tx.send(());
+        assert!(
+            pass1.synced && !pass1.partial && pass1.error.is_none(),
+            "pass 1 should checkpoint cleanly: {pass1:?}"
+        );
+        assert_eq!(pass1.sessions, 0);
+
+        // Pass 2: `hist-fast` (unattempted) MUST sort ahead of `hist-slow` and complete.
+        let pass2 = sync_antigravity_cache_with_connections_and_budget(
+            std::slice::from_ref(&connection),
+            true,
+            Some(250),
+        );
+        drop(release_tx);
+        assert!(
+            pass2.synced && !pass2.partial && pass2.error.is_none(),
+            "pass 2 should checkpoint cleanly: {pass2:?}"
+        );
+        assert_eq!(pass2.sessions, 1);
+        let manifest = load_antigravity_manifest().unwrap();
+        assert!(
+            manifest
+                .sessions
+                .iter()
+                .any(|e| e.session_id == "hist-fast"),
+            "hist-fast must advance on pass 2 instead of being starved by hist-slow"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn non_reusable_tier2_summaries_rotate_fairly_and_do_not_starve_later_or_historical_sessions() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _guard = TestEnvGuard::redirect_to(temp_dir.path());
+
+        // Seed 2 unchanged idle listed summaries (no desktop DB -> non-reusable tier 2)
+        // plus 1 unvisited historical session under `brain/`.
+        let mut initial_manifest = AntigravityManifest::default();
+        for (id, ts) in [("tier2-a", 300i64), ("tier2-b", 200i64)] {
+            let contents = "{\"type\":\"usage\",\"timestamp\":1700000000000,\"input\":1}\n";
+            let path = write_session_artifact(id, contents, false, None).unwrap();
+            initial_manifest.sessions.push(ManifestSessionEntry {
+                session_id: id.to_string(),
+                artifact_path: to_relative_artifact_path(&path).unwrap(),
+                last_modified_ms: Some(ts),
+                step_count: Some(1),
+                connection_fingerprint: "pid:1:port:1".to_string(),
+                artifact_hash: None,
+                desktop_rpc_cache: None,
+                historical_rpc_reusable: false,
+            });
+        }
+        save_antigravity_manifest(&initial_manifest).unwrap();
+
+        let hist_dir = temp_dir.path().join(".gemini/antigravity/brain/hist-c");
+        fs::create_dir_all(&hist_dir).unwrap();
+        fs::write(hist_dir.join("note.txt"), "x").unwrap();
+
+        let summaries = serde_json::json!({
+            "cascadeTrajectories": [
+                {"cascadeId": "tier2-a", "lastModifiedTime": 300, "stepCount": 1, "status": "CASCADE_RUN_STATUS_IDLE"},
+                {"cascadeId": "tier2-b", "lastModifiedTime": 200, "stepCount": 1, "status": "CASCADE_RUN_STATUS_IDLE"}
+            ]
+        })
+        .to_string();
+
+        static ROT_CLOCK_START: OnceLock<Instant> = OnceLock::new();
+        static ROT_CLOCK_ELAPSED_MS: AtomicUsize = AtomicUsize::new(0);
+        fn rot_test_clock() -> Instant {
+            *ROT_CLOCK_START.get_or_init(Instant::now)
+                + Duration::from_millis(ROT_CLOCK_ELAPSED_MS.load(Ordering::SeqCst) as u64)
+        }
+
+        let visited_order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let visited_srv = Arc::clone(&visited_order);
+        let (port, _) = serve_rpc_requests(move |method, body| match method {
+            "GetAllCascadeTrajectories" => Some((200, summaries.clone())),
+            "GetCascadeTrajectoryGeneratorMetadata" => {
+                if let Some(id) = body["cascadeId"].as_str() {
+                    visited_srv.lock().unwrap().push(id.to_string());
+                }
+                ROT_CLOCK_ELAPSED_MS.store(200, Ordering::SeqCst);
+                Some((200, timestamped_test_metadata(10, 5)))
+            }
+            _ => None,
+        });
+        let connection = enrichment_test_connection(port);
+
+        // Run 3 single-session budgeted passes: must visit tier2-a, then tier2-b, then hist-c.
+        for _ in 0..3 {
+            ROT_CLOCK_ELAPSED_MS.store(0, Ordering::SeqCst);
+            let outcome = sync_antigravity_cache_impl_with_deadline(
+                std::slice::from_ref(&connection),
+                true,
+                Some(SyncDeadline::with_clock(
+                    Duration::from_millis(100),
+                    rot_test_clock,
+                )),
+            )
+            .unwrap();
+            assert!(outcome.partial_error.is_none());
+        }
+
+        assert_eq!(
+            *visited_order.lock().unwrap(),
+            vec!["tier2-a", "tier2-b", "hist-c"],
+            "non-reusable tier-2 summaries must rotate fairly and let unvisited historical sessions run"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn partial_budgeted_pass_cleans_superseded_path_for_visited_session_only() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _guard = TestEnvGuard::redirect_to(temp_dir.path());
+
+        let sessions_dir = get_antigravity_sessions_dir().unwrap();
+        fs::create_dir_all(&sessions_dir).unwrap();
+        // Legacy artifact path for a visited session whose path changes on rewrite.
+        let legacy_visited = sessions_dir.join("session_visited_legacy.jsonl");
+        fs::write(&legacy_visited, "{\"type\":\"usage\",\"input\":1}\n").unwrap();
+        let unvisited_artifact = sessions_dir.join("session_unvisited_legacy.jsonl");
+        fs::write(&unvisited_artifact, "{\"type\":\"usage\",\"input\":2}\n").unwrap();
+
+        let initial_manifest = AntigravityManifest {
+            version: ANTIGRAVITY_MANIFEST_VERSION,
+            synced_at: Some("2026-12-01T00:00:00Z".to_string()),
+            connections: Vec::new(),
+            sessions: vec![
+                ManifestSessionEntry {
+                    session_id: "session/visited".to_string(),
+                    artifact_path: to_relative_artifact_path(&legacy_visited).unwrap(),
+                    last_modified_ms: Some(100),
+                    step_count: Some(1),
+                    connection_fingerprint: "pid:1:port:1".to_string(),
+                    artifact_hash: None,
+                    desktop_rpc_cache: None,
+                    historical_rpc_reusable: false,
+                },
+                ManifestSessionEntry {
+                    session_id: "session/unvisited".to_string(),
+                    artifact_path: to_relative_artifact_path(&unvisited_artifact).unwrap(),
+                    last_modified_ms: Some(50),
+                    step_count: Some(1),
+                    connection_fingerprint: "pid:1:port:1".to_string(),
+                    artifact_hash: None,
+                    desktop_rpc_cache: None,
+                    historical_rpc_reusable: false,
+                },
+            ],
+            last_attempted_ms: BTreeMap::new(),
+        };
+        save_antigravity_manifest(&initial_manifest).unwrap();
+
+        let summaries = serde_json::json!({
+            "cascadeTrajectories": [
+                {"cascadeId": "session/visited", "lastModifiedTime": 300, "stepCount": 2},
+                {"cascadeId": "session/unvisited", "lastModifiedTime": 200, "stepCount": 2}
+            ]
+        })
+        .to_string();
+
+        static PARTIAL_CLEAN_START: OnceLock<Instant> = OnceLock::new();
+        static PARTIAL_CLEAN_ELAPSED_MS: AtomicUsize = AtomicUsize::new(0);
+        fn partial_clean_clock() -> Instant {
+            *PARTIAL_CLEAN_START.get_or_init(Instant::now)
+                + Duration::from_millis(PARTIAL_CLEAN_ELAPSED_MS.load(Ordering::SeqCst) as u64)
+        }
+        PARTIAL_CLEAN_ELAPSED_MS.store(0, Ordering::SeqCst);
+
+        let (port, _) = serve_rpc_requests(move |method, _| match method {
+            "GetAllCascadeTrajectories" => Some((200, summaries.clone())),
+            "GetCascadeTrajectoryGeneratorMetadata" => {
+                PARTIAL_CLEAN_ELAPSED_MS.store(200, Ordering::SeqCst);
+                Some((200, timestamped_test_metadata(10, 5)))
+            }
+            _ => None,
+        });
+        let connection = enrichment_test_connection(port);
+
+        let outcome = sync_antigravity_cache_impl_with_deadline(
+            std::slice::from_ref(&connection),
+            true,
+            Some(SyncDeadline::with_clock(
+                Duration::from_millis(100),
+                partial_clean_clock,
+            )),
+        )
+        .unwrap();
+        assert!(outcome.budget_exhausted && outcome.partial_error.is_none());
+        assert!(
+            !legacy_visited.exists(),
+            "superseded artifact path for visited session should be cleaned up on partial pass"
+        );
+        assert!(
+            unvisited_artifact.exists(),
+            "unvisited session artifact must never be pruned on partial pass"
+        );
     }
 }
