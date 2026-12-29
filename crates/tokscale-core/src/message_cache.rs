@@ -2274,11 +2274,10 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
     SharedParserFamily {
         // CodeBuddy and WorkBuddy parse their detailed JSONL transcripts
         // and extension logs through the shared `tencent_buddy` module.
-        // CodeBuddy v6 carries fork identities across source-cache hits.
-        // v7 also retains project/IDE settlement evidence.
         // WorkBuddy v4 adds copy keys, v5 preserves keys from overlapped records.
-        // Both clients exclude inclusive cache writes from ordinary input in v8.
-        // CodeBuddy v9 preserves partial traces to reject conflicting matches.
+        // CodeBuddy v10 and WorkBuddy v9 retain model-call timing and exclude
+        // inclusive cache writes from ordinary input. CodeBuddy also keeps
+        // fork identities and project/IDE settlement evidence, including partial traces.
         name: "tencent buddy",
         base: crate::sessions::tencent_buddy::TENCENT_BUDDY_PARSER_BASE_VERSION,
         members: &[(ClientId::CodeBuddy, 4), (ClientId::WorkBuddy, 3)],
@@ -9419,7 +9418,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn workbuddy_rebuilds_cached_session_keys_before_deduping_copies() {
+    fn workbuddy_rebuilds_cached_session_keys_and_model_call_timing() {
         let cache_home = TempDir::new().unwrap();
         let home = TempDir::new().unwrap();
         let _cache_env = sandbox_cache_env(cache_home.path());
@@ -9432,7 +9431,8 @@ mod tests {
                 "sessionId": session,
                 "timestamp": 1782883200000_i64,
                 "providerData": {"messageId": "provider", "requestModelId": "glm-5.2",
-                    "rawUsage": {"prompt_tokens": input, "completion_tokens": 5}}
+                    "rawUsage": {"prompt_tokens": input, "completion_tokens": 5,
+                        "model_calls": [{"duration_ms": 250}]}}
             })
         };
         let source = project.join("original.jsonl");
@@ -9462,12 +9462,15 @@ mod tests {
                 4,
                 "workbuddy-copy:1782883200000:\"provider\":\"overlap\"\0workbuddy:original:provider",
             ),
+            (7, parsed[0].dedup_key.as_deref().unwrap()),
+            (8, parsed[0].dedup_key.as_deref().unwrap()),
         ] {
             let old = CacheIdentity {
                 parser_version,
                 ..current
             };
             let mut stale = parsed.clone();
+            stale[0].performance_timing = None;
             stale[0].dedup_key = Some(stale_key.to_string());
             let entry = CachedSourceEntry::new(
                 old,
@@ -9489,6 +9492,7 @@ mod tests {
                 );
                 assert_eq!(messages.len(), 1, "stale cache version {parser_version}");
                 assert_eq!(messages[0].tokens.total(), 25);
+                assert_eq!(messages[0].performance_duration_ms(), Some(250));
             }
             let cache = SourceMessageCache::load();
             let rebuilt = cache.get(current, &source).unwrap();
@@ -10216,8 +10220,8 @@ mod tests {
 
     #[test]
     fn test_tencent_buddy_parser_version_invalidates_previous_entries() {
-        assert_eq!(parser_version(ClientId::CodeBuddy), 9);
-        assert_eq!(parser_version(ClientId::WorkBuddy), 8);
+        assert_eq!(parser_version(ClientId::CodeBuddy), 10);
+        assert_eq!(parser_version(ClientId::WorkBuddy), 9);
     }
 
     #[test]
