@@ -27210,6 +27210,80 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn codex_archive_replacement_between_samples_invalidates_both_warm_paths() {
+        let cache_home = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _env = redirect_cache_home(cache_home.path());
+        let dir = client_scan_root(home.path(), ClientId::Codex);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("arch.jsonl.zst");
+        let scan = || {
+            parse_all_messages_with_pricing(home.path().to_str().unwrap(), &["codex".into()], None)
+        };
+        // Three independent frames keep the changed record between sample windows.
+        let mut seed = 123u32;
+        let mut noise = |n| {
+            let text: String = (0..n)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    char::from_digit(seed & 15, 16).unwrap()
+                })
+                .collect();
+            let row = format!("{{\"type\":\"other\",\"text\":\"{text}\"}}\n");
+            zstd::bulk::compress(row.as_bytes(), 1).unwrap()
+        };
+        let before = noise(60_000);
+        let after = noise(440_000);
+        let archive = |input| {
+            let usage =
+                serde_json::json!({"input_tokens":input,"cached_input_tokens":2,"output_tokens":3});
+            let meta = serde_json::json!({"type":"session_meta","payload":{"id":"sess-0","source":"interactive","model_provider":"openai"}});
+            let row = serde_json::json!({"timestamp":"2026-04-27T10:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":usage,"last_token_usage":usage}}});
+            let frame = zstd::bulk::compress(format!("{meta}\n{row}\n").as_bytes(), 1).unwrap();
+            [before.as_slice(), &frame, &after].concat()
+        };
+        std::fs::write(&path, archive(100)).unwrap();
+        for _ in 0..2 {
+            assert_eq!(scan()[0].tokens.input, 98);
+        }
+        let old = message_cache::SourceFingerprint::from_codex_path(&path).unwrap();
+        let tmp = dir.join("replacement");
+        std::fs::write(&tmp, archive(101)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(path.metadata().unwrap().modified().unwrap())
+            .unwrap();
+        crate::fs_atomic::replace_file(&tmp, &path).unwrap();
+        let new = message_cache::SourceFingerprint::from_codex_path(&path).unwrap();
+        assert_eq!(
+            (old.size, old.modified_ns, &old.sample_hashes),
+            (new.size, new.modified_ns, &new.sample_hashes)
+        );
+        assert_ne!(old.content_hash, new.content_hash);
+        let cache = message_cache::SourceMessageCache::load()
+            .with_codex_mode(message_cache::CodexReadMode::IndexedWithHistory);
+        let stale_history = matches!(
+            cache.take_codex(&path, Some(|_: &message_cache::CodexHistory, _| true)),
+            message_cache::CodexCacheLookup::History(_)
+        );
+        drop(cache);
+        let fresh_input = || {
+            let messages = scan();
+            assert_eq!(messages.len(), 1);
+            messages[0].tokens.input
+        };
+        assert_eq!(
+            (stale_history, fresh_input(), fresh_input()),
+            (false, 99, 99)
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn test_codex_cache_persists_zst_archive_and_rejects_atomic_replace() {
         let cache_home = tempfile::TempDir::new().unwrap();
         let source_home = tempfile::TempDir::new().unwrap();

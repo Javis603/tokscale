@@ -572,27 +572,22 @@ impl SourceFingerprint {
             return Self::check_path_samples_only(path, cached);
         }
 
-        if let Some(cached) = cached {
-            let expected = codex_archive_limit_fingerprint(path);
-            if cached.related_files.as_slice() == [expected]
-                && primary_fingerprint_matches(path, cached)?
-            {
-                return Some(FingerprintStatus::Unchanged);
-            }
-        }
-
-        Self::from_codex_path(path).map(FingerprintStatus::Changed)
+        // Independent zstd frames can be replaced between sample windows
+        // without changing length or mtime. Verify the compressed bytes, which
+        // avoids decoding the archive and also checks the decoded-size limit.
+        let current = Self::from_codex_path(path)?;
+        Some(if cached == Some(&current) {
+            FingerprintStatus::Unchanged
+        } else {
+            FingerprintStatus::Changed(current)
+        })
     }
 
     fn codex_path_matches(path: &Path, cached: &Self) -> bool {
-        let related_match = if crate::sessions::utils::is_zst_path(path) {
-            cached.related_files.as_slice() == [codex_archive_limit_fingerprint(path)]
-        } else {
-            cached.related_files.is_empty()
-        };
-        related_match
-            && primary_fingerprint_matches(path, cached) == Some(true)
-            && metadata_signature(path).ok() == Some((cached.size, cached.modified_ns))
+        matches!(
+            Self::check_codex_path(path, Some(cached)),
+            Some(FingerprintStatus::Unchanged)
+        ) && codex_snapshot_matches(path, cached)
     }
 
     /// Check the source without computing a whole-file hash on a miss.
@@ -5592,6 +5587,11 @@ fn read_shard_with_limit_unchecked(
 
     if identity.namespace == ClientId::Codex.as_str() && identity.parser_version >= 21 {
         if envelope.format_version != CODEX_CACHE_FORMAT_VERSION {
+            return ShardReadStatus::Stale;
+        }
+        if !codex_index::valid_envelope_checksum(&bytes, envelope.payload) {
+            // Codex is live-source only. Stale shards are rebuilt on save,
+            // while Invalid would preserve the bad bytes on every scan.
             return ShardReadStatus::Stale;
         }
         type CodexWireEntry = (CachedSourceEntry, Vec<Option<String>>);
@@ -16679,23 +16679,30 @@ mod tests {
             ),
             CodexCacheLookup::History(_)
         ));
-        // Leave the index intact while corrupting the payload so an indexed
-        // lookup must fall back to the canonical reader.
+        // A decodable edit must not bypass the checksum via the bulk decoder.
+        // Check the invalid UTF-8 case as well.
         let indexed_bytes = fs::read(&shard).unwrap();
-        let mut damaged = indexed_bytes.clone();
-        let session = damaged[..v2.len()]
+        let session = indexed_bytes[..v2.len()]
             .windows(b"codex-session".len())
             .position(|bytes| bytes == b"codex-session")
             .unwrap();
-        damaged[session] = 0xff;
         drop(cache);
-        fs::write(&shard, damaged).unwrap();
-        let cache = SourceMessageCache::load().with_codex_mode(CodexReadMode::IndexedWithHistory);
-        assert!(matches!(
-            cache.take_codex(&source, Some(|_: &CodexHistory, _| true)),
-            CodexCacheLookup::Full(None)
-        ));
-        drop(cache);
+        for replacement in [b'C', 0xff] {
+            let mut damaged = indexed_bytes.clone();
+            damaged[session] = replacement;
+            fs::write(&shard, damaged).unwrap();
+            assert!(matches!(
+                read_shard(&shard, identity),
+                ShardReadStatus::Stale
+            ));
+            let cache =
+                SourceMessageCache::load().with_codex_mode(CodexReadMode::IndexedWithHistory);
+            assert!(matches!(
+                cache.take_codex(&source, Some(|_: &CodexHistory, _| true)),
+                CodexCacheLookup::Full(None)
+            ));
+            drop(cache);
+        }
         fs::write(&shard, indexed_bytes).unwrap();
         let mut cache =
             SourceMessageCache::load().with_codex_mode(CodexReadMode::IndexedWithHistory);

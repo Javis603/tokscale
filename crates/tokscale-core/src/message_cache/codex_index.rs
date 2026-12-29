@@ -234,6 +234,24 @@ pub(super) fn encode(
     Some(out)
 }
 
+// The bulk reader also handles index misses and reads before shard rewrites.
+// It may accept an unindexed or legacy envelope, but must never carry forward
+// bytes that failed a known checksum, even if they still deserialize.
+pub(super) fn valid_envelope_checksum(shard: &[u8], payload: &[u8]) -> bool {
+    let Some((body, footer)) = shard.split_last_chunk::<{ FOOTER_SIZE as usize }>() else {
+        return true;
+    };
+    if footer[20..] != MAGIC {
+        return true;
+    }
+    // bincode borrows the payload from this shard. Use its actual start, not
+    // the two (possibly damaged) index lengths, to cover exactly what we wrote.
+    let start = payload.as_ptr().addr() - shard.as_ptr().addr();
+    body.get(start..).is_some_and(|covered| {
+        covered.len() >= payload.len() && crc32c::crc32c(covered).to_le_bytes() == footer[16..20]
+    })
+}
+
 pub(super) fn read(
     path: &Path,
     identity: CacheIdentity,
