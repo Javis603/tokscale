@@ -952,6 +952,39 @@ impl SourceFingerprint {
         Self::check_path_with_related_mode_and_primary(path, related, cached, mode, primary_matches)
     }
 
+    // An empty log can acquire usage between sample windows with no change
+    // to length or mtime. Verify the primary digest on both transitions
+    // (empty to active and back), retaining Grok's sidecar checks.
+    pub(crate) fn check_usage_log(
+        path: &Path,
+        cached: Option<&Self>,
+        related: impl IntoIterator<Item = (String, PathBuf)>,
+    ) -> Option<FingerprintStatus> {
+        let mut current =
+            Self::from_path_with_related_mode(path, related, ContentHashMode::SamplesOnly)?;
+        // These disposable entries never resume a prefix. Hash every byte
+        // with the standard library hasher in bounded, fixed-size chunks.
+        // A change of hash algorithm across Rust versions only causes a miss.
+        let mut file = File::open(path).ok()?;
+        let mut hasher = std::hash::DefaultHasher::new();
+        let mut buffer = [0; HASH_BUFFER_BYTES];
+        let mut left = current.size;
+        while left > 0 {
+            let n = left.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..n]).ok()?;
+            hasher.write(&buffer[..n]);
+            left -= n as u64;
+        }
+        current.content_hash[..8].copy_from_slice(&hasher.finish().to_le_bytes());
+        // Distinguish even an empty file from legacy sample-only entries.
+        current.content_hash[8] = 1;
+        Some(if cached == Some(&current) {
+            FingerprintStatus::Unchanged
+        } else {
+            FingerprintStatus::Changed(current)
+        })
+    }
+
     pub(crate) fn check_grok_path_samples_only(
         path: &Path,
         cached: Option<&Self>,
@@ -3888,9 +3921,9 @@ impl CachedSourceEntry {
     /// Moves everything that scales with the transcript out of this entry,
     /// leaving the metadata a later `remove` or shard rewrite still needs.
     ///
-    /// The husk left behind reports no messages, which every warm-hit check
-    /// already treats as "not usable" — so a second lookup degrades to a
-    /// re-parse rather than serving a truncated entry. See
+    /// [`EntrySlot::payload_released`] marks the husk as consumed so a second
+    /// lookup returns `None` rather than serving a drained entry (even for
+    /// namespaces that allow verified-empty warm hits). See
     /// [`SourceMessageCache::take`] for why that second lookup cannot happen
     /// for the namespaces where a re-parse would lose history.
     fn take_payload(&mut self) -> Self {
@@ -4217,6 +4250,7 @@ impl<'a> KnownExistingPaths<'a> {
 struct EntrySlot {
     entry: CachedSourceEntry,
     dirty: bool,
+    payload_released: bool,
 }
 
 struct LoadedShardEntry {
@@ -4704,6 +4738,7 @@ impl SourceMessageCache {
                     let slot = EntrySlot {
                         entry: loaded_entry.entry,
                         dirty: loaded_entry.repaired,
+                        payload_released: false,
                     };
                     if !insert_entry(loaded_entry.key, slot) {
                         continue;
@@ -4856,7 +4891,14 @@ impl SourceMessageCache {
                 .entry(key.clone())
                 .or_insert_with(|| bucket.get(&key).map(|slot| slot.entry.fingerprint.clone()));
         }
-        bucket.insert(key.clone(), EntrySlot { entry, dirty: true });
+        bucket.insert(
+            key.clone(),
+            EntrySlot {
+                entry,
+                dirty: true,
+                payload_released: false,
+            },
+        );
         state.deleted_keys.remove(&key);
         state.dirty_keys.insert(key);
         state.dirty = true;
@@ -4909,6 +4951,7 @@ impl SourceMessageCache {
         }
         self.bucket(&key)
             .get(&key)
+            .filter(|slot| !slot.payload_released)
             .map(|slot| &slot.entry)
             .filter(|entry| entry.matches_identity(identity))
             .cloned()
@@ -5017,12 +5060,13 @@ impl SourceMessageCache {
         let retains_history = retained_history_key_filter(identity.namespace).is_some();
         let mut bucket = self.bucket(key);
         let slot = bucket.get_mut(key)?;
-        if !slot.entry.matches_identity(identity) {
+        if slot.payload_released || !slot.entry.matches_identity(identity) {
             return None;
         }
         if slot.dirty || (retains_history && slot.entry.holds_retained_history()) {
             return Some(slot.entry.clone());
         }
+        slot.payload_released = true;
         Some(slot.entry.take_payload())
     }
 
@@ -5077,7 +5121,7 @@ impl SourceMessageCache {
         let key = CacheKey::new(identity, path);
         self.bucket(&key)
             .get(&key)
-            .is_some_and(|slot| slot.entry.messages.is_empty())
+            .is_some_and(|slot| slot.payload_released)
     }
 
     #[cfg(test)]
@@ -11408,10 +11452,17 @@ mod tests {
         };
         let mut by_shard: HashMap<CacheShardKey, Vec<CachedSourceEntry>> = HashMap::new();
         for path in transcripts {
+            // Only the parser identity should differ. Use the same whole-log
+            // fingerprint as a cold scan so the current shard is a real hit.
+            let Some(FingerprintStatus::Changed(fingerprint)) =
+                SourceFingerprint::check_usage_log(path, None, [])
+            else {
+                panic!("an installed transcript must fingerprint");
+            };
             let entry = CachedSourceEntry::new(
                 seeded_identity,
                 path,
-                SourceFingerprint::from_path(path).expect("an installed transcript fingerprints"),
+                fingerprint,
                 vec![marker.clone()],
                 Vec::new(),
                 None,

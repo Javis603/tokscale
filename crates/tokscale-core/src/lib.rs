@@ -2893,6 +2893,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
     struct SourceParse {
         messages: Vec<UnifiedMessage>,
         cacheable: bool,
+        /// Only set by parsers that prove a complete, error-free read (DSH / Grok unified.jsonl),
+        /// allowing verified zero-message sources to persist and serve warm hits.
+        cache_empty: bool,
         claude_checkpoint: Option<sessions::claudecode::ClaudeCheckpoint>,
         droid_checkpoint: Option<sessions::droid::DroidCheckpoint>,
         retire_cache: bool,
@@ -2983,12 +2986,18 @@ fn parse_all_messages_streaming<S: MessageSink>(
             };
         };
 
+        let allows_empty_warm_hit = identity
+            == message_cache::CacheIdentity::for_client(ClientId::Dsh)
+            || (identity == message_cache::CacheIdentity::for_client(ClientId::Grok)
+                && path.file_name().and_then(|name| name.to_str()) == Some("unified.jsonl"));
         let fingerprint = match fingerprint_status {
             message_cache::FingerprintStatus::Unchanged => {
                 let Some(entry) = cached.take() else {
                     unreachable!("an uncached source always builds a complete fingerprint")
                 };
-                if !rebuild_retention_provenance && !entry.messages.is_empty() {
+                if !rebuild_retention_provenance
+                    && (allows_empty_warm_hit || !entry.messages.is_empty())
+                {
                     let retained_message_keys = entry.retained_message_keys();
                     let mut messages = entry.messages;
                     refresh_and_price_sieved(&mut messages, pricing, price_window);
@@ -3009,7 +3018,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         if let Some(entry) = cached.take() {
             if !rebuild_retention_provenance
                 && entry.fingerprint == fingerprint
-                && !entry.messages.is_empty()
+                && (allows_empty_warm_hit || !entry.messages.is_empty())
             {
                 let retained_message_keys = entry.retained_message_keys();
                 let mut messages = entry.messages;
@@ -3035,6 +3044,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         let SourceParse {
             mut messages,
             cacheable,
+            cache_empty,
             mut claude_checkpoint,
             droid_checkpoint,
             retire_cache,
@@ -3088,7 +3098,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 }
             }
         }
-        let cache_entry = if messages.is_empty() || !cacheable {
+        let cache_entry = if !cacheable || retire_cache || (messages.is_empty() && !cache_empty) {
             None
         } else {
             Some(match history {
@@ -5131,14 +5141,35 @@ fn parse_all_messages_streaming<S: MessageSink>(
             // Use a Grok-aware fingerprint: legacy output depends on session
             // sidecars, while unified output reads metadata across the complete
             // sessions tree; all of those inputs must invalidate cached output.
-            let mut outcome = load_or_parse_source_with_fingerprint(
+            let mut outcome = load_or_parse_resumable_source(
                 message_cache::CacheIdentity::for_client(ClientId::Grok),
                 path,
                 &source_cache,
                 pricing,
                 price_window,
-                message_cache::SourceFingerprint::check_grok_path_samples_only,
-                sessions::grok::parse_grok_file,
+                HistoryRetention::LiveFileOnly,
+                |path, cached| {
+                    if path.file_name().is_some_and(|n| n == "unified.jsonl") {
+                        message_cache::SourceFingerprint::check_usage_log(
+                            path,
+                            cached,
+                            sessions::grok::grok_related_paths(path),
+                        )
+                    } else {
+                        message_cache::SourceFingerprint::check_grok_path_samples_only(path, cached)
+                    }
+                },
+                |path, _| {
+                    let (messages, cache_empty) =
+                        sessions::grok::parse_grok_file_with_empty_cacheable(path);
+                    SourceParse {
+                        messages,
+                        cacheable: true,
+                        cache_empty,
+                        ..SourceParse::default()
+                    }
+                },
+                None,
             );
             machine_labeler.label_messages(path, &mut outcome.messages);
             outcome
@@ -5948,22 +5979,29 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // Partial input must not become a warm cache that suppresses future retries.
     let dsh_warnings = Mutex::new(Vec::new());
     let dsh_identity = message_cache::CacheIdentity::for_client(ClientId::Dsh);
-    let dsh_outcomes: Vec<_> = scan_result
-        .get(ClientId::Dsh)
+    let dsh_paths = scan_result.get(ClientId::Dsh);
+    source_cache.preload_namespace(ClientId::Dsh.as_str(), dsh_paths);
+    let dsh_outcomes: Vec<_> = dsh_paths
         .par_iter()
         .map(|path| {
-            let mut outcome = load_or_parse_source_with_fingerprint_and_policy(
+            let mut outcome = load_or_parse_resumable_source(
                 dsh_identity,
                 path,
                 &source_cache,
                 pricing,
                 price_window,
                 HistoryRetention::LiveFileOnly,
-                message_cache::SourceFingerprint::check_path_samples_only,
+                |path, cached| message_cache::SourceFingerprint::check_usage_log(path, cached, []),
                 |path, _| {
                     let parsed = parse_dsh_source(path, &dsh_warnings);
-                    (parsed.messages, parsed.cacheable)
+                    SourceParse {
+                        messages: parsed.messages,
+                        cacheable: parsed.cacheable,
+                        cache_empty: parsed.cacheable,
+                        ..SourceParse::default()
+                    }
                 },
+                None,
             );
             machine_labeler.label_messages(path, &mut outcome.messages);
             (path, outcome)
@@ -6317,8 +6355,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }
     }
 
-    let cline_outcomes: Vec<CachedParseOutcome> = scan_result
-        .get(ClientId::Cline)
+    let cline_paths = scan_result.get(ClientId::Cline);
+    source_cache.preload_namespace(ClientId::Cline.as_str(), cline_paths);
+    let cline_outcomes: Vec<CachedParseOutcome> = cline_paths
         .par_iter()
         .map(|path| {
             let mut outcome = load_or_parse_source_with_fingerprint(
@@ -14542,6 +14581,129 @@ mod tests {
         let unique = dedupe_antigravity_family_messages(vec![cached, without_id]);
         assert_eq!(unique.len(), 2);
         assert_eq!(unique[0].duration_ms, None);
+    }
+
+    #[test]
+    #[serial]
+    fn dsh_and_grok_detect_replacements_between_samples() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let _env = redirect_cache_home(cfg.path());
+        let scan = || {
+            parse_all_messages_with_pricing(
+                home.path().to_str().unwrap(),
+                &["dsh".into(), "grok".into()],
+                None,
+            )
+        };
+        let sources = [
+            (
+                ".dsh/sessions/--proj--/sess-0/session.v4.jsonl",
+                r#"{"type":"session","version":4,"id":"sess-0","createdAt":1793951070851}"#,
+                r#"{"type":"assistant/message","time":1793951071000,"data":{"turn":1,"message":{"id":"call-0","source":{"provider":"deepseek","model":"deepseek-chat"}},"usage":{"inputTokens":100,"outputTokens":25}}}"#,
+            ),
+            (
+                ".grok/logs/unified.jsonl",
+                r#"{"ts":"2026-12-03T15:15:16.584Z","src":"shell","pid":1,"lvl":"info","msg":"startup"}"#,
+                r#"{"ts":"2026-12-03T15:15:17.000Z","pid":1,"sid":"sess-grok","msg":"shell.turn.inference_done","ctx":{"loop_index":1,"prompt_tokens":100,"cached_prompt_tokens":20,"completion_tokens":15,"reasoning_tokens":0}}"#,
+            ),
+        ];
+        for active in [false, true, false] {
+            for (relative, header, event) in sources {
+                let file = home.path().join(relative);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                let tmp = file.with_extension("tmp");
+                let body = if active { event } else { "{}" };
+                let text = format!(
+                    "{header}\n{}{body:width$}\n{}",
+                    "{}\n".repeat(9000),
+                    "{}\n".repeat(60000),
+                    width = event.len()
+                );
+                std::fs::write(&tmp, text).unwrap();
+                if let Ok(old) = file.metadata() {
+                    assert_eq!(tmp.metadata().unwrap().len(), old.len());
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&tmp)
+                        .unwrap()
+                        .set_modified(old.modified().unwrap())
+                        .unwrap();
+                }
+                crate::fs_atomic::replace_file(&tmp, &file).unwrap();
+            }
+            for _ in 0..2 {
+                let rows = scan();
+                if active {
+                    assert_eq!(rows.iter().map(|m| m.tokens.total()).sum::<i64>(), 240);
+                    assert_eq!(rows.len(), 2);
+                } else {
+                    assert!(rows.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn verified_empty_dsh_and_grok_unified_sources_hit_cache_and_invalidate_on_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let _cache_env = redirect_cache_home(cfg.path());
+        let home = dir.path();
+
+        let dsh_file = home.join(".dsh/sessions/--proj--/sess-empty/session.v4.jsonl");
+        let grok_file = home.join(".grok/logs/unified.jsonl");
+        std::fs::create_dir_all(dsh_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(grok_file.parent().unwrap()).unwrap();
+
+        let dsh_empty = "{\"type\":\"session\",\"version\":4,\"id\":\"sess-empty\",\"createdAt\":1793951070851}\n";
+        let grok_empty = "{\"ts\":\"2026-12-03T15:15:16.584Z\",\"src\":\"shell\",\"pid\":1,\"lvl\":\"info\",\"msg\":\"startup\"}\n";
+        let clients = vec!["dsh".to_string(), "grok".to_string()];
+        let scan = || parse_all_messages_with_pricing(home.to_str().unwrap(), &clients, None);
+        let dsh_id = message_cache::CacheIdentity::for_client(ClientId::Dsh);
+        let grok_id = message_cache::CacheIdentity::for_client(ClientId::Grok);
+
+        // Malformed unified.jsonl must not persist as a cached empty entry.
+        std::fs::write(&dsh_file, dsh_empty).unwrap();
+        std::fs::write(&grok_file, "{truncated\n").unwrap();
+        assert!(scan().is_empty());
+        assert!(message_cache::SourceMessageCache::load()
+            .get(grok_id, &grok_file)
+            .is_none());
+
+        // Valid empty DSH and Grok unified logs cache cleanly and survive warm rescans.
+        std::fs::write(&grok_file, grok_empty).unwrap();
+        assert!(scan().is_empty());
+        let cache = message_cache::SourceMessageCache::load();
+        assert!(cache.get(dsh_id, &dsh_file).is_some() && cache.get(grok_id, &grok_file).is_some());
+        assert!(scan().is_empty());
+
+        // Appending usage invalidates both empty cache entries.
+        std::fs::write(
+            &dsh_file,
+            format!("{dsh_empty}{{\"type\":\"assistant/message\",\"time\":1793951071000,\"data\":{{\"turn\":1,\"message\":{{\"id\":\"call-1\",\"source\":{{\"provider\":\"deepseek\",\"model\":\"deepseek-chat\"}}}},\"usage\":{{\"inputTokens\":100,\"outputTokens\":25}}}}}}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &grok_file,
+            format!("{grok_empty}{{\"ts\":\"2026-12-03T15:15:17.000Z\",\"pid\":1,\"sid\":\"sess-grok\",\"msg\":\"shell.turn.inference_done\",\"ctx\":{{\"loop_index\":1,\"prompt_tokens\":80,\"cached_prompt_tokens\":20,\"completion_tokens\":15,\"reasoning_tokens\":0}}}}\n"),
+        )
+        .unwrap();
+        let updated = scan();
+        assert_eq!(updated.len(), 2);
+        assert!(updated
+            .iter()
+            .any(|m| m.client == "dsh" && m.tokens.input == 100 && m.tokens.output == 25));
+        assert!(updated.iter().any(|m| m.client == "grok"
+            && m.tokens.input == 60
+            && m.tokens.cache_read == 20
+            && m.tokens.output == 15));
+
+        // A drained `take()` husk must return None on a second lookup.
+        let reloaded = message_cache::SourceMessageCache::load();
+        assert_eq!(reloaded.take(dsh_id, &dsh_file).unwrap().messages.len(), 1);
+        assert!(reloaded.take(dsh_id, &dsh_file).is_none());
     }
 
     #[test]
