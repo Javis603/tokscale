@@ -15,6 +15,7 @@ use super::utils::{
     read_bounded_jsonl_line, session_id_from_path, BoundedJsonlRead,
 };
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
+use crate::message_cache::{CodexArchiveReader, SourceFingerprint};
 use crate::provider_identity::inferred_provider_from_model;
 use crate::TokenBreakdown;
 use serde::Deserialize;
@@ -811,8 +812,8 @@ pub(crate) struct ParsedCodexFile {
     pub skipped_oversized_records: u64,
     /// True when model-less token_count rows were emitted without a later model.
     pub unresolved_model_events: bool,
-    /// Fingerprint bound to the exact open `.zst` descriptor that was decoded.
-    pub archive_fingerprint: Option<crate::message_cache::SourceFingerprint>,
+    /// Fingerprint of the exact `.zst` bytes that were decoded.
+    pub archive_fingerprint: Option<SourceFingerprint>,
     pub state: CodexParseState,
 }
 
@@ -2603,22 +2604,23 @@ fn parse_codex_file_incremental_inner(
             return failed_codex_parse(state, start_offset, None);
         }
 
-        let file = match std::fs::File::open(path) {
-            Ok(file) => file,
+        let archive = match CodexArchiveReader::open(path) {
+            Ok(archive) => archive,
             Err(error) => {
                 return failed_codex_parse(state, 0, Some(CodexArchiveFailure::open(path, error)));
             }
         };
 
-        let before_meta = file.metadata().ok();
         let archive_limit = archive_limit_for_path(path);
         // Large archives with no declared size can spend the entire decoded
         // budget allocating JSON and usage rows that must then be discarded.
         // Probe only when the compressed file itself reaches that budget.
-        let probe_size = before_meta
-            .as_ref()
-            .is_some_and(|metadata| metadata.len() >= archive_limit);
-        let mut reader = BufReader::with_capacity(zstd::zstd_safe::DCtx::in_size(), file);
+        let probe_size = archive
+            .opened_size()
+            .is_some_and(|size| size >= archive_limit);
+        let buffered =
+            |archive| BufReader::with_capacity(zstd::zstd_safe::DCtx::in_size(), archive);
+        let mut reader = buffered(archive);
         let declared_size = match reader.fill_buf() {
             Ok(header) => zstd::zstd_safe::get_frame_content_size(header)
                 .ok()
@@ -2689,15 +2691,15 @@ fn parse_codex_file_incremental_inner(
                 return failed;
             }
             // An in-budget or inconclusive probe uses the canonical parser.
-            let mut reader = decoder.finish();
-            if let Err(error) = reader.rewind() {
+            let mut archive = decoder.finish().into_inner();
+            if let Err(error) = archive.rewind() {
                 return failed_codex_parse(
                     state,
                     0,
                     Some(CodexArchiveFailure::decode(path, error)),
                 );
             }
-            decoder = match make_decoder(reader) {
+            decoder = match make_decoder(buffered(archive)) {
                 Ok(decoder) => decoder,
                 Err(error) => {
                     return failed_codex_parse(
@@ -2732,13 +2734,8 @@ fn parse_codex_file_incremental_inner(
             parsed.fallback_timestamp_indices.clear();
             parsed.parse_succeeded = false;
         } else if capture_archive_fingerprint {
-            let mut file = decoder.finish().into_inner();
             parsed.archive_fingerprint =
-                crate::message_cache::SourceFingerprint::from_codex_archive_file(
-                    path,
-                    &mut file,
-                    before_meta.as_ref(),
-                );
+                SourceFingerprint::from_codex_archive(path, decoder.finish().into_inner());
         }
         return parsed;
     }

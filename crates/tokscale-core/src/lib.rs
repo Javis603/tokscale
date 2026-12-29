@@ -27284,6 +27284,73 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn codex_archive_entries_with_legacy_digests_miss_once_and_upgrade() {
+        let cache_home = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _env = redirect_cache_home(cache_home.path());
+        let dir = client_scan_root(home.path(), ClientId::Codex);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy.jsonl.zst");
+        let usage =
+            serde_json::json!({"input_tokens":100,"cached_input_tokens":2,"output_tokens":3});
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":"sess-0","source":"interactive","model_provider":"openai"}});
+        let model = serde_json::json!({"type":"turn_context","payload":{"model":"gpt-5.5"}});
+        let row = serde_json::json!({"timestamp":"2026-04-27T10:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":usage,"last_token_usage":usage}}});
+        let body = format!("{meta}\n{model}\n{row}\n");
+        std::fs::write(&path, zstd::encode_all(body.as_bytes(), 0).unwrap()).unwrap();
+        let scan = || {
+            let rows = parse_all_messages_with_pricing(
+                home.path().to_str().unwrap(),
+                &["codex".into()],
+                None,
+            );
+            assert_eq!(rows.len(), 1);
+            rows[0].tokens.input
+        };
+        let identity = message_cache::CacheIdentity::for_client(ClientId::Codex);
+        let cached = || {
+            message_cache::SourceMessageCache::load()
+                .get(identity, &path)
+                .unwrap()
+        };
+        assert_eq!(scan(), 98);
+        let current = cached();
+        assert_eq!(
+            current.fingerprint,
+            message_cache::SourceFingerprint::from_codex_path(&path).unwrap()
+        );
+        let limit = &current.fingerprint.related_files;
+        assert_eq!((limit.len(), limit[0].content_hash), (1, [0; 32]));
+
+        // Earlier versions stored SHA-256 beside the same all-zero limit marker.
+        // Also cover an entry that carries no whole-file digest at all.
+        let sha256 = message_cache::SourceFingerprint::from_path(&path)
+            .unwrap()
+            .content_hash;
+        for digest in [sha256, [0; 32]] {
+            let mut legacy = current.clone();
+            legacy.fingerprint.content_hash = digest;
+            legacy.codex_incremental.as_mut().unwrap().prefix_hash = digest;
+            legacy.messages[0].tokens.input = 7777;
+            let mut cache = message_cache::SourceMessageCache::load();
+            cache.insert(legacy);
+            cache.save_if_dirty();
+            assert_eq!(cached().fingerprint.content_hash, digest);
+
+            let cache = message_cache::SourceMessageCache::load()
+                .with_codex_mode(message_cache::CodexReadMode::IndexedWithHistory);
+            assert!(!matches!(
+                cache.take_codex(&path, Some(|_: &message_cache::CodexHistory, _| true)),
+                message_cache::CodexCacheLookup::History(_)
+            ));
+            drop(cache);
+            assert_eq!((scan(), scan()), (98, 98));
+            assert_eq!(cached().fingerprint, current.fingerprint);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn test_codex_cache_persists_zst_archive_and_rejects_atomic_replace() {
         let cache_home = tempfile::TempDir::new().unwrap();
         let source_home = tempfile::TempDir::new().unwrap();
@@ -27330,8 +27397,12 @@ mod tests {
             .is_some());
 
         // Atomic rename while the old descriptor is open must not bind old data to the new path.
-        let mut old_file = std::fs::File::open(&path).unwrap();
-        let before_meta = old_file.metadata().unwrap();
+        let read_archive = || {
+            let mut archive = message_cache::CodexArchiveReader::open(&path).unwrap();
+            std::io::copy(&mut archive, &mut std::io::sink()).unwrap();
+            archive
+        };
+        let old_archive = read_archive();
         let tmp = session_dir.join("archive.jsonl.zst.tmp");
         write_zst(
             &tmp,
@@ -27341,20 +27412,17 @@ mod tests {
             ),
         );
         std::fs::rename(&tmp, &path).unwrap();
-        assert!(message_cache::SourceFingerprint::from_codex_archive_file(
-            &path,
-            &mut old_file,
-            Some(&before_meta),
-        )
-        .is_none());
-        drop(old_file);
+        assert!(message_cache::SourceFingerprint::from_codex_archive(&path, old_archive).is_none());
+        // An archive that was not read to its end has no complete digest.
+        let unread = message_cache::CodexArchiveReader::open(&path).unwrap();
+        assert!(message_cache::SourceFingerprint::from_codex_archive(&path, unread).is_none());
 
-        // Equal-size in-place overwrite with restored mtime must also be rejected on Unix.
-        #[cfg(unix)]
+        // An equal-size in-place overwrite with restored mtime must not bind the
+        // bytes already read to the new file. Unix ctime rejects it outright.
+        // Elsewhere the digest of the old bytes misses on the next check.
         {
-            let mut in_place_file = std::fs::File::open(&path).unwrap();
-            let in_place_before = in_place_file.metadata().unwrap();
-            let orig_mtime = in_place_before.modified().unwrap();
+            let in_place = read_archive();
+            let orig_mtime = path.metadata().unwrap().modified().unwrap();
             let mut mutated = std::fs::read(&path).unwrap();
             assert!(!mutated.is_empty());
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -27365,16 +27433,15 @@ mod tests {
                 writer.write_all(&mutated).unwrap();
                 writer.set_modified(orig_mtime).unwrap();
             }
-            assert!(
-                message_cache::SourceFingerprint::from_codex_archive_file(
-                    &path,
-                    &mut in_place_file,
-                    Some(&in_place_before),
-                )
-                .is_none(),
-                "in-place equal-size overwrite with restored mtime must not reuse stale generation"
-            );
-            drop(in_place_file);
+            let stale = message_cache::SourceFingerprint::from_codex_archive(&path, in_place);
+            #[cfg(unix)]
+            assert!(stale.is_none());
+            if let Some(stale) = stale {
+                assert!(matches!(
+                    message_cache::SourceFingerprint::check_codex_path(&path, Some(&stale)),
+                    Some(message_cache::FingerprintStatus::Changed(_))
+                ));
+            }
             // Restore valid bytes before the next scan assertion below.
             mutated[0] ^= 0xff;
             std::fs::write(&path, &mutated).unwrap();

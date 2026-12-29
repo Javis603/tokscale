@@ -383,49 +383,42 @@ impl SourceFingerprint {
     /// the existing cache wire layout, so retained-history cache formats do not
     /// need a lossy global migration for this Codex-only parser input.
     pub(crate) fn from_codex_path(path: &Path) -> Option<Self> {
-        let mut fingerprint = Self::from_path(path)?;
-        if crate::sessions::utils::is_zst_path(path) {
-            fingerprint
-                .related_files
-                .push(codex_archive_limit_fingerprint(path));
+        if !crate::sessions::utils::is_zst_path(path) {
+            return Self::from_path(path);
         }
-        Some(fingerprint)
+        let mut archive = CodexArchiveReader::open(path).ok()?;
+        let mut buffer = [0_u8; HASH_BUFFER_BYTES];
+        while archive.read(&mut buffer).ok()? != 0 {}
+        Self::from_codex_archive(path, archive)
     }
 
-    /// Fingerprint a decoded `.zst` Codex rollout from the exact open `File`
-    /// descriptor that was decompressed. Returns `None` if `path` was replaced
-    /// or modified between open and completion so decoded rows from an older
-    /// file generation can never be bound to a newer file's fingerprint.
-    pub(crate) fn from_codex_archive_file(
-        path: &Path,
-        file: &mut File,
-        before_meta: Option<&std::fs::Metadata>,
-    ) -> Option<Self> {
-        let before_meta = before_meta?;
-        let generation_intact = |file: &File| {
-            file.metadata()
-                .ok()
-                .is_some_and(|meta| same_file_generation(before_meta, &meta))
-                && path
-                    .metadata()
-                    .ok()
-                    .is_some_and(|meta| same_file_generation(before_meta, &meta))
-        };
-        if !generation_intact(file) {
+    /// Fingerprint a `.zst` Codex rollout from the reader that consumed it, so
+    /// the digest covers the same bytes that were decoded. Returns `None` if
+    /// the archive was not read to its end, or if `path` was replaced or
+    /// modified since it was opened.
+    pub(crate) fn from_codex_archive(path: &Path, mut archive: CodexArchiveReader) -> Option<Self> {
+        let opened = archive.opened?;
+        let size = opened.len();
+        if archive.bytes_read != size {
             return None;
         }
-        let size = before_meta.len();
-        let modified_ns = before_meta
+        let modified_ns = opened
             .modified()
             .ok()?
             .duration_since(UNIX_EPOCH)
             .ok()?
             .as_nanos() as u64;
-        let sample_hashes = compute_sample_hashes_from_file(file, size)?;
-        let content_hash = hash_prefix_from_file(file, size)?;
-        if !generation_intact(file) {
+        let sample_hashes = compute_sample_hashes_from_file(&mut archive.file, size)?;
+        if !same_file_generation(&opened, &archive.file.metadata().ok()?)
+            || !same_file_generation(&opened, &path.metadata().ok()?)
+        {
             return None;
         }
+        // The tag keeps the digest distinct from the zero sentinel. SHA-256
+        // digests written by earlier versions miss once and are replaced.
+        let mut content_hash = [0; 32];
+        content_hash[..4].copy_from_slice(&archive.crc.to_le_bytes());
+        content_hash[4..10].copy_from_slice(b"crc32c");
         Some(Self {
             size,
             modified_ns,
@@ -1214,6 +1207,50 @@ impl SourceFingerprint {
             content_hash,
             related_files,
         })
+    }
+}
+
+/// Reads a `.zst` Codex rollout while computing CRC32C over its compressed
+/// bytes. Every warm scan checks whole archives, and CRC32C is hardware
+/// accelerated on both arm64 and x86_64. It detects changed files, not
+/// deliberate collisions.
+pub(crate) struct CodexArchiveReader {
+    file: File,
+    opened: Option<fs::Metadata>,
+    bytes_read: u64,
+    crc: u32,
+}
+
+impl CodexArchiveReader {
+    pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        Ok(Self {
+            opened: file.metadata().ok(),
+            file,
+            bytes_read: 0,
+            crc: 0,
+        })
+    }
+
+    /// Compressed size when the archive was opened, if it could be read.
+    pub(crate) fn opened_size(&self) -> Option<u64> {
+        self.opened.as_ref().map(fs::Metadata::len)
+    }
+
+    pub(crate) fn rewind(&mut self) -> std::io::Result<()> {
+        self.file.rewind()?;
+        self.bytes_read = 0;
+        self.crc = 0;
+        Ok(())
+    }
+}
+
+impl Read for CodexArchiveReader {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.file.read(buffer)?;
+        self.crc = crc32c::crc32c_append(self.crc, &buffer[..read]);
+        self.bytes_read += read as u64;
+        Ok(read)
     }
 }
 
@@ -6464,19 +6501,14 @@ fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn hash_prefix_from_file(file: &mut File, len: u64) -> Option<[u8; 32]> {
+fn hash_prefix(path: &Path, len: u64) -> Option<[u8; 32]> {
     #[cfg(test)]
     FULL_HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
 
-    file.seek(SeekFrom::Start(0)).ok()?;
-    let mut hasher = Sha256::new();
-    hash_next(file, &mut hasher, len)?;
-    Some(hasher.finalize().into())
-}
-
-fn hash_prefix(path: &Path, len: u64) -> Option<[u8; 32]> {
     let mut file = File::open(path).ok()?;
-    hash_prefix_from_file(&mut file, len)
+    let mut hasher = Sha256::new();
+    hash_next(&mut file, &mut hasher, len)?;
+    Some(hasher.finalize().into())
 }
 
 fn hash_next(file: &mut File, hasher: &mut Sha256, mut remaining: u64) -> Option<()> {
