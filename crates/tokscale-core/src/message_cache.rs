@@ -384,13 +384,49 @@ impl SourceFingerprint {
     /// the existing cache wire layout, so retained-history cache formats do not
     /// need a lossy global migration for this Codex-only parser input.
     pub(crate) fn from_codex_path(path: &Path) -> Option<Self> {
-        let mut fingerprint = Self::from_path(path)?;
-        if crate::sessions::utils::is_zst_path(path) {
-            fingerprint
-                .related_files
-                .push(codex_archive_limit_fingerprint(path));
+        if !crate::sessions::utils::is_zst_path(path) {
+            return Self::from_path(path);
         }
-        Some(fingerprint)
+        let mut archive = CodexArchiveReader::open(path).ok()?;
+        let mut buffer = [0_u8; HASH_BUFFER_BYTES];
+        while archive.read(&mut buffer).ok()? != 0 {}
+        Self::from_codex_archive(path, archive)
+    }
+
+    /// Fingerprint a `.zst` Codex rollout from the reader that consumed it, so
+    /// the digest covers the same bytes that were decoded. Returns `None` if
+    /// the archive was not read to its end, or if `path` was replaced or
+    /// modified since it was opened.
+    pub(crate) fn from_codex_archive(path: &Path, mut archive: CodexArchiveReader) -> Option<Self> {
+        let opened = archive.opened?;
+        let size = opened.len();
+        if archive.bytes_read != size {
+            return None;
+        }
+        let modified_ns = opened
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos() as u64;
+        let sample_hashes = compute_sample_hashes_from_file(&mut archive.file, size)?;
+        if !same_file_generation(&opened, &archive.file.metadata().ok()?)
+            || !same_file_generation(&opened, &path.metadata().ok()?)
+        {
+            return None;
+        }
+        // The tag keeps the digest distinct from the zero sentinel. SHA-256
+        // digests written by earlier versions miss once and are replaced.
+        let mut content_hash = [0; 32];
+        content_hash[..4].copy_from_slice(&archive.crc.to_le_bytes());
+        content_hash[4..10].copy_from_slice(b"crc32c");
+        Some(Self {
+            size,
+            modified_ns,
+            sample_hashes,
+            content_hash,
+            related_files: vec![codex_archive_limit_fingerprint(path)],
+        })
     }
 
     #[cfg(test)]
@@ -530,27 +566,22 @@ impl SourceFingerprint {
             return Self::check_path_samples_only(path, cached);
         }
 
-        if let Some(cached) = cached {
-            let expected = codex_archive_limit_fingerprint(path);
-            if cached.related_files.as_slice() == [expected]
-                && primary_fingerprint_matches(path, cached)?
-            {
-                return Some(FingerprintStatus::Unchanged);
-            }
-        }
-
-        Self::from_codex_path(path).map(FingerprintStatus::Changed)
+        // Independent zstd frames can be replaced between sample windows
+        // without changing length or mtime. Verify the compressed bytes, which
+        // avoids decoding the archive and also checks the decoded-size limit.
+        let current = Self::from_codex_path(path)?;
+        Some(if cached == Some(&current) {
+            FingerprintStatus::Unchanged
+        } else {
+            FingerprintStatus::Changed(current)
+        })
     }
 
     fn codex_path_matches(path: &Path, cached: &Self) -> bool {
-        let related_match = if crate::sessions::utils::is_zst_path(path) {
-            cached.related_files.as_slice() == [codex_archive_limit_fingerprint(path)]
-        } else {
-            cached.related_files.is_empty()
-        };
-        related_match
-            && primary_fingerprint_matches(path, cached) == Some(true)
-            && metadata_signature(path).ok() == Some((cached.size, cached.modified_ns))
+        matches!(
+            Self::check_codex_path(path, Some(cached)),
+            Some(FingerprintStatus::Unchanged)
+        ) && codex_snapshot_matches(path, cached)
     }
 
     /// Check the source without computing a whole-file hash on a miss.
@@ -1177,6 +1208,50 @@ impl SourceFingerprint {
             content_hash,
             related_files,
         })
+    }
+}
+
+/// Reads a `.zst` Codex rollout while computing CRC32C over its compressed
+/// bytes. Every warm scan checks whole archives, and CRC32C is hardware
+/// accelerated on both arm64 and x86_64. It detects changed files, not
+/// deliberate collisions.
+pub(crate) struct CodexArchiveReader {
+    file: File,
+    opened: Option<fs::Metadata>,
+    bytes_read: u64,
+    crc: u32,
+}
+
+impl CodexArchiveReader {
+    pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        Ok(Self {
+            opened: file.metadata().ok(),
+            file,
+            bytes_read: 0,
+            crc: 0,
+        })
+    }
+
+    /// Compressed size when the archive was opened, if it could be read.
+    pub(crate) fn opened_size(&self) -> Option<u64> {
+        self.opened.as_ref().map(fs::Metadata::len)
+    }
+
+    pub(crate) fn rewind(&mut self) -> std::io::Result<()> {
+        self.file.rewind()?;
+        self.bytes_read = 0;
+        self.crc = 0;
+        Ok(())
+    }
+}
+
+impl Read for CodexArchiveReader {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.file.read(buffer)?;
+        self.crc = crc32c::crc32c_append(self.crc, &buffer[..read]);
+        self.bytes_read += read as u64;
+        Ok(read)
     }
 }
 
@@ -4851,7 +4926,7 @@ impl SourceMessageCache {
         let key = CacheKey::new(identity, path);
         let mut state = self.state();
         self.ensure_namespace_loaded(&mut state, identity.namespace);
-        let Some((shard, mut indexed)) = state.indexed_codex.remove(&key) else {
+        let Some((shard, indexed)) = state.indexed_codex.remove(&key) else {
             return CodexCacheLookup::Full({
                 drop(state);
                 self.take_bucket(identity, &key).map(Box::new)
@@ -4862,13 +4937,15 @@ impl SourceMessageCache {
             .insert(key, indexed.fingerprint.clone());
         drop(state);
 
-        if let (Some(use_summary), Some(summary)) = (use_summary, indexed.summary.take()) {
-            if use_summary(
-                &summary,
-                (indexed.fingerprint.modified_ns / 1_000_000) as i64,
-            ) && SourceFingerprint::codex_path_matches(path, &indexed.fingerprint)
-            {
-                return CodexCacheLookup::History(summary);
+        if let Some(use_summary) = use_summary {
+            if let Some(summary) = indexed.read_summary(&shard) {
+                if use_summary(
+                    &summary,
+                    (indexed.fingerprint.modified_ns / 1_000_000) as i64,
+                ) && SourceFingerprint::codex_path_matches(path, &indexed.fingerprint)
+                {
+                    return CodexCacheLookup::History(summary);
+                }
             }
         }
         if let Some(entry) = indexed.read_payload(&shard) {
@@ -5557,6 +5634,11 @@ fn read_shard_with_limit_unchecked(
 
     if identity.namespace == ClientId::Codex.as_str() && identity.parser_version >= 21 {
         if envelope.format_version != CODEX_CACHE_FORMAT_VERSION {
+            return ShardReadStatus::Stale;
+        }
+        if !codex_index::valid_envelope_checksum(&bytes, envelope.payload) {
+            // Codex is live-source only. Stale shards are rebuilt on save,
+            // while Invalid would preserve the bad bytes on every scan.
             return ShardReadStatus::Stale;
         }
         type CodexWireEntry = (CachedSourceEntry, Vec<Option<String>>);
@@ -6315,6 +6397,35 @@ fn read_sample_hash(file: &mut File, offset: u64, len: usize) -> Option<FileSamp
     })
 }
 
+fn same_file_generation(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    if left.len() != right.len() || left.modified().ok() != right.modified().ok() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if left.dev() != right.dev()
+            || left.ino() != right.ino()
+            || left.ctime() != right.ctime()
+            || left.ctime_nsec() != right.ctime_nsec()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn compute_sample_hashes_from_file(file: &mut File, size: u64) -> Option<Vec<FileSampleHash>> {
+    if size == 0 {
+        return Some(Vec::new());
+    }
+
+    sample_offsets(size)
+        .into_iter()
+        .map(|(offset, len)| read_sample_hash(file, offset, len))
+        .collect()
+}
+
 fn compute_sample_hashes(path: &Path, size: u64) -> Option<Vec<FileSampleHash>> {
     if path.metadata().ok()?.is_dir() {
         return Some(Vec::new());
@@ -6324,11 +6435,7 @@ fn compute_sample_hashes(path: &Path, size: u64) -> Option<Vec<FileSampleHash>> 
     }
 
     let mut file = File::open(path).ok()?;
-    let offsets = sample_offsets(size);
-    offsets
-        .into_iter()
-        .map(|(offset, len)| read_sample_hash(&mut file, offset, len))
-        .collect()
+    compute_sample_hashes_from_file(&mut file, size)
 }
 
 fn sample_offsets(size: u64) -> Vec<(u64, usize)> {
@@ -16611,13 +16718,15 @@ mod tests {
         };
         assert_eq!(full.messages[0].session_id, "codex-session");
         cache.save_if_dirty();
-        assert!(fs::read(&shard).unwrap().starts_with(&v2));
+        let upgraded = fs::read(&shard).unwrap();
+        assert!(upgraded.starts_with(&v2));
+        assert!(upgraded.ends_with(b"TCXIDX05"));
 
         {
             let mut cache = SourceMessageCache::load().with_codex_mode(CodexReadMode::Indexed);
             cache.preload_namespace(ClientId::Codex.as_str(), [&source]);
             let key = CacheKey::new(identity, &source);
-            assert!(cache.state().indexed_codex[&key].1.summary.is_none());
+            assert_eq!(cache.state().indexed_codex[&key].1.summary_len, 0);
             let full = cache.take(identity, &source).expect("indexed payload");
             assert_eq!(full.messages[0].session_id, "codex-session");
         }
@@ -16636,23 +16745,77 @@ mod tests {
             ),
             CodexCacheLookup::History(_)
         ));
-        // Leave the index intact while corrupting the payload so an indexed
-        // lookup must fall back to the canonical reader.
+        // A decodable edit must not bypass the checksum via the bulk decoder.
+        // Check the invalid UTF-8 case as well.
         let indexed_bytes = fs::read(&shard).unwrap();
-        let mut damaged = indexed_bytes.clone();
-        let session = damaged[..v2.len()]
+        let session = indexed_bytes[..v2.len()]
             .windows(b"codex-session".len())
             .position(|bytes| bytes == b"codex-session")
             .unwrap();
-        damaged[session] = 0xff;
         drop(cache);
-        fs::write(&shard, damaged).unwrap();
-        let cache = SourceMessageCache::load().with_codex_mode(CodexReadMode::IndexedWithHistory);
-        assert!(matches!(
-            cache.take_codex(&source, Some(|_: &CodexHistory, _| true)),
-            CodexCacheLookup::Full(None)
-        ));
-        drop(cache);
+        for replacement in [b'C', 0xff] {
+            let mut damaged = indexed_bytes.clone();
+            damaged[session] = replacement;
+            fs::write(&shard, damaged).unwrap();
+            assert!(matches!(
+                read_shard(&shard, identity),
+                ShardReadStatus::Stale
+            ));
+            let cache =
+                SourceMessageCache::load().with_codex_mode(CodexReadMode::IndexedWithHistory);
+            assert!(matches!(
+                cache.take_codex(&source, Some(|_: &CodexHistory, _| true)),
+                CodexCacheLookup::Full(None)
+            ));
+            drop(cache);
+        }
+        // Corrupting both the TCXIDX05 magic and a payload byte must still reject the shard
+        // rather than treating it as an unchecked legacy envelope.
+        {
+            let mut damaged_magic = indexed_bytes.clone();
+            damaged_magic[session] = b'C';
+            let last = damaged_magic.len() - 1;
+            damaged_magic[last] ^= 0xff;
+            fs::write(&shard, &damaged_magic).unwrap();
+            assert!(
+                matches!(read_shard(&shard, identity), ShardReadStatus::Stale),
+                "damaged v5 footer magic plus payload edit must be rejected as Stale"
+            );
+            let cache =
+                SourceMessageCache::load().with_codex_mode(CodexReadMode::IndexedWithHistory);
+            assert!(matches!(
+                cache.take_codex(&source, Some(|_: &CodexHistory, _| true)),
+                CodexCacheLookup::Full(None)
+            ));
+            drop(cache);
+        }
+        // A genuine legacy TCXIDX04 shard with a valid SHA-256 footer remains readable for
+        // seamless upgrade, while a corrupted TCXIDX04 shard is rejected as Stale.
+        {
+            let env: CachedShardEnvelope = bincode::options().deserialize(&v2).unwrap();
+            let fake_index = b"legacy-v4-index-bytes";
+            let mut v4_shard = v2.clone();
+            v4_shard.extend_from_slice(fake_index);
+            let mut hasher = Sha256::new();
+            hasher.update(&env.payload);
+            hasher.update(fake_index);
+            let digest = hasher.finalize();
+            v4_shard.extend_from_slice(&(fake_index.len() as u64).to_le_bytes());
+            v4_shard.extend_from_slice(&digest);
+            v4_shard.extend_from_slice(b"TCXIDX04");
+            fs::write(&shard, &v4_shard).unwrap();
+            assert!(matches!(
+                read_shard(&shard, identity),
+                ShardReadStatus::Loaded(_)
+            ));
+            let mut v4_corrupt = v4_shard.clone();
+            v4_corrupt[session] = b'C';
+            fs::write(&shard, &v4_corrupt).unwrap();
+            assert!(matches!(
+                read_shard(&shard, identity),
+                ShardReadStatus::Stale
+            ));
+        }
         fs::write(&shard, indexed_bytes).unwrap();
         let mut cache =
             SourceMessageCache::load().with_codex_mode(CodexReadMode::IndexedWithHistory);

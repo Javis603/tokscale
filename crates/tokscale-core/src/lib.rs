@@ -2662,11 +2662,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         is_headless: bool,
     ) -> CodexSourceOutcome {
         let fallback_timestamp = sessions::utils::file_modified_timestamp_ms(path);
-        let parsed = sessions::codex::parse_codex_file_incremental(
-            path,
-            0,
-            sessions::codex::CodexParseState::default(),
-        );
+        let parsed = sessions::codex::parse_codex_file_for_cache(path);
         let turn_coverage = parsed.state.turn_coverage.clone();
         let missing_usage = (
             parsed.is_missing_usage(),
@@ -2681,7 +2677,14 @@ fn parse_all_messages_streaming<S: MessageSink>(
             fallback_timestamp,
             None,
         );
-        if !parsed.parse_succeeded || parsed.unresolved_model_events {
+        // Live `.jsonl` rollouts with unresolved model events stay uncached so a
+        // later appended `turn_context` cannot be bypassed by incremental resume.
+        // Compressed `.zst` archives are never incrementally resumed (any change
+        // on disk changes the fingerprint and triggers a full reparse), so caching
+        // them avoids re-decompressing hundreds of MiB on every warm scan.
+        if !parsed.parse_succeeded
+            || (parsed.unresolved_model_events && !sessions::utils::is_zst_path(path))
+        {
             return (
                 CachedParseOutcome {
                     messages,
@@ -2701,7 +2704,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             parsed.consumed_offset,
             parsed.state,
             parsed.fallback_timestamp_indices,
-            None,
+            parsed.archive_fingerprint,
         );
 
         (
@@ -2745,12 +2748,14 @@ fn parse_all_messages_streaming<S: MessageSink>(
         fallback_timestamp_indices: Vec<usize>,
         verified: Option<message_cache::SourceFingerprint>,
     ) -> Option<message_cache::CachedSourceEntry> {
+        let is_zst = sessions::utils::is_zst_path(path);
         let fingerprint = match verified {
             Some(fp) if message_cache::codex_snapshot_matches(path, &fp) => fp,
             Some(_) => return None,
+            None if is_zst => return None,
             None => message_cache::SourceFingerprint::from_codex_path(path)?,
         };
-        let codex_incremental = if sessions::utils::is_zst_path(path) {
+        let codex_incremental = if is_zst {
             message_cache::CodexIncrementalCache {
                 state,
                 consumed_offset: fingerprint.size,
@@ -27680,6 +27685,251 @@ mod tests {
                 )
                 .is_some());
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn codex_archive_replacement_between_samples_invalidates_both_warm_paths() {
+        let cache_home = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _env = redirect_cache_home(cache_home.path());
+        let dir = client_scan_root(home.path(), ClientId::Codex);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("arch.jsonl.zst");
+        let scan = || {
+            parse_all_messages_with_pricing(home.path().to_str().unwrap(), &["codex".into()], None)
+        };
+        // Three independent frames keep the changed record between sample windows.
+        let mut seed = 123u32;
+        let mut noise = |n| {
+            let text: String = (0..n)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    char::from_digit(seed & 15, 16).unwrap()
+                })
+                .collect();
+            let row = format!("{{\"type\":\"other\",\"text\":\"{text}\"}}\n");
+            zstd::bulk::compress(row.as_bytes(), 1).unwrap()
+        };
+        let before = noise(60_000);
+        let after = noise(440_000);
+        let archive = |input| {
+            let usage =
+                serde_json::json!({"input_tokens":input,"cached_input_tokens":2,"output_tokens":3});
+            let meta = serde_json::json!({"type":"session_meta","payload":{"id":"sess-0","source":"interactive","model_provider":"openai"}});
+            let row = serde_json::json!({"timestamp":"2026-04-27T10:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":usage,"last_token_usage":usage}}});
+            let frame = zstd::bulk::compress(format!("{meta}\n{row}\n").as_bytes(), 1).unwrap();
+            [before.as_slice(), &frame, &after].concat()
+        };
+        std::fs::write(&path, archive(100)).unwrap();
+        for _ in 0..2 {
+            assert_eq!(scan()[0].tokens.input, 98);
+        }
+        let old = message_cache::SourceFingerprint::from_codex_path(&path).unwrap();
+        let tmp = dir.join("replacement");
+        std::fs::write(&tmp, archive(101)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(path.metadata().unwrap().modified().unwrap())
+            .unwrap();
+        crate::fs_atomic::replace_file(&tmp, &path).unwrap();
+        let new = message_cache::SourceFingerprint::from_codex_path(&path).unwrap();
+        assert_eq!(
+            (old.size, old.modified_ns, &old.sample_hashes),
+            (new.size, new.modified_ns, &new.sample_hashes)
+        );
+        assert_ne!(old.content_hash, new.content_hash);
+        let cache = message_cache::SourceMessageCache::load()
+            .with_codex_mode(message_cache::CodexReadMode::IndexedWithHistory);
+        let stale_history = matches!(
+            cache.take_codex(&path, Some(|_: &message_cache::CodexHistory, _| true)),
+            message_cache::CodexCacheLookup::History(_)
+        );
+        drop(cache);
+        let fresh_input = || {
+            let messages = scan();
+            assert_eq!(messages.len(), 1);
+            messages[0].tokens.input
+        };
+        assert_eq!(
+            (stale_history, fresh_input(), fresh_input()),
+            (false, 99, 99)
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn codex_archive_entries_with_legacy_digests_miss_once_and_upgrade() {
+        let cache_home = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _env = redirect_cache_home(cache_home.path());
+        let dir = client_scan_root(home.path(), ClientId::Codex);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy.jsonl.zst");
+        let usage =
+            serde_json::json!({"input_tokens":100,"cached_input_tokens":2,"output_tokens":3});
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":"sess-0","source":"interactive","model_provider":"openai"}});
+        let model = serde_json::json!({"type":"turn_context","payload":{"model":"gpt-5.5"}});
+        let row = serde_json::json!({"timestamp":"2026-04-27T10:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":usage,"last_token_usage":usage}}});
+        let body = format!("{meta}\n{model}\n{row}\n");
+        std::fs::write(&path, zstd::encode_all(body.as_bytes(), 0).unwrap()).unwrap();
+        let scan = || {
+            let rows = parse_all_messages_with_pricing(
+                home.path().to_str().unwrap(),
+                &["codex".into()],
+                None,
+            );
+            assert_eq!(rows.len(), 1);
+            rows[0].tokens.input
+        };
+        let identity = message_cache::CacheIdentity::for_client(ClientId::Codex);
+        let cached = || {
+            message_cache::SourceMessageCache::load()
+                .get(identity, &path)
+                .unwrap()
+        };
+        assert_eq!(scan(), 98);
+        let current = cached();
+        assert_eq!(
+            current.fingerprint,
+            message_cache::SourceFingerprint::from_codex_path(&path).unwrap()
+        );
+        let limit = &current.fingerprint.related_files;
+        assert_eq!((limit.len(), limit[0].content_hash), (1, [0; 32]));
+
+        // Earlier versions stored SHA-256 beside the same all-zero limit marker.
+        // Also cover an entry that carries no whole-file digest at all.
+        let sha256 = message_cache::SourceFingerprint::from_path(&path)
+            .unwrap()
+            .content_hash;
+        for digest in [sha256, [0; 32]] {
+            let mut legacy = current.clone();
+            legacy.fingerprint.content_hash = digest;
+            legacy.codex_incremental.as_mut().unwrap().prefix_hash = digest;
+            legacy.messages[0].tokens.input = 7777;
+            let mut cache = message_cache::SourceMessageCache::load();
+            cache.insert(legacy);
+            cache.save_if_dirty();
+            assert_eq!(cached().fingerprint.content_hash, digest);
+
+            let cache = message_cache::SourceMessageCache::load()
+                .with_codex_mode(message_cache::CodexReadMode::IndexedWithHistory);
+            assert!(!matches!(
+                cache.take_codex(&path, Some(|_: &message_cache::CodexHistory, _| true)),
+                message_cache::CodexCacheLookup::History(_)
+            ));
+            drop(cache);
+            assert_eq!((scan(), scan()), (98, 98));
+            assert_eq!(cached().fingerprint, current.fingerprint);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_codex_cache_persists_zst_archive_and_rejects_atomic_replace() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+
+        let session_dir = client_scan_root(source_home.path(), ClientId::Codex);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let path = session_dir.join("archive.jsonl.zst");
+        let write_zst = |dst: &std::path::Path, body: &str| {
+            std::fs::write(dst, zstd::stream::encode_all(body.as_bytes(), 0).unwrap()).unwrap();
+        };
+        let scan = || {
+            parse_all_messages_with_pricing(
+                source_home.path().to_str().unwrap(),
+                &["codex".to_string()],
+                None,
+            )
+        };
+        let initial = concat!(
+            r#"{"type":"session_meta","payload":{"source":"interactive","model_provider":"openai"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-04-27T10:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"cached_input_tokens":2,"output_tokens":3},"last_token_usage":{"input_tokens":10,"cached_input_tokens":2,"output_tokens":3}}}}"#,
+            "\n"
+        );
+        write_zst(&path, initial);
+
+        // Non-caching parses must skip computing the compressed-file admission fingerprint.
+        assert!(sessions::codex::parse_codex_file_incremental(
+            &path,
+            0,
+            sessions::codex::CodexParseState::default(),
+        )
+        .archive_fingerprint
+        .is_none());
+
+        let initial_messages = scan();
+        assert_eq!(initial_messages.len(), 1);
+        assert_eq!(initial_messages[0].model_id, "unknown");
+        assert!(message_cache::SourceMessageCache::load()
+            .get(
+                message_cache::CacheIdentity::for_client(ClientId::Codex),
+                &path
+            )
+            .is_some());
+
+        // Atomic rename while the old descriptor is open must not bind old data to the new path.
+        let read_archive = || {
+            let mut archive = message_cache::CodexArchiveReader::open(&path).unwrap();
+            std::io::copy(&mut archive, &mut std::io::sink()).unwrap();
+            archive
+        };
+        let old_archive = read_archive();
+        let tmp = session_dir.join("archive.jsonl.zst.tmp");
+        write_zst(
+            &tmp,
+            &format!(
+                "{initial}{}\n",
+                r#"{"timestamp":"2026-04-27T10:00:04Z","type":"turn_context","payload":{"model":"gpt-5.5"}}"#
+            ),
+        );
+        std::fs::rename(&tmp, &path).unwrap();
+        assert!(message_cache::SourceFingerprint::from_codex_archive(&path, old_archive).is_none());
+        // An archive that was not read to its end has no complete digest.
+        let unread = message_cache::CodexArchiveReader::open(&path).unwrap();
+        assert!(message_cache::SourceFingerprint::from_codex_archive(&path, unread).is_none());
+
+        // An equal-size in-place overwrite with restored mtime must not bind the
+        // bytes already read to the new file. Unix ctime rejects it outright.
+        // Elsewhere the digest of the old bytes misses on the next check.
+        {
+            let in_place = read_archive();
+            let orig_mtime = path.metadata().unwrap().modified().unwrap();
+            let mut mutated = std::fs::read(&path).unwrap();
+            assert!(!mutated.is_empty());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            mutated[0] ^= 0xff;
+            {
+                use std::io::Write;
+                let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                writer.write_all(&mutated).unwrap();
+                writer.set_modified(orig_mtime).unwrap();
+            }
+            let stale = message_cache::SourceFingerprint::from_codex_archive(&path, in_place);
+            #[cfg(unix)]
+            assert!(stale.is_none());
+            if let Some(stale) = stale {
+                assert!(matches!(
+                    message_cache::SourceFingerprint::check_codex_path(&path, Some(&stale)),
+                    Some(message_cache::FingerprintStatus::Changed(_))
+                ));
+            }
+            // Restore valid bytes before the next scan assertion below.
+            mutated[0] ^= 0xff;
+            std::fs::write(&path, &mutated).unwrap();
+        }
+
+        // Next scan sees the replacement and reparses from offset 0 with the resolved model.
+        let updated = scan();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].model_id, "gpt-5.5");
     }
 
     #[test]
