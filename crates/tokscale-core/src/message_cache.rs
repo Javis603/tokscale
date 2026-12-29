@@ -920,6 +920,39 @@ impl SourceFingerprint {
         Self::check_path_with_related_mode_and_primary(path, related, cached, mode, primary_matches)
     }
 
+    // An empty log can acquire usage between sample windows with no change
+    // to length or mtime. Verify the primary digest on both transitions
+    // (empty to active and back), retaining Grok's sidecar checks.
+    pub(crate) fn check_usage_log(
+        path: &Path,
+        cached: Option<&Self>,
+        related: impl IntoIterator<Item = (String, PathBuf)>,
+    ) -> Option<FingerprintStatus> {
+        let mut current =
+            Self::from_path_with_related_mode(path, related, ContentHashMode::SamplesOnly)?;
+        // These disposable entries never resume a prefix. Hash every byte
+        // with the standard library hasher in bounded, fixed-size chunks.
+        // A change of hash algorithm across Rust versions only causes a miss.
+        let mut file = File::open(path).ok()?;
+        let mut hasher = std::hash::DefaultHasher::new();
+        let mut buffer = [0; HASH_BUFFER_BYTES];
+        let mut left = current.size;
+        while left > 0 {
+            let n = left.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..n]).ok()?;
+            hasher.write(&buffer[..n]);
+            left -= n as u64;
+        }
+        current.content_hash[..8].copy_from_slice(&hasher.finish().to_le_bytes());
+        // Distinguish even an empty file from legacy sample-only entries.
+        current.content_hash[8] = 1;
+        Some(if cached == Some(&current) {
+            FingerprintStatus::Unchanged
+        } else {
+            FingerprintStatus::Changed(current)
+        })
+    }
+
     pub(crate) fn check_grok_path_samples_only(
         path: &Path,
         cached: Option<&Self>,
@@ -11283,10 +11316,17 @@ mod tests {
         };
         let mut by_shard: HashMap<CacheShardKey, Vec<CachedSourceEntry>> = HashMap::new();
         for path in transcripts {
+            // Only the parser identity should differ. Use the same whole-log
+            // fingerprint as a cold scan so the current shard is a real hit.
+            let Some(FingerprintStatus::Changed(fingerprint)) =
+                SourceFingerprint::check_usage_log(path, None, [])
+            else {
+                panic!("an installed transcript must fingerprint");
+            };
             let entry = CachedSourceEntry::new(
                 seeded_identity,
                 path,
-                SourceFingerprint::from_path(path).expect("an installed transcript fingerprints"),
+                fingerprint,
                 vec![marker.clone()],
                 Vec::new(),
                 None,

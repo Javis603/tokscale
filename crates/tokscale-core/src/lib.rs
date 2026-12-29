@@ -5163,7 +5163,17 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 pricing,
                 price_window,
                 HistoryRetention::LiveFileOnly,
-                message_cache::SourceFingerprint::check_grok_path_samples_only,
+                |path, cached| {
+                    if path.file_name().is_some_and(|n| n == "unified.jsonl") {
+                        message_cache::SourceFingerprint::check_usage_log(
+                            path,
+                            cached,
+                            sessions::grok::grok_related_paths(path),
+                        )
+                    } else {
+                        message_cache::SourceFingerprint::check_grok_path_samples_only(path, cached)
+                    }
+                },
                 |path, _| {
                     let (messages, cache_empty) =
                         sessions::grok::parse_grok_file_with_empty_cacheable(path);
@@ -5973,7 +5983,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 pricing,
                 price_window,
                 HistoryRetention::LiveFileOnly,
-                message_cache::SourceFingerprint::check_path_samples_only,
+                |path, cached| message_cache::SourceFingerprint::check_usage_log(path, cached, []),
                 |path, _| {
                     let parsed = parse_dsh_source(path, &dsh_warnings);
                     SourceParse {
@@ -14391,6 +14401,67 @@ mod tests {
         let unique = dedupe_antigravity_family_messages(vec![cached, without_id]);
         assert_eq!(unique.len(), 2);
         assert_eq!(unique[0].duration_ms, None);
+    }
+
+    #[test]
+    #[serial]
+    fn dsh_and_grok_detect_replacements_between_samples() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let _env = redirect_cache_home(cfg.path());
+        let scan = || {
+            parse_all_messages_with_pricing(
+                home.path().to_str().unwrap(),
+                &["dsh".into(), "grok".into()],
+                None,
+            )
+        };
+        let sources = [
+            (
+                ".dsh/sessions/--proj--/sess-0/session.v4.jsonl",
+                r#"{"type":"session","version":4,"id":"sess-0","createdAt":1793951070851}"#,
+                r#"{"type":"assistant/message","time":1793951071000,"data":{"turn":1,"message":{"id":"call-0","source":{"provider":"deepseek","model":"deepseek-chat"}},"usage":{"inputTokens":100,"outputTokens":25}}}"#,
+            ),
+            (
+                ".grok/logs/unified.jsonl",
+                r#"{"ts":"2026-12-03T15:15:16.584Z","src":"shell","pid":1,"lvl":"info","msg":"startup"}"#,
+                r#"{"ts":"2026-12-03T15:15:17.000Z","pid":1,"sid":"sess-grok","msg":"shell.turn.inference_done","ctx":{"loop_index":1,"prompt_tokens":100,"cached_prompt_tokens":20,"completion_tokens":15,"reasoning_tokens":0}}"#,
+            ),
+        ];
+        for active in [false, true, false] {
+            for (relative, header, event) in sources {
+                let file = home.path().join(relative);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                let tmp = file.with_extension("tmp");
+                let body = if active { event } else { "{}" };
+                let text = format!(
+                    "{header}\n{}{body:width$}\n{}",
+                    "{}\n".repeat(9000),
+                    "{}\n".repeat(60000),
+                    width = event.len()
+                );
+                std::fs::write(&tmp, text).unwrap();
+                if let Ok(old) = file.metadata() {
+                    assert_eq!(tmp.metadata().unwrap().len(), old.len());
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&tmp)
+                        .unwrap()
+                        .set_modified(old.modified().unwrap())
+                        .unwrap();
+                }
+                crate::fs_atomic::replace_file(&tmp, &file).unwrap();
+            }
+            for _ in 0..2 {
+                let rows = scan();
+                if active {
+                    assert_eq!(rows.iter().map(|m| m.tokens.total()).sum::<i64>(), 240);
+                    assert_eq!(rows.len(), 2);
+                } else {
+                    assert!(rows.is_empty());
+                }
+            }
+        }
     }
 
     #[test]

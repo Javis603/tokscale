@@ -632,26 +632,6 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
             .collect();
     }
 
-    // Built-in `~/.workbuddy` and `~/.workbuddy-ai` roots keep `workbuddy.db`
-    // directly at the root while also holding tens of thousands of plugin/cache
-    // files. Keep `"workbuddy.db"` recursive for `TOKSCALE_EXTRA_DIRS` and
-    // `scanner.extraScanPaths`.
-    if pattern == "workbuddy-root-db" {
-        let candidate = Path::new(root).join("workbuddy.db");
-        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
-            return Vec::new();
-        };
-        let regular = meta.file_type().is_file();
-        return if regular || (meta.file_type().is_symlink() && candidate.is_file()) {
-            vec![DiscoveredFile {
-                path: candidate,
-                regular_dirent: regular,
-            }]
-        } else {
-            Vec::new()
-        };
-    }
-
     // #1153: `~/.config/Code/logs` can hold tens of thousands of entries
     // (34,598 measured) from many extensions. The `codebuddy-extension-log`
     // pattern only cares about `Tencent-Cloud.coding-copilot`, and every
@@ -701,6 +681,12 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
             let is_file = file_type.is_file() || (file_type.is_symlink() && path.is_file());
             if !is_file {
                 return false;
+            }
+
+            // Keep recursive profile discovery, but avoid converting and
+            // checking every component of thousands of unrelated cache paths.
+            if pattern == "workbuddy.db" {
+                return e.file_name() == "workbuddy.db";
             }
 
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -994,7 +980,6 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
                 "cline-cli-messages" => file_name.ends_with(".messages.json"),
                 "session-usage.json" => file_name == "session-usage.json",
                 "chat-messages.json" => file_name == "chat-messages.json",
-                "workbuddy.db" => file_name == "workbuddy.db",
                 "studio.db" => file_name == "studio.db",
                 "sessions.db" => file_name == "sessions.db",
                 "state.db" => file_name == "state.db",
@@ -2548,11 +2533,8 @@ fn push_unique_scan_task_with_pattern(
     }
 
     let key = std::fs::canonicalize(&raw_path).unwrap_or_else(|_| raw_path.clone());
-    // Grok (`updates.jsonl`, `grok-home-root`, `updates.jsonl|usage.json`,
-    // `usage.json`, `unified.jsonl`) and WorkBuddy (`workbuddy-root-db` vs
-    // extra-dir recursive `workbuddy.db`) can register distinct patterns on one
-    // canonical root, so their roots stay unique per pattern. Every other
-    // client keeps the one-walk-per-root dedup.
+    // Grok registers several patterns per root. WorkBuddy can also scan
+    // one projects directory for both built-in JSONL and extra-root databases.
     let pattern_key = if matches!(client_id, ClientId::Grok | ClientId::WorkBuddy) {
         pattern
     } else {
@@ -3153,17 +3135,7 @@ fn scan_all_clients_with_env_strategy_inner(
 
         let def = client_id.data();
         let path = def.resolve_path_with_env_strategy(home_dir, use_env_roots);
-        if *client_id == ClientId::WorkBuddy {
-            push_unique_scan_task_with_pattern(
-                &mut tasks,
-                &mut seen_scan_roots,
-                *client_id,
-                PathBuf::from(path),
-                "workbuddy-root-db",
-            );
-        } else {
-            push_unique_scan_task(&mut tasks, &mut seen_scan_roots, *client_id, path);
-        }
+        push_unique_scan_task(&mut tasks, &mut seen_scan_roots, *client_id, path);
     }
 
     if enabled.contains(&ClientId::Grok) {
@@ -3342,7 +3314,7 @@ fn scan_all_clients_with_env_strategy_inner(
             &mut seen_scan_roots,
             ClientId::WorkBuddy,
             PathBuf::from(home_dir).join(".workbuddy-ai"),
-            "workbuddy-root-db",
+            "workbuddy.db",
         );
     }
 
@@ -5105,6 +5077,23 @@ mod tests {
     }
 
     #[test]
+    fn workbuddy_discovers_nested_profile_databases_in_both_default_roots() {
+        let home = TempDir::new().unwrap();
+        for root in [".workbuddy", ".workbuddy-ai"] {
+            let profile = home.path().join(root).join("other/profile");
+            fs::create_dir_all(&profile).unwrap();
+            File::create(profile.join("workbuddy.db")).unwrap();
+        }
+        let result = scan_all_clients_with_scanner_settings(
+            home.path().to_str().unwrap(),
+            &["workbuddy".to_string()],
+            false,
+            &ScannerSettings::default(),
+        );
+        assert_eq!(result.get(ClientId::WorkBuddy).len(), 2);
+    }
+
+    #[test]
     fn test_scan_directory_workbuddy_db_pattern() {
         let dir = TempDir::new().unwrap();
         let path = dir.path();
@@ -5115,9 +5104,6 @@ mod tests {
         let nested = path.join("cache/nested");
         fs::create_dir_all(&nested).unwrap();
         File::create(nested.join("workbuddy.db")).unwrap();
-
-        let root_only = scan_directory(path.to_str().unwrap(), "workbuddy-root-db");
-        assert_eq!(root_only, vec![path.join("workbuddy.db")]);
 
         let mut recursive = scan_directory(path.to_str().unwrap(), "workbuddy.db");
         recursive.sort();
