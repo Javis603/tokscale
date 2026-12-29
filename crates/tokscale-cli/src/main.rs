@@ -669,7 +669,15 @@ enum CodexSubcommand {
 #[derive(Subcommand)]
 enum AntigravitySubcommand {
     #[command(about = "Sync usage from running Antigravity language servers")]
-    Sync,
+    Sync {
+        #[arg(
+            long,
+            value_name = "MS",
+            value_parser = clap::value_parser!(u64).range(1..),
+            help = "Stop starting new session RPCs after this wall-clock budget in milliseconds and checkpoint progress"
+        )]
+        budget_ms: Option<u64>,
+    },
     #[command(about = "Show Antigravity sync status")]
     Status {
         #[arg(long, help = "Output as JSON")]
@@ -8982,7 +8990,7 @@ fn run_codex_command(subcommand: CodexSubcommand) -> Result<()> {
 
 fn run_antigravity_command(subcommand: AntigravitySubcommand) -> Result<()> {
     match subcommand {
-        AntigravitySubcommand::Sync => antigravity::run_antigravity_sync(),
+        AntigravitySubcommand::Sync { budget_ms } => antigravity::run_antigravity_sync(budget_ms),
         AntigravitySubcommand::Status { json } => antigravity::run_antigravity_status(json),
         AntigravitySubcommand::PurgeCache => antigravity::run_antigravity_purge_cache(),
     }
@@ -10633,6 +10641,33 @@ mod tests {
     fn test_client_flag_rejects_unknown_and_empty_values() {
         assert!(Cli::try_parse_from(["tokscale", "--client", "unknown"]).is_err());
         assert!(Cli::try_parse_from(["tokscale", "--client", ""]).is_err());
+    }
+
+    #[test]
+    fn test_antigravity_sync_budget_ms_flag() {
+        let cli = Cli::try_parse_from(["tokscale", "antigravity", "sync"]).expect("default parses");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Antigravity {
+                subcommand: AntigravitySubcommand::Sync { budget_ms: None }
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["tokscale", "antigravity", "sync", "--budget-ms", "25000"])
+            .expect("positive budget parses");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Antigravity {
+                subcommand: AntigravitySubcommand::Sync {
+                    budget_ms: Some(25000)
+                }
+            })
+        ));
+
+        assert!(
+            Cli::try_parse_from(["tokscale", "antigravity", "sync", "--budget-ms", "0"]).is_err(),
+            "zero budget must be rejected"
+        );
     }
 
     #[test]
