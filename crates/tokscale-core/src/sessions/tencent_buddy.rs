@@ -72,6 +72,11 @@ struct BuddyProviderData {
     message_id: Option<String>,
     #[serde(rename = "traceId")]
     trace_id: Option<String>,
+    // Ignore unexpected field types for copy matching without rejecting usage.
+    #[serde(rename = "conversationRequestId")]
+    request_id: Option<serde_json::Value>,
+    #[serde(rename = "stepSeq")]
+    step: Option<serde_json::Value>,
     usage: Option<BuddyUsage>,
     #[serde(rename = "rawUsage")]
     raw_usage: Option<BuddyUsage>,
@@ -136,30 +141,76 @@ impl BuddyUsage {
         (duration > 0.0 && duration < i64::MAX as f64).then_some(duration as i64)
     }
 
-    fn to_breakdown(&self) -> Option<TokenBreakdown> {
-        let cache_read = first_positive(&[
+    // Preserve missing values for matching. Only accounting defaults them to zero.
+    fn input(&self) -> Option<i64> {
+        self.input_tokens
+            .or(self.input_tokens_camel)
+            .or(self.prompt_tokens)
+    }
+
+    fn output(&self) -> Option<i64> {
+        self.output_tokens
+            .or(self.output_tokens_camel)
+            .or(self.completion_tokens)
+    }
+
+    fn total(&self) -> Option<i64> {
+        self.total_tokens.or(self.total_tokens_camel)
+    }
+
+    fn cache_miss(&self) -> Option<i64> {
+        self.cached_miss_tokens.or(self.cache_miss_tokens)
+    }
+
+    /// Require the total and any explicit miss count to confirm the split.
+    fn inclusive_usage(&self, read: i64, write: i64) -> Option<(i64, i64, i64)> {
+        let (input, output) = (self.input()?, self.output()?);
+        let miss = input.checked_sub(read)?.checked_sub(write)?;
+        (miss >= 0
+            && output >= 0
+            && input.checked_add(output)? == self.total()?
+            && self.cache_miss().is_none_or(|n| n == miss))
+        .then_some((input, output, miss))
+    }
+
+    fn settlement_key(&self, trace: &str, tokens: &TokenBreakdown) -> Option<String> {
+        // An over-reported hit count can be capped for accounting, but the
+        // synthetic split must never establish a cross-source match.
+        if trace.trim().is_empty() || self.cache_read() != tokens.cache_read {
+            return None;
+        }
+        let (input, output, _) = self.inclusive_usage(tokens.cache_read, tokens.cache_write)?;
+        Some(format!(
+            "{trace:?}\n{input}:{output}:{}:{}",
+            tokens.cache_read, tokens.cache_write
+        ))
+    }
+
+    fn cache_read(&self) -> i64 {
+        first_positive(&[
             self.cache_read_input_tokens,
             self.cache_read_input_tokens_camel,
             self.cache_tokens,
             self.prompt_cache_hit_tokens,
             self.cached_tokens,
-        ]);
-        let output = first_present(&[
-            self.output_tokens,
-            self.output_tokens_camel,
-            self.completion_tokens,
-        ]);
+        ])
+    }
+
+    fn to_breakdown(&self) -> Option<TokenBreakdown> {
+        let cache_read = self.cache_read();
+        let output = self.output().unwrap_or(0).max(0);
         let cache_write = first_positive(&[
             self.cache_creation_input_tokens,
             self.cache_creation_input_tokens_camel,
             self.cached_write_tokens,
             self.prompt_cache_write_tokens,
         ]);
-        let reasoning = first_present(&[
-            self.completion_thinking_tokens,
-            self.completion_thinking_tokens_camel,
-            self.reasoning_tokens,
-        ]);
+        let reasoning = self
+            .completion_thinking_tokens
+            .or(self.completion_thinking_tokens_camel)
+            .or(self.reasoning_tokens)
+            .unwrap_or(0)
+            .max(0);
         let input = self.input_exclusive(cache_read, cache_write, reasoning, output);
         let tokens = TokenBreakdown {
             input: input.max(0),
@@ -184,19 +235,16 @@ impl BuddyUsage {
         reasoning: i64,
         output: i64,
     ) -> i64 {
-        if let Some(miss_input) = self
-            .cached_miss_tokens
-            .or(self.cache_miss_tokens)
-            .map(|tokens| tokens.max(0))
-        {
-            return miss_input;
+        if let Some(miss) = self.cache_miss() {
+            return miss.max(0);
         }
-        let input = first_present(&[
-            self.input_tokens,
-            self.input_tokens_camel,
-            self.prompt_tokens,
-        ]);
-        let Some(total) = first_option(&[self.total_tokens, self.total_tokens_camel]) else {
+        if cache_write > 0 {
+            if let Some((_, _, miss)) = self.inclusive_usage(cache_read, cache_write) {
+                return miss;
+            }
+        }
+        let input = self.input().unwrap_or(0).max(0);
+        let Some(total) = self.total() else {
             return input;
         };
 
@@ -213,44 +261,130 @@ impl BuddyUsage {
     }
 }
 
-fn first_option(values: &[Option<i64>]) -> Option<i64> {
-    values.iter().copied().flatten().next()
-}
-
-fn first_present(values: &[Option<i64>]) -> i64 {
-    values.iter().copied().flatten().next().unwrap_or(0).max(0)
-}
-
 fn first_positive(values: &[Option<i64>]) -> i64 {
     values
         .iter()
         .copied()
         .flatten()
         .find(|count| *count > 0)
-        .or_else(|| values.iter().copied().flatten().next())
         .unwrap_or(0)
-        .max(0)
 }
 
 const WORKBUDDY_COPY_PREFIX: &str = "workbuddy-copy:";
+const CODEBUDDY_COPY_PREFIX: &str = "codebuddy-copy:";
+const CODEBUDDY_ORIGINAL_PREFIX: &str = "codebuddy-original:";
 
-pub(crate) fn split_workbuddy_dedup_key(key: &str) -> (&str, &str) {
+fn is_original_codebuddy_event(key: &str) -> bool {
+    key.starts_with(CODEBUDDY_ORIGINAL_PREFIX)
+}
+
+// Some overlapping exports split cache writes out of ordinary input.
+// Prefer that breakdown only when the accounting envelope agrees.
+fn has_better_split(a: &UnifiedMessage, b: &UnifiedMessage) -> bool {
+    a.client == "codebuddy"
+        && a.timestamp == b.timestamp
+        && a.model_id == b.model_id
+        && a.tokens.cache_write > 0
+        && b.tokens.cache_write == 0
+        && a.tokens.cache_read == b.tokens.cache_read
+        && a.tokens.output == b.tokens.output
+        && a.tokens.reasoning == b.tokens.reasoning
+        && a.tokens.total() == b.tokens.total()
+}
+
+// The quoted trace escapes newlines. Without a verified usage suffix it
+// can rule out a conflicting observation but cannot match an IDE record.
+pub(super) fn settlement_trace(key: &str) -> &str {
+    key.split_once('\n').map_or(key, |(trace, _)| trace)
+}
+
+pub(super) fn compatible_project_rows(a: &UnifiedMessage, b: &UnifiedMessage) -> bool {
+    a.timestamp == b.timestamp
+        && a.model_id == b.model_id
+        && (a.tokens == b.tokens || has_better_split(a, b) || has_better_split(b, a))
+}
+
+pub(crate) fn prefer_later_row(earlier: &UnifiedMessage, later: &UnifiedMessage) -> bool {
+    if earlier.client == "workbuddy" {
+        return later.tokens.total() > earlier.tokens.total();
+    }
+    if has_better_split(later, earlier) {
+        return true;
+    }
+    if earlier.session_id == later.session_id || has_better_split(earlier, later) {
+        return false;
+    }
+    let original = |m: &UnifiedMessage| {
+        m.dedup_key
+            .as_deref()
+            .is_some_and(is_original_codebuddy_event)
+    };
+    original(later) && !original(earlier)
+}
+
+pub(crate) fn split_buddy_dedup_key(key: &str) -> (&str, &str) {
     key.strip_prefix(WORKBUDDY_COPY_PREFIX)
+        .or_else(|| key.strip_prefix(CODEBUDDY_COPY_PREFIX))
+        .or_else(|| key.strip_prefix(CODEBUDDY_ORIGINAL_PREFIX))
         .and_then(|key| key.split_once('\0'))
         .map_or((key, ""), |(copies, session)| (session, copies))
 }
 
-fn merge_workbuddy_copy_keys(existing_key: String, incoming_key: String) -> String {
-    let (_, existing) = split_workbuddy_dedup_key(&existing_key);
-    let (session, incoming) = split_workbuddy_dedup_key(&incoming_key);
+fn merge_buddy_copy_keys(mut existing_key: String, incoming_key: String) -> String {
+    let (_, existing) = split_buddy_dedup_key(&existing_key);
+    let (_, incoming) = split_buddy_dedup_key(&incoming_key);
     if existing.is_empty() {
-        incoming_key
-    } else if incoming.is_empty() || existing.lines().any(|key| key == incoming) {
-        existing_key
-    } else {
-        // The quoted IDs escape newlines, leaving the separator unambiguous.
-        format!("{WORKBUDDY_COPY_PREFIX}{existing}\n{incoming}\0{session}")
+        return incoming_key;
     }
+    // Both rows have the same session key. Append new copy IDs before it.
+    if !incoming.is_empty() && !existing.lines().any(|key| key == incoming) {
+        if let Some(at) = existing_key.find('\0') {
+            existing_key.insert_str(at, &format!("\n{incoming}"));
+        }
+    }
+    if is_original_codebuddy_event(&incoming_key) && existing_key.starts_with(CODEBUDDY_COPY_PREFIX)
+    {
+        existing_key.replace_range(..CODEBUDDY_COPY_PREFIX.len(), CODEBUDDY_ORIGINAL_PREFIX);
+    }
+    existing_key
+}
+
+/// Forks regenerate local event and session IDs, but retain the provider call.
+/// A missing native timestamp must never be replaced by the file's mtime here.
+fn codebuddy_copy_key(
+    provider: &BuddyProviderData,
+    event: Option<&str>,
+    at: i64,
+    message: &UnifiedMessage,
+    session_key: &str,
+) -> Option<String> {
+    let id = provider.message_id.as_deref()?;
+    let trace = provider.trace_id.as_deref()?;
+    let request = provider.request_id.as_ref()?.as_str()?;
+    if at <= 0 || [id, trace, request].iter().any(|s| s.trim().is_empty()) {
+        return None;
+    }
+    let step = match &provider.step {
+        Some(value) => Some(value.as_u64()?),
+        None => None,
+    };
+    // Observed forks replace time-ordered UUIDv7 events with UUIDv4 IDs.
+    // This is a tie-breaker only, never evidence of a duplicate.
+    let prefix = if event.is_some_and(|id| id.len() == 36 && id.get(13..15) == Some("-7")) {
+        CODEBUDDY_ORIGINAL_PREFIX
+    } else {
+        CODEBUDDY_COPY_PREFIX
+    };
+    let t = &message.tokens;
+    Some(format!(
+        "{prefix}{id:?}:{trace:?}:{request:?}:{step:?}:{at}:{:?}:{}:{}:{}:{}:{}\0{session_key}",
+        message.model_id.as_str(),
+        t.input,
+        t.output,
+        t.cache_read,
+        t.cache_write,
+        t.reasoning,
+    ))
 }
 
 pub(crate) fn parse_jsonl_file(
@@ -265,6 +399,7 @@ pub(crate) fn parse_jsonl_file(
         .to_string();
     let fallback_timestamp = super::utils::file_modified_timestamp_ms(path);
     let mut keyed_indices: HashMap<String, usize> = HashMap::new();
+    let mut settlements: Vec<Option<String>> = Vec::new();
     let mut messages: Vec<UnifiedMessage> = Vec::new();
     // Indices of the usage rows produced since the current user turn started.
     // `turn-metrics` closes the turn; its duration is spread over these rows.
@@ -362,8 +497,7 @@ pub(crate) fn parse_jsonl_file(
             .or_else(|| provider_data.and_then(|provider| provider.trace_id.as_deref()))
             .or(item.id.as_deref())
             .map(|key| format!("{client}:{session_id}:{key}"));
-        // Copies retain these three fields. Carry both keys so overlapping
-        // files for the same session still fold by provider message.
+        // Carry both keys so overlapping files still fold by provider message.
         message.dedup_key = match (
             client,
             provider_message_id,
@@ -378,16 +512,29 @@ pub(crate) fn parse_jsonl_file(
                     "{WORKBUDDY_COPY_PREFIX}{at}:{provider_id:?}:{event_id:?}\0{session_key}"
                 ))
             }
+            ("codebuddy", Some(_), event, Some(at), Some(session_key)) => provider_data
+                .and_then(|provider| codebuddy_copy_key(provider, event, at, &message, session_key))
+                .or_else(|| dedup_key.clone()),
             _ => dedup_key.clone(),
         };
 
+        let settlement = provider_data
+            .and_then(|p| p.trace_id.as_deref())
+            .filter(|trace| client == "codebuddy" && !trace.trim().is_empty())
+            .map(|trace| {
+                item.timestamp
+                    .filter(|at| *at > 0)
+                    .and_then(|_| usage?.settlement_key(trace, &message.tokens))
+                    .unwrap_or_else(|| format!("{trace:?}"))
+            });
         if let Some(key) = dedup_key {
             if let Some(existing_index) = keyed_indices.get(&key).copied() {
                 let existing = &mut messages[existing_index];
-                let replace = message.tokens.total() >= existing.tokens.total();
-                let merged_key = (client == "workbuddy").then(|| {
-                    // Either row's event ID can match a copy in another file.
-                    merge_workbuddy_copy_keys(
+                let replace = message.tokens.total() >= existing.tokens.total()
+                    && !has_better_split(existing, &message);
+                let merged_key = matches!(client, "workbuddy" | "codebuddy").then(|| {
+                    // Either row can match a copy in another file.
+                    merge_buddy_copy_keys(
                         existing.dedup_key.take().unwrap(),
                         message.dedup_key.take().unwrap(),
                     )
@@ -413,6 +560,25 @@ pub(crate) fn parse_jsonl_file(
                         previous_timing
                     };
                 }
+                if client == "codebuddy" {
+                    let evidence = &mut settlements[existing_index];
+                    let compatible = compatible_project_rows(existing, &message)
+                        && evidence
+                            .as_deref()
+                            .zip(settlement.as_deref())
+                            .is_none_or(|(a, b)| settlement_trace(a) == settlement_trace(b));
+                    let complete =
+                        |key: &Option<String>| key.as_ref().is_some_and(|k| k.contains('\n'));
+                    if !compatible {
+                        if replace {
+                            *evidence = settlement;
+                        }
+                    } else if evidence.is_none()
+                        || complete(&settlement) && (replace || !complete(evidence))
+                    {
+                        *evidence = settlement;
+                    }
+                }
                 if replace {
                     *existing = message;
                 }
@@ -421,10 +587,19 @@ pub(crate) fn parse_jsonl_file(
             keyed_indices.insert(key, messages.len());
         }
 
+        if client == "codebuddy" {
+            settlements.push(settlement);
+        }
         turn_indices.push(messages.len());
         messages.push(message);
     });
 
+    // Attach evidence only after overlapping transcript rows have been folded.
+    for (message, signature) in messages.iter_mut().zip(settlements) {
+        if let Some(signature) = signature {
+            super::codebuddy::mark_settlement(message, &signature, false);
+        }
+    }
     messages
 }
 
@@ -618,6 +793,13 @@ pub(crate) fn parse_extension_log_file(
             message.tokens.reasoning
         ));
 
+        // The file mtime fallback can date a row, but cannot identify a call.
+        if client == "codebuddy" && parsed_settled_at.is_some_and(|t| t > 0) {
+            if let Some(signature) = usage.settlement_key(&agent_id, &message.tokens) {
+                super::codebuddy::mark_settlement(&mut message, &signature, true);
+            }
+        }
+
         if let Some(workspace_key) = workspace_from_log_path(path) {
             let workspace_label = workspace_label_from_key(&workspace_key);
             message.set_workspace(Some(workspace_key), workspace_label);
@@ -793,6 +975,69 @@ mod tests {
         assert_eq!(message.tokens.cache_read, 112224);
         // Provider-billed total (114405), not input + cache_read + output (226629).
         assert_eq!(message.tokens.total(), 114405);
+    }
+
+    #[test]
+    fn caps_excessive_cache_reads_even_with_writes_without_inventing_a_match() {
+        for write in [0, 10] {
+            let usage: BuddyUsage = serde_json::from_value(serde_json::json!({
+                "inputTokens": 100, "outputTokens": 20, "totalTokens": 120,
+                "cacheTokens": 130, "cachedWriteTokens": write
+            }))
+            .unwrap();
+            let tokens = usage.to_breakdown().unwrap();
+            assert_eq!(
+                (tokens.input, tokens.cache_read, tokens.cache_write),
+                (0, 100, write)
+            );
+            assert_eq!(tokens.total(), 120 + write);
+            assert!(usage.settlement_key("trace", &tokens).is_none());
+        }
+    }
+
+    #[test]
+    fn subtracts_inclusive_writes_with_or_without_reads() {
+        for (read, write, miss) in [(40, 10, 50), (0, 10, 90), (40, 60, 0)] {
+            let usage: BuddyUsage = serde_json::from_value(serde_json::json!({
+                "inputTokens": 100, "outputTokens": 20, "totalTokens": 120,
+                "cacheTokens": read, "cachedWriteTokens": write
+            }))
+            .unwrap();
+            let tokens = usage.to_breakdown().unwrap();
+            assert_eq!(tokens.input, miss);
+            assert_eq!(tokens.cache_read, read);
+            assert_eq!(tokens.cache_write, write);
+            assert_eq!(tokens.total(), 120);
+        }
+    }
+
+    #[test]
+    fn requires_consistent_totals_before_subtracting_writes() {
+        let raw = serde_json::json!({
+            "input_tokens": 50, "output_tokens": 20,
+            "cache_read_input_tokens": 40, "cache_creation_input_tokens": 10
+        });
+        let input = |row| {
+            serde_json::from_value::<BuddyUsage>(row)
+                .unwrap()
+                .to_breakdown()
+                .unwrap()
+                .input
+        };
+        assert_eq!(input(raw.clone()), 50);
+        let mut row = raw;
+        row["total_tokens"] = 120.into();
+        assert_eq!(input(row.clone()), 50);
+        row["total_tokens"] = 70.into();
+        row["cache_creation_input_tokens"] = 11.into();
+        // The existing read split still fits. The write does not.
+        assert_eq!(input(row.clone()), 10);
+        row["cache_read_input_tokens"] = 51.into();
+        assert_eq!(input(row.clone()), 0);
+        row["cache_read_input_tokens"] = 40.into();
+        row["cache_creation_input_tokens"] = 5.into();
+        row["cachedMissTokens"] = 0.into();
+        assert_eq!(input(row), 0);
     }
 
     #[test]
