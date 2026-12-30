@@ -411,6 +411,10 @@ pub(crate) struct CodexParseState {
     pub session_parent_thread_id: Option<String>,
     pub forked_child_session_id: Option<String>,
     pub forked_child_replay_session_id: Option<String>,
+    /// A copied task can precede a user fork even without a second session_meta.
+    /// Keep its ID across incremental reads and repeated turn_context rows.
+    #[serde(default)]
+    pub forked_child_pre_fork_task: Option<String>,
     pub session_provider: Option<String>,
     pub session_agent: Option<String>,
     /// Model/provider hints written by `tokscale headless codex` from explicit
@@ -1401,6 +1405,7 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                     {
                         state.forked_child_waiting_for_turn_context = false;
                         state.forked_child_replay_session_id = None;
+                        state.forked_child_pre_fork_task = None;
                         state.forked_child_task_started_turn_ids.clear();
                         state.forked_child_is_user_fork = false;
                         if let Some(ref id) = state.forked_child_session_id {
@@ -1421,11 +1426,22 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                             // timestamp places it at/after the child session.
                             // Nested child logs can replay ancestor task_started
                             // events before the child's live turn.
-                            if forked_child_task_starts_own_session(
+                            let own_task = forked_child_task_starts_own_session(
                                 &state,
                                 payload.turn_id.as_deref(),
                                 payload.started_at,
-                            ) {
+                            );
+                            if state.forked_child_is_user_fork {
+                                // A task without timing evidence keeps the legacy fallback.
+                                // Replayed event timestamps themselves can be child-local.
+                                state.forked_child_pre_fork_task =
+                                    payload.turn_id.clone().filter(|id| {
+                                        !own_task
+                                            && (payload.started_at.is_some_and(|t| t > 0)
+                                                || codex_uuid_v7_order_key(id).is_some())
+                                    });
+                            }
+                            if own_task {
                                 // Safety of this branch is coupled to
                                 // `forked_child_task_starts_own_session`
                                 // returning false when `turn_id` is `None`.
@@ -1569,6 +1585,7 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                         if !repeated_active_child_meta {
                             state.forked_child_waiting_for_turn_context = true;
                             state.forked_child_replay_session_id = None;
+                            state.forked_child_pre_fork_task = None;
                             state.forked_child_inherited_baseline = None;
                             state.forked_child_inherited_reported_total = None;
                             state.forked_child_task_started_turn_ids.clear();
@@ -2279,6 +2296,9 @@ fn forked_from_id_from_source(source: Option<&Value>) -> Option<&str> {
 }
 
 fn forked_child_turn_starts_own_session(state: &CodexParseState, turn_id: Option<&str>) -> bool {
+    if turn_id.is_some() && turn_id == state.forked_child_pre_fork_task.as_deref() {
+        return false;
+    }
     if state.forked_child_replay_session_id.is_none() {
         return true;
     }
@@ -5377,6 +5397,27 @@ mod tests {
         assert_eq!(parsed.messages.len(), 1);
         assert_eq!(parsed.messages[0].tokens.input, 20);
         assert_eq!(parsed.messages[0].tokens.output, 2);
+    }
+
+    #[test]
+    fn user_fork_skips_pre_fork_tasks_without_embedded_parent_metadata() {
+        // Copied rows can have child-local timestamps. Their original turn
+        // IDs (v7) or task start seconds (v4) still predate the fork.
+        let child = create_test_file(
+            r#"{"type":"session_meta","payload":{"id":"019e5c03-1e99-7000-8000-000000000001","forked_from_id":"019e5b00-0000-7000-8000-000000000001","thread_source":"user"}}
+{"type":"event_msg","payload":{"type":"task_started","turn_id":"019e5b00-0001-7000-8000-000000000001"}}
+{"type":"turn_context","payload":{"turn_id":"019e5b00-0001-7000-8000-000000000001","model":"gpt-5.4"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100},"last_token_usage":{"input_tokens":100}}}}
+{"type":"event_msg","payload":{"type":"task_started","turn_id":"12345678-0001-4000-8000-000000000001","started_at":1700000000}}
+{"type":"turn_context","payload":{"turn_id":"12345678-0001-4000-8000-000000000001","model":"gpt-5.4"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":120},"last_token_usage":{"input_tokens":20}}}}
+{"type":"turn_context","payload":{"turn_id":"019e5c03-6425-7000-8000-000000000001","model":"gpt-5.4"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":127},"last_token_usage":{"input_tokens":7}}}}
+"#,
+        );
+        let messages = parse_codex_file(child.path());
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.input, 7);
     }
 
     #[test]

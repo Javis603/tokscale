@@ -1524,6 +1524,7 @@ impl From<LegacyCodexStateV14> for CodexParseState {
             session_forked_from_id: state.session_forked_from_id,
             forked_child_session_id: state.forked_child_session_id,
             forked_child_replay_session_id: state.forked_child_replay_session_id,
+            forked_child_pre_fork_task: None,
             session_provider: state.session_provider,
             session_agent: state.session_agent,
             headless_hint_model: None,
@@ -1673,6 +1674,7 @@ impl From<LegacyCodexStateV15> for CodexParseState {
             session_forked_from_id: state.session_forked_from_id,
             forked_child_session_id: state.forked_child_session_id,
             forked_child_replay_session_id: state.forked_child_replay_session_id,
+            forked_child_pre_fork_task: None,
             session_provider: state.session_provider,
             session_agent: state.session_agent,
             headless_hint_model: None,
@@ -1826,6 +1828,7 @@ impl From<LegacyCodexStateV19> for CodexParseState {
             session_forked_from_id: state.session_forked_from_id,
             forked_child_session_id: state.forked_child_session_id,
             forked_child_replay_session_id: state.forked_child_replay_session_id,
+            forked_child_pre_fork_task: None,
             session_provider: state.session_provider,
             session_agent: state.session_agent,
             headless_hint_model: None,
@@ -2530,7 +2533,8 @@ fn parser_version(client: ClientId) -> u32 {
         // before later responses and tool waits can alter its pending
         // settlement, and preserve confirmed response IDs for Magpie. Vendor
         // builds already shipped v25 without the v22 headless hints.
-        ClientId::Codex => 26,
+        // v26->v27: user forks remember replayed tasks even without parent metadata.
+        ClientId::Codex => 27,
         // v4->v5: jcode's assistant-message timestamp is now back-calculated
         // to the turn start (timestamp - tool_duration_ms) instead of using
         // the recorded (end-anchored) timestamp directly. Follow-up to #890.
@@ -7131,7 +7135,7 @@ mod tests {
     #[test]
     fn historical_codex_cache_is_stale_before_decoding_old_state() {
         let identity = CacheIdentity::for_client(ClientId::Codex);
-        assert_eq!(identity.parser_version, 26);
+        assert_eq!(identity.parser_version, 27);
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("old.bin");
         for bytes in [
@@ -8782,7 +8786,7 @@ mod tests {
         // Each bump is what stops an existing cache from replaying the old
         // rows, so it has to be asserted rather than assumed.
         // Vendor builds shipped v25; v26 adds upstream headless attribution hints.
-        assert_eq!(parser_version(ClientId::Codex), 26);
+        assert_eq!(parser_version(ClientId::Codex), 27);
         assert_eq!(parser_version(ClientId::Claude), 2);
     }
 
@@ -10755,7 +10759,7 @@ mod tests {
         cache.save_if_dirty();
         let warm = SourceMessageCache::load();
         let cached = warm.get(identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 26);
+        assert_eq!(cached.parser_version, 27);
         assert_eq!(cached.messages, parsed);
     }
 
@@ -10864,7 +10868,7 @@ mod tests {
         let fresh_entry = fresh_cache
             .get(identity, &source)
             .expect("the production scan must persist the rebuilt shard");
-        assert_eq!(fresh_entry.parser_version, 26);
+        assert_eq!(fresh_entry.parser_version, 27);
         assert!(
             codex_cache_entry_matches_fingerprint(&fresh_entry, &fingerprint),
             "the rebuilt shard must carry valid incremental metadata"
@@ -10984,7 +10988,7 @@ mod tests {
         let fresh_entry = fresh_cache
             .get(identity, &source)
             .expect("the production scan must persist the rebuilt shard");
-        assert_eq!(fresh_entry.parser_version, 26);
+        assert_eq!(fresh_entry.parser_version, 27);
         assert!(
             codex_cache_entry_matches_fingerprint(&fresh_entry, &fingerprint),
             "the rebuilt shard must carry valid incremental metadata"
@@ -11076,7 +11080,7 @@ mod tests {
             assert_eq!(missing_usage_warnings(), 0);
         }
         let entry = SourceMessageCache::load().get(identity, &source).unwrap();
-        assert_eq!(entry.parser_version, 26);
+        assert_eq!(entry.parser_version, 27);
         let state = &entry.codex_incremental.as_ref().unwrap().state;
         assert!(state.has_entered_review_mode);
         assert!(!state.has_own_turn_context);
