@@ -22443,7 +22443,14 @@ mod tests {
             .collect();
         rows.sort_unstable();
         // fx converts a session without its usage, so each store holds its own.
-        assert_eq!(rows, [("fx-unknown", 4, 3), ("legacy-model", 3, 0)]);
+        assert_eq!(
+            rows,
+            [
+                ("fx-unknown", 0, 1),
+                ("fx-unknown", 4, 2),
+                ("legacy-model", 3, 0)
+            ]
+        );
     }
 
     #[test]

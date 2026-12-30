@@ -2822,7 +2822,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v4->v5: attribute native usage to its `model_call` records instead of
         // `fx-unknown`, count cached and reasoning tokens once in both formats,
         // and leave usage a fork copied to its source session.
-        ClientId::Fx => 5,
+        // v5->v6: keep unmatched native usage on its original frame date.
+        ClientId::Fx => 6,
         // v1->v2: `amp threads export` payloads carry a per-message
         // `usage.timestamp`. Reparse old rows so those messages move off the
         // synthesized `created + messageId * 1000` time onto their real day.
@@ -13738,7 +13739,7 @@ mod tests {
             SourceFingerprint::check_fx_path_samples_only(&usage_path, Some(&legacy)),
             Some(FingerprintStatus::Changed(_))
         ));
-        assert_eq!(parser_version(ClientId::Fx), 5);
+        assert_eq!(parser_version(ClientId::Fx), 6);
     }
 
     #[test]
@@ -13750,8 +13751,9 @@ mod tests {
         // Generation 3 also rebuilds v2 rows missing the prefixed raw model key,
         // generation 4 reparses native logs that previously failed on `null`
         // token fields, and generation 5 attributes native logs to paired
-        // `model_call` models instead of `fx-unknown`.
-        assert_eq!(parser_version(ClientId::Fx), 5);
+        // `model_call` models instead of `fx-unknown`. Generation 6 timestamps
+        // unmatched usage at the frame that recorded the increase.
+        assert_eq!(parser_version(ClientId::Fx), 6);
     }
 
     #[test]

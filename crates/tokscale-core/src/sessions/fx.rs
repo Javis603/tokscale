@@ -399,13 +399,18 @@ struct FxAttributedCall {
     tokens: FxTokens,
 }
 
+struct FxUsageDelta {
+    seq: u64,
+    timestamp: i64,
+    tokens: FxTokens,
+}
+
 struct FxNativeLog {
     workspace: Option<String>,
-    timestamp: i64,
     title: Option<String>,
     calls: Vec<FxAttributedCall>,
     /// Usage no call accounts for.
-    unattributed: Vec<FxTokens>,
+    unattributed: Vec<FxUsageDelta>,
 }
 
 fn read_native_log(path: &Path) -> Option<FxNativeLog> {
@@ -413,11 +418,10 @@ fn read_native_log(path: &Path) -> Option<FxNativeLog> {
     let mut workspace = None;
     let mut title = None;
     let mut last_seq = 0;
-    let mut timestamp = 0;
     let mut forked_at = 0;
     // Usage no call has claimed yet, oldest first. fx saves usage as each reply
     // settles and the call records of a step together afterwards.
-    let mut unclaimed: Vec<FxTokens> = Vec::new();
+    let mut unclaimed: Vec<FxUsageDelta> = Vec::new();
     let mut unattributed = Vec::new();
     let mut calls = Vec::new();
     let mut reader = BufReader::new(File::open(path).ok()?);
@@ -469,9 +473,11 @@ fn read_native_log(path: &Path) -> Option<FxNativeLog> {
                 // Some calls add no usage, such as a failed try, so one that
                 // matches nothing leaves the rest for later calls.
                 let claimed = frame.data.and_then(|call| {
-                    let index = unclaimed.iter().position(|usage| call.added(usage))?;
+                    let index = unclaimed
+                        .iter()
+                        .position(|usage| call.added(&usage.tokens))?;
                     let raw_model = call.served_model.or(call.routed_model).or(call.model)?;
-                    let tokens = unclaimed.remove(index);
+                    let tokens = unclaimed.remove(index).tokens;
                     // Both lists are in reply order, so older usage has no call.
                     unattributed.extend(unclaimed.drain(..index));
                     Some(FxAttributedCall {
@@ -491,16 +497,18 @@ fn read_native_log(path: &Path) -> Option<FxNativeLog> {
         if let Some(next) = next {
             let added = next.tokens.since(total);
             if frame.seq > forked_at && added != FxTokens::default() {
-                unclaimed.push(added);
+                unclaimed.push(FxUsageDelta {
+                    seq: frame.seq,
+                    timestamp: frame.ts,
+                    tokens: added,
+                });
             }
             total = next.tokens;
-            timestamp = frame.ts;
         }
     }
     unattributed.extend(unclaimed);
     Some(FxNativeLog {
         workspace,
-        timestamp,
         title,
         calls,
         unattributed,
@@ -522,8 +530,8 @@ fn session_dir_name(path: &Path) -> Option<String> {
     path.parent()?.file_name()?.to_str().map(str::to_string)
 }
 
-/// One message per attributed call, plus one under [`UNKNOWN_MODEL`] for the
-/// session usage no call accounts for.
+/// Attribute unmatched deltas at their own usage timestamps. The report's
+/// calendar is selected later and may differ from the machine's timezone.
 fn native_messages(path: &Path, log: FxNativeLog) -> Vec<UnifiedMessage> {
     let session_id = session_dir_name(path).unwrap_or_default();
     let workspace_key = log.workspace.as_deref().and_then(normalize_workspace_key);
@@ -545,7 +553,7 @@ fn native_messages(path: &Path, log: FxNativeLog) -> Vec<UnifiedMessage> {
         message
     };
 
-    let mut messages = Vec::with_capacity(log.calls.len() + 1);
+    let mut messages = Vec::with_capacity(log.calls.len() + log.unattributed.len());
     for call in log.calls {
         // The gateway names every model `maker/model`. On a custom connection the
         // prefix can be a route instead, which is part of the model's name.
@@ -575,17 +583,13 @@ fn native_messages(path: &Path, log: FxNativeLog) -> Vec<UnifiedMessage> {
         attributed.duration_ms = call.duration_ms;
         messages.push(attributed);
     }
-    let mut unattributed = TokenBreakdown::default();
     for usage in log.unattributed {
-        unattributed += &usage.breakdown();
-    }
-    if unattributed.total() > 0 {
         let mut rest = message(
-            UNKNOWN_MODEL.to_string(),
-            log.timestamp,
+            format!("usage:{}", usage.seq),
+            usage.timestamp,
             UNKNOWN_MODEL,
             "unknown",
-            unattributed,
+            usage.tokens.breakdown(),
         );
         rest.message_count = 0;
         messages.push(rest);
@@ -595,7 +599,7 @@ fn native_messages(path: &Path, log: FxNativeLog) -> Vec<UnifiedMessage> {
 
 /// Parse a legacy usage snapshot or native log (a single fx session).
 ///
-/// A native log yields one message per call, plus an `fx-unknown` one for usage
+/// A native log yields one message per call, plus an `fx-unknown` one per delta
 /// no call accounts for. A legacy snapshot yields one message per model with
 /// non-zero recorded usage, or one synthetic `fx-unknown` message from the
 /// session aggregates when no per-model entry produced one.
@@ -1497,8 +1501,10 @@ mod tests {
         );
 
         let messages = parse_fx_file(&log);
-        assert_eq!(messages.len(), 1);
-        let msg = &messages[0];
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].timestamp, 2000);
+        assert_eq!(messages[0].tokens, set_only_messages[0].tokens);
+        let msg = &messages[1];
         assert_eq!(msg.client, "fx");
         assert_eq!(msg.session_id, "sess-nulls");
         assert_eq!(msg.model_id, "fx-unknown");
@@ -1507,8 +1513,10 @@ mod tests {
         assert_eq!(msg.session_title.as_deref(), Some("Survey pass"));
         assert_eq!(msg.timestamp, 3000);
         // The reasoning the first reply reported still counts.
+        let mut total = messages[0].tokens.clone();
+        total += &msg.tokens;
         assert_eq!(
-            msg.tokens,
+            total,
             TokenBreakdown {
                 input: 13156,
                 output: 139,
@@ -1707,6 +1715,32 @@ mod tests {
     }
 
     #[test]
+    fn native_unmatched_usage_keeps_each_frame_time_across_later_calls() {
+        let (_dir, session) = fixture();
+        let frames = [
+            native_usage(1, 100, 10),
+            native_usage(86_400_001, 1100, 110),
+            native_call(86_400_002, "turn", "completed", 1000, 100),
+            native_usage(86_400_003, 1150, 115),
+        ];
+        let log = write_file(&session, "log.jsonl", &format!("{}\n", frames.join("\n")));
+        let messages = parse_fx_file(&log);
+        let unknown: Vec<_> = messages
+            .iter()
+            .filter(|m| m.model_id == UNKNOWN_MODEL)
+            .collect();
+        assert_eq!(unknown.len(), 2);
+        assert_eq!((unknown[0].timestamp, unknown[0].tokens.total()), (1, 110));
+        assert_eq!(
+            (unknown[1].timestamp, unknown[1].tokens.total()),
+            (86_400_003, 55)
+        );
+        assert_ne!(unknown[0].dedup_key, unknown[1].dedup_key);
+        assert!(unknown.iter().all(|m| m.message_count == 0));
+        assert_eq!(messages.iter().map(|m| m.tokens.total()).sum::<i64>(), 1265);
+    }
+
+    #[test]
     fn native_calls_pair_with_usage_saved_earlier_in_the_same_step() {
         // fx saves usage as each reply settles, then the step's call records
         // together. A compaction can have a record but add no usage, and a
@@ -1815,9 +1849,13 @@ mod tests {
             ),
         );
         let messages = parse_fx_file(&log);
-        assert_eq!(messages.len(), 1);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].tokens.input, 100);
+        assert_eq!(messages[1].tokens.input, 0);
+        let mut total = messages[0].tokens.clone();
+        total += &messages[1].tokens;
         assert_eq!(
-            messages[0].tokens,
+            total,
             TokenBreakdown {
                 input: 100,
                 output: 2,
