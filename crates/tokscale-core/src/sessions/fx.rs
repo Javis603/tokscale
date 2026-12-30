@@ -469,13 +469,34 @@ fn read_native_log(path: &Path) -> Option<FxNativeLog> {
             "set" if frame.key.as_deref() == Some("usage") => frame
                 .value
                 .and_then(|value| serde_json::from_value::<FxSnapshot>(value).ok()),
+            // Calls for a step can arrive as a batch, but never claim usage
+            // from a closed or abandoned turn, even when reply sizes match.
+            "turn_started" | "turn_committed" | "turn_interrupted" => {
+                unattributed.append(&mut unclaimed);
+                None
+            }
             "item" if frame.item_type.as_deref() == Some("model_call") => {
                 // Some calls add no usage, such as a failed try, so one that
                 // matches nothing leaves the rest for later calls.
                 let claimed = frame.data.and_then(|call| {
-                    let index = unclaimed
+                    // Some logs omit turn markers. If counts repeat, ignore
+                    // older candidates recorded before this request started.
+                    let mut matches = unclaimed
                         .iter()
-                        .position(|usage| call.added(&usage.tokens))?;
+                        .enumerate()
+                        .filter(|(_, usage)| call.added(&usage.tokens));
+                    let (first, usage) = matches.next()?;
+                    let start = call
+                        .at_ms
+                        .zip(call.elapsed_ms)
+                        .filter(|&(_, elapsed)| elapsed > 0)
+                        .map(|(end, elapsed)| end.saturating_sub(elapsed));
+                    let index = match start {
+                        Some(start) if usage.timestamp < start => matches
+                            .find(|(_, u)| u.timestamp >= start)
+                            .map_or(first, |(i, _)| i),
+                        _ => first,
+                    };
                     let raw_model = call.served_model.or(call.routed_model).or(call.model)?;
                     let tokens = unclaimed.remove(index).tokens;
                     // Both lists are in reply order, so older usage has no call.
@@ -1738,6 +1759,59 @@ mod tests {
         assert_ne!(unknown[0].dedup_key, unknown[1].dedup_key);
         assert!(unknown.iter().all(|m| m.message_count == 0));
         assert_eq!(messages.iter().map(|m| m.tokens.total()).sum::<i64>(), 1265);
+    }
+
+    #[test]
+    fn equal_sized_replies_do_not_claim_usage_from_a_previous_turn() {
+        for boundary in [
+            "turn_started",
+            "turn_interrupted",
+            "turn_committed",
+            "no_marker",
+        ] {
+            let (_dir, session) = fixture();
+            let frames = [
+                native_usage(1, 100, 10)
+                    .replace("\"cache_read_tokens\":null", "\"cache_read_tokens\":80"),
+                format!(r#"{{"v":1,"seq":2,"ts":2,"kind":"{boundary}","turn":1}}"#),
+                native_usage(86_400_001, 200, 20)
+                    .replace("\"cache_read_tokens\":null", "\"cache_read_tokens\":80"),
+                if boundary == "no_marker" {
+                    native_call(86_400_002, "turn", "completed", 100, 10)
+                        .replace("\"at_ms\":", "\"elapsed_ms\":100,\"at_ms\":")
+                } else {
+                    native_call(86_400_002, "turn", "completed", 100, 10)
+                },
+            ];
+            let log = write_file(&session, "log.jsonl", &format!("{}\n", frames.join("\n")));
+            let messages = parse_fx_file(&log);
+            let unknown = messages
+                .iter()
+                .find(|m| m.model_id == UNKNOWN_MODEL)
+                .unwrap();
+            assert_eq!((unknown.timestamp, unknown.tokens.cache_read), (1, 80));
+            let named = messages
+                .iter()
+                .find(|m| m.model_id != UNKNOWN_MODEL)
+                .unwrap();
+            assert_eq!((named.timestamp, named.tokens.cache_read), (86_400_002, 0));
+        }
+    }
+
+    #[test]
+    fn equal_sized_replies_in_one_batch_preserve_reply_order() {
+        let rows = native_rows(&[
+            native_usage(1, 100, 10)
+                .replace("\"cache_read_tokens\":null", "\"cache_read_tokens\":80"),
+            native_usage(2, 200, 20)
+                .replace("\"cache_read_tokens\":null", "\"cache_read_tokens\":80"),
+            native_call(3, "turn", "completed", 100, 10),
+            native_call(4, "turn", "completed", 100, 10),
+        ]);
+        assert_eq!(
+            rows,
+            [("call-3".into(), 20, 10), ("call-4".into(), 100, 10)]
+        );
     }
 
     #[test]
