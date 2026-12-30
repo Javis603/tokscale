@@ -11,29 +11,38 @@
 //! `headless` passthrough arguments are never rewritten.
 
 use crate::{Cli, Commands};
-use clap::Parser;
+use clap::CommandFactory;
 use std::ffi::OsString;
 use std::sync::OnceLock;
 
 static CLI_CLIENTS: OnceLock<Vec<String>> = OnceLock::new();
 
 /// Parses argv, accepting Token Monitor-owned ids in `--client`.
-pub(crate) fn parse_cli<I>(args: I) -> Cli
+pub(crate) fn parse_cli<I>(args: I) -> anyhow::Result<Cli>
 where
     I: IntoIterator<Item = OsString>,
 {
     let original: Vec<OsString> = args.into_iter().collect();
-    let (split, taken) = split_cli_clients(&original);
-    if taken.is_empty() {
-        return Cli::parse_from(original);
-    }
-    match Cli::try_parse_from(&split) {
-        Ok(cli) if accepts_owned_clients(&cli.command) => {
-            let _ = CLI_CLIENTS.set(taken);
-            cli
+    let (split, taken, first_owned) = split_cli_clients(&original);
+    if let Some(index) = first_owned {
+        if let Ok(matches) = Cli::command().try_get_matches_from(&split) {
+            let cli = Cli::parse_with_filter_placement(matches)?;
+            if accepts_owned_clients(&cli.command) {
+                // An owned-only flag disappears from clap's input. Check its
+                // position before restoring it to the active report filter.
+                if cli.command.is_some() {
+                    let prefix = Cli::command().try_get_matches_from(&split[..index])?;
+                    anyhow::ensure!(
+                        prefix.subcommand().is_some(),
+                        "Move -c/--client after the subcommand"
+                    );
+                }
+                let _ = CLI_CLIENTS.set(taken);
+                return Ok(cli);
+            }
         }
-        _ => Cli::parse_from(original),
     }
+    Cli::parse_with_filter_placement(Cli::command().get_matches_from(original))
 }
 
 /// The commands that resolve their filter through `build_client_filter`.
@@ -55,7 +64,8 @@ fn accepts_owned_clients(command: &Option<Commands>) -> bool {
 /// Removes owned ids from `--client`/`-c` values and returns them. A flag
 /// whose value holds no owned id is passed through byte for byte, a flag left
 /// with no values is dropped, and nothing after `--` is touched.
-fn split_cli_clients(args: &[OsString]) -> (Vec<OsString>, Vec<String>) {
+fn split_cli_clients(args: &[OsString]) -> (Vec<OsString>, Vec<String>, Option<usize>) {
+    let mut first_owned = None;
     let mut out = Vec::with_capacity(args.len());
     let mut taken = Vec::new();
     let mut iter = args.iter();
@@ -105,13 +115,14 @@ fn split_cli_clients(args: &[OsString]) -> (Vec<OsString>, Vec<String>) {
             out.extend(flag_tokens);
             continue;
         }
+        first_owned.get_or_insert(out.len());
         taken.extend(owned);
         if kept.iter().any(|part| !part.trim().is_empty()) {
             out.push(OsString::from("--client"));
             out.push(OsString::from(kept.join(",")));
         }
     }
-    (out, taken)
+    (out, taken, first_owned)
 }
 
 /// Appends the ids [`parse_cli`] removed to the canonical filter.
@@ -150,6 +161,7 @@ fn merge_owned(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
@@ -168,7 +180,7 @@ mod tests {
             args(&["tokscale", "-cclaude,qodercn"]),
             args(&["tokscale", "-c=claude,qodercn"]),
         ] {
-            let (out, taken) = split_cli_clients(&spelling);
+            let (out, taken, _) = split_cli_clients(&spelling);
             assert_eq!(
                 out,
                 args(&["tokscale", "--client", "claude"]),
@@ -181,14 +193,14 @@ mod tests {
     #[test]
     fn leaves_flags_without_owned_ids_untouched() {
         let input = args(&["tokscale", "-c", " claude ,codex", "-cgemini", "--json"]);
-        let (out, taken) = split_cli_clients(&input);
+        let (out, taken, _) = split_cli_clients(&input);
         assert_eq!(out, input);
         assert!(taken.is_empty());
     }
 
     #[test]
     fn drops_a_flag_left_without_values() {
-        let (out, taken) =
+        let (out, taken, _) =
             split_cli_clients(&args(&["tokscale", "-c", "qodercn", "--client", "QoderCN"]));
         assert_eq!(out, args(&["tokscale"]));
         assert_eq!(taken, owned(&["qodercn", "qodercn"]));
@@ -197,9 +209,20 @@ mod tests {
     #[test]
     fn stops_at_the_argument_terminator() {
         let input = args(&["tokscale", "headless", "codex", "--", "-c", "qodercn"]);
-        let (out, taken) = split_cli_clients(&input);
+        let (out, taken, _) = split_cli_clients(&input);
         assert_eq!(out, input);
         assert!(taken.is_empty());
+    }
+
+    #[test]
+    fn rejects_misplaced_filters_including_owned_only_clients() {
+        for flags in [
+            &["tokscale", "--client", "qodercn", "models"][..],
+            &["tokscale", "--json", "models", "-cqodercn"],
+            &["tokscale", "--group-by", "model", "models", "-cqodercn"],
+        ] {
+            assert!(parse_cli(args(flags)).is_err(), "{flags:?}");
+        }
     }
 
     #[test]
@@ -208,7 +231,7 @@ mod tests {
             let mut argv = vec!["tokscale"];
             argv.extend_from_slice(command);
             argv.extend_from_slice(&["--client", "qodercn,claude"]);
-            let (split, taken) = split_cli_clients(&args(&argv));
+            let (split, taken, _) = split_cli_clients(&args(&argv));
             let cli = Cli::try_parse_from(&split).expect("split argv parses");
             assert!(accepts_owned_clients(&cli.command), "{command:?}");
             assert_eq!(taken, owned(&["qodercn"]));
@@ -219,7 +242,8 @@ mod tests {
     fn other_commands_fall_back_to_the_original_argv() {
         // submit would otherwise lose its only filter and submit the default
         // clients; headless must forward its arguments verbatim.
-        let (split, _) = split_cli_clients(&args(&["tokscale", "submit", "--client", "qodercn"]));
+        let (split, _, _) =
+            split_cli_clients(&args(&["tokscale", "submit", "--client", "qodercn"]));
         let cli = Cli::try_parse_from(&split).expect("split argv parses");
         assert!(!accepts_owned_clients(&cli.command));
         assert!(Cli::try_parse_from(args(&["tokscale", "submit", "--client", "qodercn"])).is_err());
@@ -227,7 +251,7 @@ mod tests {
         let headless = args(&[
             "tokscale", "headless", "codex", "exec", "-c", "qodercn", "-c", "model=o3",
         ]);
-        let cli = parse_cli(headless);
+        let cli = parse_cli(headless).unwrap();
         let Some(Commands::Headless {
             args: forwarded, ..
         }) = cli.command
