@@ -4,8 +4,10 @@
 //! directory on Windows). Explicit homes and a redirected Windows `HOME`
 //! resolve the root under that home instead of the host's live profile.
 //!
-//! Usage is projected from `ui_sdk_messages` and model selection from
-//! `sessions`; no message body, title or credential is read. The usage buckets
+//! Usage is projected from `ui_sdk_messages`; the per-reply `modelDisplayName`
+//! stamped by the client is preferred for model attribution, falling back to
+//! session model selection from `sessions` when absent; no message body, title
+//! or credential is read. The usage buckets
 //! are disjoint: `promptTokens` is uncached input, `cacheReadTokens` and
 //! `cacheWriteTokens` are separate additive buckets, and their sum
 //! must match one of the recorded totals: `usage.totalTokens`, or the sibling
@@ -41,7 +43,7 @@ pub const CLIENT_ID: &str = "catpaw";
 const MAX_DBS: usize = 256;
 const MAX_ROWS: usize = 100_000;
 const MAX_BYTES: usize = 50 * 1024 * 1024;
-const CACHE_VERSION: u32 = 6;
+const CACHE_VERSION: u32 = 7;
 
 #[derive(Clone, Copy)]
 enum Edition {
@@ -359,10 +361,18 @@ fn model(edition: Edition, extra: &Value) -> (String, bool) {
     }
 }
 
-// SQLite projects only numeric usage, the recorded totals and model
-// selection, never body/title. The row limit is one past the read budget: an
-// over-budget source must fail the row-budget check instead of arriving
-// truncated as a valid snapshot.
+// Per-reply model name stamped by CatPaw itself. Unlike the session's current
+// selection it stays correct when a conversation switched models mid-thread,
+// and names models outside the static integer table (e.g. Kimi-K3.2-Flash).
+fn model_display_name(value: Option<&str>) -> Option<String> {
+    let name = value?.trim();
+    (!name.is_empty() && name.chars().count() <= 256).then(|| name.to_owned())
+}
+
+// SQLite projects numeric usage, the recorded totals, per-reply model display
+// name and model selection, never body/title. The row limit is one past the
+// read budget: an over-budget source must fail the row-budget check instead of
+// arriving truncated as a valid snapshot.
 const USAGE_SQL: &str = "
 SELECT m.conversation_id, m.message_id, m.created_at_ms, m.updated_at_ms,
        m.schema_version, json_extract(m.payload, '$.extra.contextInfo.usage'),
@@ -375,7 +385,9 @@ SELECT m.conversation_id, m.message_id, m.created_at_ms, m.updated_at_ms,
           'initialSelectedModelId', json_extract(s.extra, '$.initialSelectedModelId'),
           'initialModelMode', json_extract(s.extra, '$.initialModelMode'),
           'initialModelSelection', json_extract(s.extra, '$.initialModelSelection'))
-        FROM sessions s WHERE s.conversation_id = m.conversation_id LIMIT 1)
+        FROM sessions s WHERE s.conversation_id = m.conversation_id LIMIT 1),
+       CASE WHEN json_type(m.payload, '$.modelDisplayName') = 'text'
+            THEN json_extract(m.payload, '$.modelDisplayName') END
 FROM ui_sdk_messages m
 WHERE m.role = 'assistant' AND json_type(m.payload, '$.extra.contextInfo.usage') <> 'null'
 ORDER BY m.updated_at_ms, m.seq LIMIT ?1";
@@ -412,8 +424,12 @@ fn read_db(path: &Path, edition: Edition, namespace: &str) -> Result<Vec<Unified
         let usage: String = row.get(5).map_err(decode)?;
         let recorded: Option<rusqlite::types::Value> = row.get(6).map_err(decode)?;
         let selection: Option<String> = row.get(7).map_err(decode)?;
-        bytes +=
-            conversation.len() + id.len() + usage.len() + selection.as_ref().map_or(0, String::len);
+        let display_name: Option<String> = row.get(8).map_err(decode)?;
+        bytes += conversation.len()
+            + id.len()
+            + usage.len()
+            + selection.as_ref().map_or(0, String::len)
+            + display_name.as_ref().map_or(0, String::len);
         if bytes > MAX_BYTES {
             return Err("byte budget exceeded".into());
         }
@@ -424,11 +440,20 @@ fn read_db(path: &Path, edition: Edition, namespace: &str) -> Result<Vec<Unified
         let tokens = tokens(&usage, recorded_total(recorded))?;
         let selection: Value = serde_json::from_str(selection.as_deref().unwrap_or("{}"))
             .map_err(|_| "invalid model selection JSON")?;
-        let (model, known) = model(edition, &selection);
-        let provider = if known {
-            crate::provider_identity::inferred_provider_from_model(&model).unwrap_or(CLIENT_ID)
-        } else {
-            "unpriced:catpaw"
+        let (model, provider) = match model_display_name(display_name.as_deref()) {
+            // Keep display-named replies unpriced under catalog rates, matching
+            // the scan's subscription pricing convention for unknown CatPaw ids.
+            Some(name) => (name, "unpriced:catpaw"),
+            None => {
+                let (model, known) = model(edition, &selection);
+                let provider = if known {
+                    crate::provider_identity::inferred_provider_from_model(&model)
+                        .unwrap_or(CLIENT_ID)
+                } else {
+                    "unpriced:catpaw"
+                };
+                (model, provider)
+            }
         };
         let valid_time = |n: &i64| *n > 0 && *n <= 8_640_000_000_000_000;
         let timestamp = created
@@ -496,6 +521,25 @@ mod tests {
 
     fn insert(conn: &rusqlite::Connection, seq: i64, id: &str, usage: Value, created: Option<i64>) {
         let payload = json!({"content":"PRIVATE BODY", "extra":{"contextInfo":{"usage":usage}}});
+        conn.execute(
+            "INSERT OR REPLACE INTO ui_sdk_messages VALUES('c',?1,?2,'assistant',?3,?4,?5,1)",
+            rusqlite::params![seq, id, payload.to_string(), created, TIME + seq],
+        )
+        .unwrap();
+    }
+
+    fn insert_named(
+        conn: &rusqlite::Connection,
+        seq: i64,
+        id: &str,
+        usage: Value,
+        created: Option<i64>,
+        display_name: Option<Value>,
+    ) {
+        let mut payload = json!({"content":"PRIVATE BODY", "extra":{"contextInfo":{"usage":usage}}});
+        if let Some(name) = display_name {
+            payload["modelDisplayName"] = name;
+        }
         conn.execute(
             "INSERT OR REPLACE INTO ui_sdk_messages VALUES('c',?1,?2,'assistant',?3,?4,?5,1)",
             rusqlite::params![seq, id, payload.to_string(), created, TIME + seq],
@@ -835,6 +879,92 @@ mod tests {
             ("glm-5.3-flash".into(), true)
         );
         assert!(!model(Edition::Overseas, &json!({"persistedModelId":91})).1);
+    }
+
+    #[test]
+    fn model_display_name_rejects_blank_and_overlong_values() {
+        assert_eq!(model_display_name(None), None);
+        assert_eq!(model_display_name(Some("")), None);
+        assert_eq!(model_display_name(Some("   ")), None);
+        assert_eq!(
+            model_display_name(Some(&"x".repeat(257))),
+            None
+        );
+        assert_eq!(
+            model_display_name(Some("  LongCat-2.5  ")),
+            Some("LongCat-2.5".to_string())
+        );
+    }
+
+    #[test]
+    fn per_reply_display_name_wins_over_session_selection_without_moving_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, conn) = database(dir.path(), Edition::Domestic, "named", 91);
+        insert_named(
+            &conn,
+            1,
+            "a",
+            usage(100, 20, 0, 30),
+            Some(TIME),
+            Some(json!("LongCat-2.5")),
+        );
+        insert_named(
+            &conn,
+            2,
+            "b",
+            usage(200, 0, 0, 50),
+            Some(TIME + 1),
+            Some(json!("Kimi-K3.2-Flash")),
+        );
+        insert_named(&conn, 3, "c", usage(10, 5, 0, 5), Some(TIME + 2), None);
+        insert_named(
+            &conn,
+            4,
+            "d",
+            usage(10, 0, 0, 0),
+            Some(TIME + 3),
+            Some(json!("  MiniMax-M4  ")),
+        );
+        insert_named(
+            &conn,
+            5,
+            "e",
+            usage(5, 0, 0, 0),
+            Some(TIME + 4),
+            Some(json!("")),
+        );
+        insert_named(
+            &conn,
+            6,
+            "f",
+            usage(7, 0, 0, 0),
+            Some(TIME + 5),
+            Some(json!(123)),
+        );
+        let cache = dir.path().join("cache.json");
+        let messages = parse_support(dir.path(), &cache);
+        assert_eq!(messages.len(), 6);
+        let by_total = |total: i64| {
+            messages
+                .iter()
+                .find(|m| m.tokens.total() == total)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(by_total(150).model_id, "LongCat-2.5");
+        assert_eq!(by_total(250).model_id, "Kimi-K3.2-Flash");
+        assert_eq!(by_total(10).model_id, "MiniMax-M4");
+        // Missing, empty, or non-string display names fall back to the session label.
+        assert_eq!(by_total(20).model_id, "glm-5.3-flash");
+        assert_eq!(by_total(5).model_id, "glm-5.3-flash");
+        assert_eq!(by_total(7).model_id, "glm-5.3-flash");
+        assert_eq!(by_total(150).provider_id, "unpriced:catpaw");
+        // Cache roundtrip keeps per-reply model ids and totals.
+        let cached = parse_support(dir.path(), &cache);
+        assert_eq!(cached, messages);
+        let stored = std::fs::read_to_string(&cache).unwrap();
+        assert!(stored.contains("\"version\":7"));
+        assert!(!stored.contains("PRIVATE"));
     }
 
     #[test]
