@@ -8,9 +8,12 @@
 //! stamped by the client is preferred for model attribution, falling back to
 //! session model selection from `sessions` when absent. Session titles and
 //! subagent parent links come from the `sessions` metadata (and its
-//! `subSessions` list); workspaces come from the first line (`cwd` only) of
-//! `~/.catpaw/projects/*/*.jsonl` when present. No message body or credential
-//! is read. The usage buckets
+//! `subSessions` list), with `conversations` as the parent/title fallback;
+//! workspaces come from the first line (`cwd` only) of
+//! `~/.catpaw/projects/*/*.jsonl` when present. Each reply's
+//! `updated_at_ms - created_at_ms` is reported as its duration so the shared
+//! performance block can derive throughput and active time. No message body or
+//! credential is read. The usage buckets
 //! are disjoint: `promptTokens` is uncached input, `cacheReadTokens` and
 //! `cacheWriteTokens` are separate additive buckets, and their sum
 //! must match one of the recorded totals: `usage.totalTokens`, or the sibling
@@ -46,7 +49,10 @@ pub const CLIENT_ID: &str = "catpaw";
 const MAX_DBS: usize = 256;
 const MAX_ROWS: usize = 100_000;
 const MAX_BYTES: usize = 50 * 1024 * 1024;
-const CACHE_VERSION: u32 = 8;
+// A reply that spans longer than an hour is treated as a suspended or resumed
+// turn rather than generation time, so it contributes no timing sample.
+const MAX_DURATION_MS: i64 = 3_600_000;
+const CACHE_VERSION: u32 = 9;
 
 #[derive(Clone, Copy)]
 enum Edition {
@@ -238,6 +244,7 @@ fn project_workspaces(home: Option<&Path>) -> HashMap<String, String> {
     workspaces
 }
 
+#[cfg(test)]
 fn parse_support(support: &Path, cache_path: &Path) -> Vec<UnifiedMessage> {
     parse_support_with_home(support, cache_path, None)
 }
@@ -467,6 +474,7 @@ SELECT m.conversation_id, m.message_id, m.created_at_ms, m.updated_at_ms,
             THEN json_extract(m.payload, '$.modelDisplayName') END,
        (SELECT json_object(
           'title', json_extract(ss.value, '$.title'),
+          'description', json_extract(ss.value, '$.description'),
           'parent', COALESCE(json_extract(ss.value, '$.parentSessionId'),
                              json_extract(p.extra, '$.conversationId')))
         FROM sessions p,
@@ -480,6 +488,47 @@ ORDER BY m.updated_at_ms, m.seq LIMIT ?1";
 
 const USAGE_ROW_LIMIT: i64 = (MAX_ROWS + 1) as i64;
 
+// `conversations` is CatPaw's session index. Older databases may lack the
+// table or either column, so an unusable schema reads as an empty mapping.
+#[derive(Default)]
+struct ConversationLinks {
+    project: HashMap<String, String>,
+    parent: HashMap<String, String>,
+}
+
+fn conversation_links(tx: &rusqlite::Transaction<'_>) -> ConversationLinks {
+    let mut links = ConversationLinks::default();
+    let collect = |sql: &str, target: &mut HashMap<String, String>| {
+        let Ok(mut statement) = tx.prepare(sql) else {
+            return;
+        };
+        let Ok(rows) = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        }) else {
+            return;
+        };
+        for row in rows.flatten() {
+            let Some(value) = row.1 else {
+                continue;
+            };
+            let value = value.trim();
+            if !row.0.is_empty() && !value.is_empty() {
+                target.insert(row.0, value.to_owned());
+            }
+        }
+    };
+    collect(
+        "SELECT conversation_id, project_id FROM conversations",
+        &mut links.project,
+    );
+    collect(
+        "SELECT conversation_id, parent_conversation_id FROM conversations",
+        &mut links.parent,
+    );
+    links
+}
+
+#[cfg(test)]
 fn read_db(path: &Path, edition: Edition, namespace: &str) -> Result<Vec<UnifiedMessage>, String> {
     read_db_with_workspaces(path, edition, namespace, &HashMap::new())
 }
@@ -496,6 +545,16 @@ fn read_db_with_workspaces(
     conn.execute_batch("PRAGMA query_only=ON")
         .map_err(|_| "query-only setup failed")?;
     let tx = conn.transaction().map_err(|_| "read transaction failed")?;
+    let links = conversation_links(&tx);
+    let project_workspaces: HashMap<&str, &str> = links
+        .project
+        .iter()
+        .filter_map(|(conversation, project)| {
+            workspaces
+                .get(conversation)
+                .map(|workspace| (project.as_str(), workspace.as_str()))
+        })
+        .collect();
     let mut statement = tx
         .prepare(USAGE_SQL)
         .map_err(|_| "unsupported database schema")?;
@@ -540,17 +599,37 @@ fn read_db_with_workspaces(
         let subagent: Value = serde_json::from_str(subagent.as_deref().unwrap_or("{}"))
             .map_err(|_| "invalid subagent metadata JSON")?;
         let title = session_title(selection.get("title").and_then(Value::as_str))
-            .or_else(|| session_title(subagent.get("title").and_then(Value::as_str)));
+            .or_else(|| session_title(subagent.get("title").and_then(Value::as_str)))
+            .or_else(|| session_title(subagent.get("description").and_then(Value::as_str)));
+        // `subSessions` on the parent is the primary link; `conversations`
+        // keeps the same parent for children missing from that list.
         let parent_conversation = subagent
             .get("parent")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|parent| !parent.is_empty() && *parent != conversation);
-        let parent_session = parent_conversation.map(|parent| format!("catpaw:{namespace}:{parent}"));
+            .filter(|parent| !parent.is_empty() && *parent != conversation)
+            .map(str::to_owned)
+            .or_else(|| links.parent.get(&conversation).cloned());
+        let parent_conversation = parent_conversation
+            .as_deref()
+            .filter(|parent| *parent != conversation);
+        let parent_session =
+            parent_conversation.map(|parent| format!("catpaw:{namespace}:{parent}"));
+        // A deleted project transcript leaves the session's own workspace
+        // unknown; siblings in the same project still carry the path.
         let workspace = workspaces
             .get(&conversation)
-            .or_else(|| parent_conversation.and_then(|parent| workspaces.get(parent)))
-            .cloned();
+            .map(String::as_str)
+            .or_else(|| {
+                parent_conversation.and_then(|parent| workspaces.get(parent).map(String::as_str))
+            })
+            .or_else(|| {
+                links
+                    .project
+                    .get(&conversation)
+                    .and_then(|project| project_workspaces.get(project.as_str()).copied())
+            })
+            .map(str::to_owned);
         let (model, provider) = match model_display_name(display_name.as_deref()) {
             // Keep display-named replies unpriced under catalog rates, matching
             // the scan's subscription pricing convention for unknown CatPaw ids.
@@ -571,6 +650,13 @@ fn read_db_with_workspaces(
             .filter(valid_time)
             .or_else(|| Some(updated).filter(valid_time))
             .unwrap_or(0);
+        // A reply's duration is the gap between its start and its final update,
+        // the same start/end shape other clients report for throughput.
+        let duration = created
+            .filter(valid_time)
+            .zip(Some(updated).filter(valid_time))
+            .map(|(start, end)| end - start)
+            .filter(|duration| *duration > 0 && *duration <= MAX_DURATION_MS);
         let session = format!("catpaw:{namespace}:{conversation}");
         let dedup = format!("{session}:{id}");
         // Same SDK id can move between seq slots after a session rewrite.
@@ -587,6 +673,7 @@ fn read_db_with_workspaces(
         );
         message.session_title = title.map(crate::sessions::SharedStr::from);
         message.parent_session_id = parent_session.map(crate::sessions::SharedStr::from);
+        message.duration_ms = duration;
         if let Some(key) = workspace {
             let label = crate::sessions::workspace_label_from_key(&key);
             message.set_workspace(Some(key), label);
@@ -663,13 +750,21 @@ mod tests {
         created: Option<i64>,
         display_name: Option<Value>,
     ) {
-        let mut payload = json!({"content":"PRIVATE BODY", "extra":{"contextInfo":{"usage":usage}}});
+        let mut payload =
+            json!({"content":"PRIVATE BODY", "extra":{"contextInfo":{"usage":usage}}});
         if let Some(name) = display_name {
             payload["modelDisplayName"] = name;
         }
         conn.execute(
             "INSERT OR REPLACE INTO ui_sdk_messages VALUES(?1,?2,?3,'assistant',?4,?5,?6,1)",
-            rusqlite::params![conversation, seq, id, payload.to_string(), created, TIME + seq],
+            rusqlite::params![
+                conversation,
+                seq,
+                id,
+                payload.to_string(),
+                created,
+                TIME + seq
+            ],
         )
         .unwrap();
     }
@@ -1013,10 +1108,7 @@ mod tests {
         assert_eq!(model_display_name(None), None);
         assert_eq!(model_display_name(Some("")), None);
         assert_eq!(model_display_name(Some("   ")), None);
-        assert_eq!(
-            model_display_name(Some(&"x".repeat(257))),
-            None
-        );
+        assert_eq!(model_display_name(Some(&"x".repeat(257))), None);
         assert_eq!(
             model_display_name(Some("  LongCat-2.5  ")),
             Some("LongCat-2.5".to_string())
@@ -1090,7 +1182,7 @@ mod tests {
         let cached = parse_support(dir.path(), &cache);
         assert_eq!(cached, messages);
         let stored = std::fs::read_to_string(&cache).unwrap();
-        assert!(stored.contains("\"version\":8"));
+        assert!(stored.contains("\"version\":9"));
         assert!(!stored.contains("PRIVATE"));
     }
 
@@ -1285,15 +1377,14 @@ mod tests {
             Some(json!("Kimi-K3.2-Flash")),
         );
         let workspace = dir.path().join("workspace").join("demo");
-        let project_dir = home
-            .path()
-            .join(".catpaw")
-            .join("projects")
-            .join("encoded");
+        let project_dir = home.path().join(".catpaw").join("projects").join("encoded");
         std::fs::create_dir_all(&project_dir).unwrap();
         std::fs::write(
             project_dir.join("c.jsonl"),
-            format!("{}\n", json!({"cwd": workspace.to_string_lossy(), "type": "user"})),
+            format!(
+                "{}\n",
+                json!({"cwd": workspace.to_string_lossy(), "type": "user"})
+            ),
         )
         .unwrap();
         let cache = dir.path().join("cache.json");
@@ -1301,7 +1392,11 @@ mod tests {
         assert_eq!(messages.len(), 2);
         let parent = messages
             .iter()
-            .find(|m| m.dedup_key.as_deref().is_some_and(|key| key.ends_with(":c:parent-reply")))
+            .find(|m| {
+                m.dedup_key
+                    .as_deref()
+                    .is_some_and(|key| key.ends_with(":c:parent-reply"))
+            })
             .unwrap();
         let child = messages
             .iter()
@@ -1311,8 +1406,8 @@ mod tests {
                     .is_some_and(|key| key.ends_with(":child:child-reply"))
             })
             .unwrap();
-        let key = crate::sessions::normalize_workspace_key(workspace.to_string_lossy().as_ref())
-            .unwrap();
+        let key =
+            crate::sessions::normalize_workspace_key(workspace.to_string_lossy().as_ref()).unwrap();
         assert_eq!(parent.session_title.as_deref(), Some("Parent title"));
         assert_eq!(parent.parent_session_id, None);
         assert_eq!(parent.workspace_key.as_deref(), Some(key.as_str()));
@@ -1336,5 +1431,137 @@ mod tests {
         let bare = parse_support(dir.path(), &dir.path().join("bare-cache.json"));
         assert!(bare.iter().all(|m| m.workspace_key.is_none()));
         assert!(bare.iter().all(|m| m.session_title.is_some()));
+    }
+
+    #[test]
+    fn reply_duration_is_recorded_only_for_plausible_spans() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, conn) = database(dir.path(), Edition::Domestic, "duration", 91);
+        let insert_span = |seq: i64, id: &str, created: Option<i64>, updated: i64| {
+            let payload = json!({
+                "content": "PRIVATE BODY",
+                "extra": {"contextInfo": {"usage": usage(10, 0, 0, 5)}}
+            });
+            conn.execute(
+                "INSERT OR REPLACE INTO ui_sdk_messages VALUES('c',?1,?2,'assistant',?3,?4,?5,1)",
+                rusqlite::params![seq, id, payload.to_string(), created, updated],
+            )
+            .unwrap();
+        };
+        insert_span(1, "normal", Some(TIME), TIME + 2_500);
+        insert_span(2, "zero", Some(TIME), TIME);
+        insert_span(3, "negative", Some(TIME + 1_000), TIME);
+        insert_span(4, "missing-start", None, TIME + 3_000);
+        insert_span(5, "too-long", Some(TIME), TIME + MAX_DURATION_MS + 1);
+        insert_span(6, "at-limit", Some(TIME), TIME + MAX_DURATION_MS);
+        let messages = read_db(&path, Edition::Domestic, "duration").unwrap();
+        let duration = |id: &str| {
+            messages
+                .iter()
+                .find(|message| {
+                    message
+                        .dedup_key
+                        .as_deref()
+                        .is_some_and(|key| key.ends_with(&format!(":{id}")))
+                })
+                .unwrap()
+                .duration_ms
+        };
+        assert_eq!(duration("normal"), Some(2_500));
+        assert_eq!(duration("zero"), None);
+        assert_eq!(duration("negative"), None);
+        assert_eq!(duration("missing-start"), None);
+        assert_eq!(duration("too-long"), None);
+        assert_eq!(duration("at-limit"), Some(MAX_DURATION_MS));
+        assert!(messages.iter().all(|message| message.tokens.total() == 15));
+    }
+
+    #[test]
+    fn conversation_index_fallback_supplies_parent_title_and_project_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, conn) = database(dir.path(), Edition::Domestic, "fallback", 91);
+        conn.execute_batch(
+            "CREATE TABLE conversations (conversation_id TEXT, project_id TEXT,
+               parent_conversation_id TEXT);
+             INSERT INTO conversations VALUES ('c','project-1',NULL),
+               ('child','project-1','c'),
+               ('sibling','project-1',NULL);",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE sessions SET extra=?1 WHERE id='s'",
+            [json!({
+                "conversationId": "c",
+                "initialModelMode": "auto",
+                "persistedModelId": 91,
+                "persistedModelSelection": {"isAuto": false, "modelId": 91},
+                "title": "Parent title",
+                "subSessions": [{
+                    "conversationId": "child",
+                    "description": "Child description only"
+                }]
+            })
+            .to_string()],
+        )
+        .unwrap();
+        insert_named(
+            &conn,
+            1,
+            "parent-reply",
+            usage(100, 0, 0, 10),
+            Some(TIME),
+            Some(json!("LongCat-2.5")),
+        );
+        insert_in_conversation(
+            &conn,
+            "child",
+            1,
+            "child-reply",
+            usage(40, 0, 0, 5),
+            Some(TIME + 1),
+            Some(json!("Kimi-K3.2-Flash")),
+        );
+        insert_in_conversation(
+            &conn,
+            "sibling",
+            1,
+            "sibling-reply",
+            usage(20, 0, 0, 2),
+            Some(TIME + 2),
+            Some(json!("Kimi-K3.2-Flash")),
+        );
+        let workspace = dir.path().join("workspace").join("demo");
+        let key =
+            crate::sessions::normalize_workspace_key(workspace.to_string_lossy().as_ref()).unwrap();
+        let workspaces = HashMap::from([("c".to_string(), key.clone())]);
+        let messages =
+            read_db_with_workspaces(&path, Edition::Domestic, "fallback", &workspaces).unwrap();
+        let find = |suffix: &str| {
+            messages
+                .iter()
+                .find(|message| {
+                    message
+                        .dedup_key
+                        .as_deref()
+                        .is_some_and(|key| key.ends_with(suffix))
+                })
+                .unwrap()
+        };
+        let parent = find(":c:parent-reply");
+        let child = find(":child:child-reply");
+        let sibling = find(":sibling:sibling-reply");
+        // `subSessions` omitted the parent link and title; the index supplies both.
+        assert_eq!(
+            child.session_title.as_deref(),
+            Some("Child description only")
+        );
+        assert_eq!(
+            child.parent_session_id.as_deref(),
+            Some(parent.session_id.as_str())
+        );
+        assert_eq!(child.workspace_key.as_deref(), Some(key.as_str()));
+        // A sibling in the same project inherits the workspace without a link.
+        assert_eq!(sibling.parent_session_id, None);
+        assert_eq!(sibling.workspace_key.as_deref(), Some(key.as_str()));
     }
 }
