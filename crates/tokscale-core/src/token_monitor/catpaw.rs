@@ -6,8 +6,11 @@
 //!
 //! Usage is projected from `ui_sdk_messages`; the per-reply `modelDisplayName`
 //! stamped by the client is preferred for model attribution, falling back to
-//! session model selection from `sessions` when absent; no message body, title
-//! or credential is read. The usage buckets
+//! session model selection from `sessions` when absent. Session titles and
+//! subagent parent links come from the `sessions` metadata (and its
+//! `subSessions` list); workspaces come from the first line (`cwd` only) of
+//! `~/.catpaw/projects/*/*.jsonl` when present. No message body or credential
+//! is read. The usage buckets
 //! are disjoint: `promptTokens` is uncached input, `cacheReadTokens` and
 //! `cacheWriteTokens` are separate additive buckets, and their sum
 //! must match one of the recorded totals: `usage.totalTokens`, or the sibling
@@ -32,9 +35,9 @@ use crate::sessions::UnifiedMessage;
 use crate::TokenBreakdown;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::warn;
@@ -43,7 +46,7 @@ pub const CLIENT_ID: &str = "catpaw";
 const MAX_DBS: usize = 256;
 const MAX_ROWS: usize = 100_000;
 const MAX_BYTES: usize = 50 * 1024 * 1024;
-const CACHE_VERSION: u32 = 7;
+const CACHE_VERSION: u32 = 8;
 
 #[derive(Clone, Copy)]
 enum Edition {
@@ -105,9 +108,10 @@ pub fn parse(scope: &Scope) -> Vec<UnifiedMessage> {
         crate::clients::PathRoot::AppData
             .resolve_with_env_strategy(scope.home_dir, scope.use_env_roots),
     );
-    parse_support(
+    parse_support_with_home(
         &support,
         &crate::paths::get_cache_dir().join("token-monitor/catpaw.json"),
+        Some(Path::new(scope.home_dir)),
     )
 }
 
@@ -180,7 +184,69 @@ fn lock_cache(cache_path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+// CatPaw's local workspace transcripts mirror the Claude Code layout under
+// `~/.catpaw/projects/<encoded-workspace>/<conversation-id>.jsonl`. Only the
+// `cwd` on the first line is read, to label a session's workspace like the
+// other clients that store `cwd` beside their usage. An absent directory or a
+// malformed file simply leaves that session's workspace unknown.
+fn project_workspaces(home: Option<&Path>) -> HashMap<String, String> {
+    let mut workspaces = HashMap::new();
+    let Some(home) = home else {
+        return workspaces;
+    };
+    let root = home.join(".catpaw").join("projects");
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return workspaces;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            let Some(conversation) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".jsonl"))
+            else {
+                continue;
+            };
+            let Ok(handle) = File::open(&path) else {
+                continue;
+            };
+            let mut first = String::new();
+            if BufReader::new(handle.take(64 * 1024))
+                .read_line(&mut first)
+                .is_err()
+            {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(first.trim_start_matches('\u{feff}'))
+            else {
+                continue;
+            };
+            if let Some(cwd) = value.get("cwd").and_then(Value::as_str) {
+                if let Some(key) = crate::sessions::normalize_workspace_key(cwd) {
+                    workspaces.insert(conversation.to_owned(), key);
+                }
+            }
+        }
+    }
+    workspaces
+}
+
 fn parse_support(support: &Path, cache_path: &Path) -> Vec<UnifiedMessage> {
+    parse_support_with_home(support, cache_path, None)
+}
+
+fn parse_support_with_home(
+    support: &Path,
+    cache_path: &Path,
+    home: Option<&Path>,
+) -> Vec<UnifiedMessage> {
     // Lock a stable sidecar, not the JSON inode that atomic replacement removes.
     // Keep the guard through loading, source scans and publication so an older
     // concurrent scan cannot overwrite another scan's last complete read.
@@ -199,6 +265,7 @@ fn parse_support(support: &Path, cache_path: &Path) -> Vec<UnifiedMessage> {
         .unwrap_or_default();
     let mut next = loaded.clone();
     next.version = CACHE_VERSION;
+    let workspaces = project_workspaces(home);
     for edition in [Edition::Domestic, Edition::Overseas] {
         let prefix = format!("{scope}{}:", edition.directory());
         let root = support.join(edition.directory());
@@ -229,7 +296,7 @@ fn parse_support(support: &Path, cache_path: &Path) -> Vec<UnifiedMessage> {
                 {
                     return Ok(None);
                 }
-                let messages = read_db(&path, edition, &key)?;
+                let messages = read_db_with_workspaces(&path, edition, &key, &workspaces)?;
                 Ok::<_, String>(Some(Source {
                     fingerprint: current,
                     messages,
@@ -369,10 +436,19 @@ fn model_display_name(value: Option<&str>) -> Option<String> {
     (!name.is_empty() && name.chars().count() <= 256).then(|| name.to_owned())
 }
 
+// Session titles come from `sessions.extra.title` for top-level conversations
+// and from the parent's `subSessions` entry for a subagent conversation.
+fn session_title(value: Option<&str>) -> Option<String> {
+    let title = value?.trim();
+    (!title.is_empty() && title.chars().count() <= 256).then(|| title.to_owned())
+}
+
 // SQLite projects numeric usage, the recorded totals, per-reply model display
-// name and model selection, never body/title. The row limit is one past the
-// read budget: an over-budget source must fail the row-budget check instead of
-// arriving truncated as a valid snapshot.
+// name, session model selection, the session title and any subagent link (a
+// parent session lists its subagents in `subSessions`); never body or
+// credentials. The row limit is one past the read budget: an over-budget
+// source must fail the row-budget check instead of arriving truncated as a
+// valid snapshot.
 const USAGE_SQL: &str = "
 SELECT m.conversation_id, m.message_id, m.created_at_ms, m.updated_at_ms,
        m.schema_version, json_extract(m.payload, '$.extra.contextInfo.usage'),
@@ -384,10 +460,20 @@ SELECT m.conversation_id, m.message_id, m.created_at_ms, m.updated_at_ms,
           'persistedModelSelection', json_extract(s.extra, '$.persistedModelSelection'),
           'initialSelectedModelId', json_extract(s.extra, '$.initialSelectedModelId'),
           'initialModelMode', json_extract(s.extra, '$.initialModelMode'),
-          'initialModelSelection', json_extract(s.extra, '$.initialModelSelection'))
+          'initialModelSelection', json_extract(s.extra, '$.initialModelSelection'),
+          'title', json_extract(s.extra, '$.title'))
         FROM sessions s WHERE s.conversation_id = m.conversation_id LIMIT 1),
        CASE WHEN json_type(m.payload, '$.modelDisplayName') = 'text'
-            THEN json_extract(m.payload, '$.modelDisplayName') END
+            THEN json_extract(m.payload, '$.modelDisplayName') END,
+       (SELECT json_object(
+          'title', json_extract(ss.value, '$.title'),
+          'parent', COALESCE(json_extract(ss.value, '$.parentSessionId'),
+                             json_extract(p.extra, '$.conversationId')))
+        FROM sessions p,
+             json_each(CASE WHEN json_type(p.extra, '$.subSessions') = 'array'
+                            THEN json_extract(p.extra, '$.subSessions') ELSE '[]' END) ss
+        WHERE json_extract(ss.value, '$.conversationId') = m.conversation_id
+        LIMIT 1)
 FROM ui_sdk_messages m
 WHERE m.role = 'assistant' AND json_type(m.payload, '$.extra.contextInfo.usage') <> 'null'
 ORDER BY m.updated_at_ms, m.seq LIMIT ?1";
@@ -395,6 +481,15 @@ ORDER BY m.updated_at_ms, m.seq LIMIT ?1";
 const USAGE_ROW_LIMIT: i64 = (MAX_ROWS + 1) as i64;
 
 fn read_db(path: &Path, edition: Edition, namespace: &str) -> Result<Vec<UnifiedMessage>, String> {
+    read_db_with_workspaces(path, edition, namespace, &HashMap::new())
+}
+
+fn read_db_with_workspaces(
+    path: &Path,
+    edition: Edition,
+    namespace: &str,
+    workspaces: &HashMap<String, String>,
+) -> Result<Vec<UnifiedMessage>, String> {
     let mut conn = open_readonly_sqlite(path).map_err(|_| "database open failed")?;
     conn.busy_timeout(Duration::from_secs(3))
         .map_err(|_| "busy timeout setup failed")?;
@@ -425,11 +520,13 @@ fn read_db(path: &Path, edition: Edition, namespace: &str) -> Result<Vec<Unified
         let recorded: Option<rusqlite::types::Value> = row.get(6).map_err(decode)?;
         let selection: Option<String> = row.get(7).map_err(decode)?;
         let display_name: Option<String> = row.get(8).map_err(decode)?;
+        let subagent: Option<String> = row.get(9).map_err(decode)?;
         bytes += conversation.len()
             + id.len()
             + usage.len()
             + selection.as_ref().map_or(0, String::len)
-            + display_name.as_ref().map_or(0, String::len);
+            + display_name.as_ref().map_or(0, String::len)
+            + subagent.as_ref().map_or(0, String::len);
         if bytes > MAX_BYTES {
             return Err("byte budget exceeded".into());
         }
@@ -440,6 +537,20 @@ fn read_db(path: &Path, edition: Edition, namespace: &str) -> Result<Vec<Unified
         let tokens = tokens(&usage, recorded_total(recorded))?;
         let selection: Value = serde_json::from_str(selection.as_deref().unwrap_or("{}"))
             .map_err(|_| "invalid model selection JSON")?;
+        let subagent: Value = serde_json::from_str(subagent.as_deref().unwrap_or("{}"))
+            .map_err(|_| "invalid subagent metadata JSON")?;
+        let title = session_title(selection.get("title").and_then(Value::as_str))
+            .or_else(|| session_title(subagent.get("title").and_then(Value::as_str)));
+        let parent_conversation = subagent
+            .get("parent")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|parent| !parent.is_empty() && *parent != conversation);
+        let parent_session = parent_conversation.map(|parent| format!("catpaw:{namespace}:{parent}"));
+        let workspace = workspaces
+            .get(&conversation)
+            .or_else(|| parent_conversation.and_then(|parent| workspaces.get(parent)))
+            .cloned();
         let (model, provider) = match model_display_name(display_name.as_deref()) {
             // Keep display-named replies unpriced under catalog rates, matching
             // the scan's subscription pricing convention for unknown CatPaw ids.
@@ -464,19 +575,23 @@ fn read_db(path: &Path, edition: Edition, namespace: &str) -> Result<Vec<Unified
         let dedup = format!("{session}:{id}");
         // Same SDK id can move between seq slots after a session rewrite.
         // SQL orders by update time so the latest copy replaces earlier ones.
-        messages.insert(
-            dedup.clone(),
-            UnifiedMessage::new_with_dedup(
-                CLIENT_ID,
-                model,
-                provider,
-                session,
-                timestamp,
-                tokens,
-                0.0,
-                Some(dedup),
-            ),
+        let mut message = UnifiedMessage::new_with_dedup(
+            CLIENT_ID,
+            model,
+            provider,
+            session,
+            timestamp,
+            tokens,
+            0.0,
+            Some(dedup.clone()),
         );
+        message.session_title = title.map(crate::sessions::SharedStr::from);
+        message.parent_session_id = parent_session.map(crate::sessions::SharedStr::from);
+        if let Some(key) = workspace {
+            let label = crate::sessions::workspace_label_from_key(&key);
+            message.set_workspace(Some(key), label);
+        }
+        messages.insert(dedup, message);
     }
     Ok(messages.into_values().collect())
 }
@@ -505,7 +620,7 @@ mod tests {
           payload TEXT, created_at_ms INTEGER, updated_at_ms INTEGER, schema_version INTEGER,
           PRIMARY KEY(conversation_id, seq));").unwrap();
         let extra = json!({"conversationId":"c", "initialModelMode":"auto", "persistedModelId":id,
-            "persistedModelSelection":{"isAuto":false,"modelId":id},"title":"PRIVATE TITLE"});
+            "persistedModelSelection":{"isAuto":false,"modelId":id},"title":"Test session"});
         conn.execute(
             "INSERT INTO sessions(id,extra) VALUES('s',?1)",
             [extra.to_string()],
@@ -536,13 +651,25 @@ mod tests {
         created: Option<i64>,
         display_name: Option<Value>,
     ) {
+        insert_in_conversation(conn, "c", seq, id, usage, created, display_name);
+    }
+
+    fn insert_in_conversation(
+        conn: &rusqlite::Connection,
+        conversation: &str,
+        seq: i64,
+        id: &str,
+        usage: Value,
+        created: Option<i64>,
+        display_name: Option<Value>,
+    ) {
         let mut payload = json!({"content":"PRIVATE BODY", "extra":{"contextInfo":{"usage":usage}}});
         if let Some(name) = display_name {
             payload["modelDisplayName"] = name;
         }
         conn.execute(
-            "INSERT OR REPLACE INTO ui_sdk_messages VALUES('c',?1,?2,'assistant',?3,?4,?5,1)",
-            rusqlite::params![seq, id, payload.to_string(), created, TIME + seq],
+            "INSERT OR REPLACE INTO ui_sdk_messages VALUES(?1,?2,?3,'assistant',?4,?5,?6,1)",
+            rusqlite::params![conversation, seq, id, payload.to_string(), created, TIME + seq],
         )
         .unwrap();
     }
@@ -963,7 +1090,7 @@ mod tests {
         let cached = parse_support(dir.path(), &cache);
         assert_eq!(cached, messages);
         let stored = std::fs::read_to_string(&cache).unwrap();
-        assert!(stored.contains("\"version\":7"));
+        assert!(stored.contains("\"version\":8"));
         assert!(!stored.contains("PRIVATE"));
     }
 
@@ -1115,5 +1242,99 @@ mod tests {
         insert(&conn, 2, "id", usage(80, 0, 0, 0), Some(TIME));
         assert_eq!(parse_support(dir.path(), &cache)[0].tokens.total(), 80);
         assert_eq!(std::fs::read(cache).unwrap(), saved);
+    }
+
+    #[test]
+    fn session_titles_subagent_links_and_workspaces_ride_along_without_moving_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let (_, conn) = database(dir.path(), Edition::Domestic, "metadata", 91);
+        conn.execute(
+            "UPDATE sessions SET extra=?1 WHERE id='s'",
+            [json!({
+                "conversationId": "c",
+                "initialModelMode": "auto",
+                "persistedModelId": 91,
+                "persistedModelSelection": {"isAuto": false, "modelId": 91},
+                "title": "Parent title",
+                "subSessions": [{
+                    "conversationId": "child",
+                    "parentSessionId": "c",
+                    "title": "Child title",
+                    "subagentType": "Explore"
+                }]
+            })
+            .to_string()],
+        )
+        .unwrap();
+        insert_named(
+            &conn,
+            1,
+            "parent-reply",
+            usage(100, 0, 0, 10),
+            Some(TIME),
+            Some(json!("LongCat-2.5")),
+        );
+        insert_in_conversation(
+            &conn,
+            "child",
+            1,
+            "child-reply",
+            usage(40, 0, 0, 5),
+            Some(TIME + 1),
+            Some(json!("Kimi-K3.2-Flash")),
+        );
+        let workspace = dir.path().join("workspace").join("demo");
+        let project_dir = home
+            .path()
+            .join(".catpaw")
+            .join("projects")
+            .join("encoded");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("c.jsonl"),
+            format!("{}\n", json!({"cwd": workspace.to_string_lossy(), "type": "user"})),
+        )
+        .unwrap();
+        let cache = dir.path().join("cache.json");
+        let messages = parse_support_with_home(dir.path(), &cache, Some(home.path()));
+        assert_eq!(messages.len(), 2);
+        let parent = messages
+            .iter()
+            .find(|m| m.dedup_key.as_deref().is_some_and(|key| key.ends_with(":c:parent-reply")))
+            .unwrap();
+        let child = messages
+            .iter()
+            .find(|m| {
+                m.dedup_key
+                    .as_deref()
+                    .is_some_and(|key| key.ends_with(":child:child-reply"))
+            })
+            .unwrap();
+        let key = crate::sessions::normalize_workspace_key(workspace.to_string_lossy().as_ref())
+            .unwrap();
+        assert_eq!(parent.session_title.as_deref(), Some("Parent title"));
+        assert_eq!(parent.parent_session_id, None);
+        assert_eq!(parent.workspace_key.as_deref(), Some(key.as_str()));
+        assert_eq!(parent.workspace_label.as_deref(), Some("demo"));
+        assert_eq!(child.session_title.as_deref(), Some("Child title"));
+        // The subagent points at the parent's session id, not its own.
+        assert_eq!(
+            child.parent_session_id.as_deref(),
+            Some(parent.session_id.as_str())
+        );
+        // A subagent has no project transcript of its own; it inherits the parent's.
+        assert_eq!(child.workspace_key.as_deref(), Some(key.as_str()));
+        assert_eq!(parent.tokens.total(), 110);
+        assert_eq!(child.tokens.total(), 45);
+        // Cache roundtrip keeps the new metadata.
+        assert_eq!(
+            parse_support_with_home(dir.path(), &cache, Some(home.path())),
+            messages
+        );
+        // Without a home there is no project transcript to read; titles and links stay.
+        let bare = parse_support(dir.path(), &dir.path().join("bare-cache.json"));
+        assert!(bare.iter().all(|m| m.workspace_key.is_none()));
+        assert!(bare.iter().all(|m| m.session_title.is_some()));
     }
 }
